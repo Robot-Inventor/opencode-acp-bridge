@@ -2212,16 +2212,17 @@ mod tests {
         let e = terminal("call_c2");
         let diffs = diff_of(e);
         assert_eq!(diffs.len(), 1);
+        let expected_path = std::path::PathBuf::from("/home/dev/proj").join("src/foo.ts");
         assert_eq!(
-            diffs[0].path.to_string_lossy(),
-            "/home/dev/proj/src/foo.ts",
+            diffs[0].path,
+            expected_path,
             "relative FileDiff.Info.file resolves against the session cwd"
         );
         assert_eq!(diffs[0].old_text.as_deref(), Some("old\n"));
         assert_eq!(diffs[0].new_text, "new\nextra\n");
         let locs = e.fields.locations.as_ref().expect("one diff ⇒ locations");
         assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].path.to_string_lossy(), "/home/dev/proj/src/foo.ts");
+        assert_eq!(locs[0].path, expected_path);
 
         // (c) patch: status:"added" → empty old side (new-file semantics).
         let p = terminal("call_c3");

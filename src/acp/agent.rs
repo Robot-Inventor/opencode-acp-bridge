@@ -4550,6 +4550,22 @@ mod tests {
         std::env::temp_dir().to_string_lossy().to_string()
     }
 
+    fn fixture_cwd() -> String {
+        std::env::temp_dir()
+            .join("opencode")
+            .join("acp-fixture-project")
+            .to_string_lossy()
+            .to_string()
+    }
+
+    fn fixture_file(name: &str) -> String {
+        std::env::temp_dir()
+            .join("opencode")
+            .join(name)
+            .to_string_lossy()
+            .to_string()
+    }
+
     // ---------------- mock backend ----------------
 
     /// One recorded form reply (Release 0.8.5) — (session, form, answer).
@@ -5404,7 +5420,7 @@ mod tests {
 
                     // 2. newSession
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp/opencode/acp-fixture-project"))
+                        .send_request(NewSessionRequest::new(fixture_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -5894,7 +5910,7 @@ mod tests {
                 let resp = cx
                     .send_request(LoadSessionRequest::new(
                         "ses_mock_1",
-                        "/tmp/opencode/acp-fixture-project",
+                        fixture_cwd(),
                     ))
                     .block_task()
                     .await?;
@@ -5957,7 +5973,7 @@ mod tests {
                     .block_task()
                     .await?;
                 let ns = cx
-                    .send_request(NewSessionRequest::new("/tmp"))
+                    .send_request(NewSessionRequest::new(test_cwd()))
                     .block_task()
                     .await?;
                 let sid = ns.session_id.clone();
@@ -6059,7 +6075,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -6492,7 +6508,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp/opencode/acp-fixture-project"))
+                        .send_request(NewSessionRequest::new(fixture_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -6584,7 +6600,7 @@ mod tests {
         assert_eq!(tc.fields.raw_input, Some(serde_json::json!({ "command": "echo hi" })));
         let locations = tc.fields.locations.as_ref().expect("locations set");
         assert_eq!(locations.len(), 1);
-        assert_eq!(locations[0].path.to_string_lossy(), "/tmp/opencode/acp-fixture-project");
+        assert_eq!(locations[0].path.to_string_lossy(), fixture_cwd());
         // Second ask: metadata-only input (no cached input for call_2).
         let tc2 = &requests[1].tool_call;
         assert_eq!(tc2.tool_call_id.0.as_ref(), "call_2");
@@ -6642,7 +6658,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -6723,7 +6739,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let _ = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
 
@@ -6777,7 +6793,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let _ = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     backend.push(dto::SessionEvent::ExecutionInterrupted(
@@ -6820,7 +6836,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let _ = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     backend.push(dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
@@ -6876,7 +6892,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let _ = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     backend.push(dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
@@ -7704,7 +7720,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
 
             let parent = sid.0.as_ref().to_string();
@@ -7952,7 +7968,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let parent = sid.0.as_ref().to_string();
 
@@ -8161,7 +8177,7 @@ mod tests {
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
                         .block_task()
                         .await?;
-                    let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+                    let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
                     let sid = ns.session_id.clone();
 
                     // A permission ask from INSIDE the child session (its
@@ -8304,7 +8320,7 @@ mod tests {
                 .block_task()
                 .await?;
             let resp = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
                 .block_task()
                 .await?;
             assert!(resp.modes.is_none());
@@ -8408,7 +8424,7 @@ mod tests {
                 .block_task()
                 .await?;
             let _resp = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
                 .block_task()
                 .await?;
             Ok(())
@@ -8459,7 +8475,7 @@ mod tests {
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
                         .block_task()
                         .await?;
-                    let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+                    let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
                     let sid = ns.session_id.clone();
 
                     // Two tools start (pushed while the turn is in flight —
@@ -8580,7 +8596,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -8665,7 +8681,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
 
             // Catalog reload signal (wire shape: `{}`) arrives mid-turn; the
@@ -8856,7 +8872,7 @@ mod tests {
             let resp = cx
                 .send_request(
                 acp::ListSessionsRequest::new()
-                    .cwd(std::path::PathBuf::from("/tmp/opencode/acp-fixture-project"))
+                    .cwd(std::path::PathBuf::from(fixture_cwd()))
                     .cursor("tok-7"),
             )
                 .block_task()
@@ -8872,7 +8888,7 @@ mod tests {
             assert_eq!(s1.updated_at.as_deref(), Some("2026-10-03T10:23:38Z"));
             // No wire location → the list filter's cwd; no time → updated_at None.
             let s2 = &resp.sessions[1];
-            assert_eq!(s2.cwd.to_string_lossy().as_ref(), "/tmp/opencode/acp-fixture-project");
+            assert_eq!(s2.cwd.to_string_lossy().as_ref(), fixture_cwd());
             assert!(s2.title.is_none());
             assert!(s2.updated_at.is_none());
             Ok(())
@@ -8882,7 +8898,7 @@ mod tests {
         // The backend saw the directory filter AND the cursor.
         assert_eq!(
             backend.recorded_list_calls(),
-            vec![(Some("/tmp/opencode/acp-fixture-project".into()), Some("tok-7".into()))]
+            vec![(Some(fixture_cwd().into()), Some("tok-7".into()))]
         );
     }
 
@@ -8901,7 +8917,7 @@ mod tests {
             let resp = cx
                 .send_request(acp::ResumeSessionRequest::new(
                     "ses_never_loaded",
-                    "/tmp/opencode/acp-fixture-project",
+                    fixture_cwd(),
                 ))
                 .block_task()
                 .await?;
@@ -8950,7 +8966,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let sid = ns.session_id.clone();
@@ -9057,7 +9073,7 @@ mod tests {
         // The fork answer mirrors the live wire: the NEW session's record,
         // with the parent's agent+model inherited (wire-verified).
         let mut fork_info =
-            wire_session("ses_fork_1", None, Some("/tmp/opencode/acp-fixture-project"), None);
+            wire_session("ses_fork_1", None, Some(fixture_cwd().as_str()), None);
         fork_info.agent = Some("orchestrator".into());
         backend.set_fork(fork_info);
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
@@ -9070,7 +9086,7 @@ mod tests {
                     .block_task()
                     .await?;
                 let ns = cx
-                    .send_request(NewSessionRequest::new("/tmp"))
+                    .send_request(NewSessionRequest::new(test_cwd()))
                     .block_task()
                     .await?;
                 let parent = ns.session_id.clone();
@@ -9079,7 +9095,7 @@ mod tests {
                 let fork = cx
                     .send_request(acp::ForkSessionRequest::new(
                         parent.clone(),
-                        "/tmp/opencode/acp-fixture-project",
+                        fixture_cwd(),
                     ))
                     .block_task()
                     .await?;
@@ -9132,13 +9148,13 @@ mod tests {
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_backend, _collected, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let fork = cx
                 .send_request(acp::ForkSessionRequest::new(
                     ns.session_id,
-                    "/tmp/opencode/acp-fixture-project",
+                    fixture_cwd(),
                 ))
                 .block_task()
                 .await?;
@@ -9170,11 +9186,11 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let err = cx
-                .send_request(acp::ForkSessionRequest::new(ns.session_id, "/tmp"))
+                .send_request(acp::ForkSessionRequest::new(ns.session_id, test_cwd()))
                 .block_task()
                 .await
                 .expect_err("backend fork failure must surface");
@@ -9228,7 +9244,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns_fut = cx.send_request(NewSessionRequest::new("/tmp"));
+            let ns_fut = cx.send_request(NewSessionRequest::new(test_cwd()));
             let ns = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 ns_fut.block_task(),
@@ -9272,13 +9288,13 @@ mod tests {
                 .block_task()
                 .await?;
             let _ = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let resume = cx
                 .send_request(acp::ResumeSessionRequest::new(
                     "ses_mock_2",
-                    "/tmp/opencode/acp-fixture-project",
+                    fixture_cwd(),
                 ))
                 .block_task()
                 .await?;
@@ -9492,7 +9508,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let modes = ns.modes.expect("newSession carries the mode state");
             // 2.0.21 default agent.
             assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
@@ -9524,7 +9540,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // Unknown session → invalid_params, no wire call.
             let err = cx
@@ -9562,7 +9578,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // Turn 1: a REMOTE switch to build (agent differs from the
             // tracked default) → one current_mode_update.
@@ -9614,7 +9630,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let started = |agent: Option<&str>| {
                 dto::SessionEvent::StepStarted(dto::StepStarted {
@@ -9686,7 +9702,7 @@ mod tests {
                 .await?;
             // Load: the LAST assistant message's agent.
             let load = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let modes = load.modes.expect("load carries the mode state");
@@ -9699,7 +9715,7 @@ mod tests {
                 wire_msg("assistant", Some("orchestrator")),
             ]);
             let resume = cx
-                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let modes = resume.modes.expect("resume carries the mode state");
@@ -9711,7 +9727,7 @@ mod tests {
             // No assistant messages at all → default.
             backend.set_messages(vec![wire_msg("user", None)]);
             let resume = cx
-                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let modes = resume.modes.expect("resume carries the mode state");
@@ -9767,7 +9783,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let modes = ns.modes.expect("newSession carries the mode state");
             assert_eq!(modes.current_mode_id.0.as_ref(), "build");
             let ids: Vec<&str> = modes
@@ -9792,11 +9808,11 @@ mod tests {
                 .block_task()
                 .await?;
             // Empty catalog (no set_agents) → no modes payload at all.
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             assert!(ns.modes.is_none(), "empty catalog omits the modes payload");
             // A failing agents fetch degrades the same way (warn + omit).
             b.fail_agents();
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             assert!(ns.modes.is_none(), "failed agents fetch omits the modes payload");
             Ok(())
         })
@@ -9820,14 +9836,14 @@ mod tests {
                 .await?;
             // No assistant messages → the derived default, not "orchestrator".
             let load = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let modes = load.modes.expect("load carries the mode state");
             assert_eq!(modes.current_mode_id.0.as_ref(), "build");
             // Resume follows the same rule.
             let resume = cx
-                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let modes = resume.modes.expect("resume carries the mode state");
@@ -9856,7 +9872,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             assert!(ns.modes.is_some(), "modes payload stays for non-declaring clients");
             assert!(ns.config_options.is_none(), "no capability → no config options");
             Ok(())
@@ -9874,7 +9890,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let options = ns.config_options.expect("config options present");
             assert_eq!(options.len(), 2, "agent + model options");
 
@@ -9944,7 +9960,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let options = ns.config_options.expect("agent option present");
             assert_eq!(options.len(), 1);
             assert_eq!(options[0].id.0.as_ref(), "agent");
@@ -9961,7 +9977,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let options = ns.config_options.expect("model option present");
             assert_eq!(options.len(), 1);
             let model = option_by_id(&options, "model");
@@ -9976,7 +9992,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             assert!(ns.config_options.is_none(), "nothing to render → omit the field");
             Ok(())
         })
@@ -9995,7 +10011,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // Unknown session → invalid_params, no wire call.
             let err = cx
@@ -10055,7 +10071,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // "__default__" → success no-op (no set-model wire), current
             // state echoed (Default still listed while unknown).
@@ -10135,7 +10151,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let resp = cx
                 .send_request(acp::SetSessionConfigOptionRequest::new(sid, "agent", "build"))
@@ -10170,7 +10186,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let err = cx
                 .send_request(acp::SetSessionConfigOptionRequest::new(
@@ -10206,7 +10222,7 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let exec_started = || {
                 dto::SessionEvent::ExecutionStarted(dto::SessionRef {
@@ -10298,7 +10314,7 @@ mod tests {
         backend.set_models(catalog_models());
         // The session record is authoritative (includes post-switch state):
         // agent build (not the derived default orchestrator) + a model.
-        let mut info = wire_session("ses_mock_1", None, Some("/tmp/opencode/acp-fixture-project"), None);
+        let mut info = wire_session("ses_mock_1", None, Some(fixture_cwd().as_str()), None);
         info.agent = Some("build".into());
         info.model = Some(dto::ModelRef {
             id: "GLM-5.3-astra".into(),
@@ -10311,7 +10327,7 @@ mod tests {
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
             let load = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let options = load.config_options.expect("config options present");
@@ -10320,7 +10336,7 @@ mod tests {
             let model = option_by_id(&options, "model");
             assert_eq!(as_select(model).current_value.0.as_ref(), "astra/GLM-5.3-astra");
             let resume = cx
-                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let options = resume.config_options.expect("config options present");
@@ -10365,7 +10381,7 @@ mod tests {
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
             let load = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let options = load.config_options.expect("model option present");
@@ -10385,7 +10401,7 @@ mod tests {
             // Default option.
             backend.set_messages(vec![wire_msg("user", None)]);
             let resume = cx
-                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", "/tmp/opencode/acp-fixture-project"))
+                .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
                 .block_task()
                 .await?;
             let options = resume.config_options.expect("options present");
@@ -10420,7 +10436,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // (a) THE bug: Zed @-mention — ResourceLink with explicit
             // name + mime.
@@ -10460,7 +10476,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // Empty name + no mime → basename(uri) + "text/plain".
             let link = acp::ResourceLink::new("", "file:///tmp/notes.md");
@@ -10491,7 +10507,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // (b) base64 data → `data:<mime>;base64,<data>` entry; the
             // filename falls back to the uri basename.
@@ -10522,7 +10538,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let img = acp::ImageContent::new("", "image/png")
                 .uri(Some("https://example.com/a/b.png".to_string()));
@@ -10554,7 +10570,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let img = acp::ImageContent::new("", "image/png")
                 .uri(Some("ftp://example.com/x.png".to_string()));
@@ -10581,7 +10597,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // (c) text + link → text appended AND a files entry.
             let blocks = vec![
@@ -10618,7 +10634,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // (d) file-only mention: EMPTY text is legitimate with files.
             let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc");
@@ -10664,7 +10680,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // (f) audio has no official mapping: dropped, the turn survives.
             let blocks = vec![
@@ -10722,7 +10738,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             // (g) text file:// resource → `[path] content` appended.
             let res = acp::EmbeddedResource::new(
@@ -10751,7 +10767,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let res = acp::EmbeddedResource::new(
                 acp::EmbeddedResourceResource::TextResourceContents(
@@ -10784,7 +10800,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id.clone();
             let blocks = vec![
                 acp::ContentBlock::Resource(acp::EmbeddedResource::new(
@@ -10964,7 +10980,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -11096,7 +11112,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -11183,7 +11199,7 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
@@ -11262,11 +11278,12 @@ mod tests {
                         .block_task()
                         .await?;
                     let ns = cx
-                        .send_request(NewSessionRequest::new("/tmp"))
+                        .send_request(NewSessionRequest::new(test_cwd()))
                         .block_task()
                         .await?;
                     let sid = ns.session_id.clone();
 
+                    let preview_path = fixture_file("a.txt");
                     backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
                         base: dto::ToolRef {
                             sessionID: "ses_mock_1".into(),
@@ -11286,10 +11303,10 @@ mod tests {
                         metadata: Some(
                             serde_json::json!({
                                 "files": [{
-                                    "filePath": "/tmp/opencode/a.txt",
+                                    "filePath": preview_path.clone(),
                                     "relativePath": "a.txt",
                                     "type": "add",
-                                    "patch": "Index: /tmp/opencode/a.txt\n===.\n@@ -0,0 +1 @@\n+hello\n",
+                                    "patch": format!("Index: {preview_path}\n===.\n@@ -0,0 +1 @@\n+hello\n"),
                                     "additions": 1,
                                     "deletions": 0,
                                 }],
@@ -11344,9 +11361,10 @@ mod tests {
         let acp::ToolCallContent::Diff(d) = &blocks[0] else {
             panic!("diff preview block expected")
         };
+        let preview_path = fixture_file("a.txt");
         assert_eq!(
             d.path.to_string_lossy(),
-            "/tmp/opencode/a.txt",
+            preview_path,
             "preview path from metadata.files"
         );
         assert!(
@@ -11355,7 +11373,7 @@ mod tests {
         );
         let locs = tc.fields.locations.as_ref().expect("locations");
         assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].path.to_string_lossy(), "/tmp/opencode/a.txt");
+        assert_eq!(locs[0].path.to_string_lossy(), preview_path);
         // Ask 2: no previews, unknown tool → resources minus "*".
         let tc = &requests[1].tool_call;
         assert!(tc.fields.content.is_none());
@@ -11389,7 +11407,7 @@ mod tests {
                     .block_task()
                     .await?;
                 let ns = cx
-                    .send_request(NewSessionRequest::new("/tmp"))
+                    .send_request(NewSessionRequest::new(test_cwd()))
                     .block_task()
                     .await?;
                 let sid = ns.session_id.clone();
@@ -11482,7 +11500,7 @@ mod tests {
             info.get("terminal_id"),
             Some(&serde_json::json!("term_call_s1"))
         );
-        assert_eq!(info.get("cwd"), Some(&serde_json::json!("/tmp")));
+        assert_eq!(info.get("cwd"), Some(&serde_json::json!(test_cwd())));
         let acp::ToolCallContent::Terminal(term) = &decl.content[0] else {
             panic!("terminal content on the declaration")
         };
@@ -11591,7 +11609,7 @@ mod tests {
                     .block_task()
                     .await?;
                 let ns = cx
-                    .send_request(NewSessionRequest::new("/tmp"))
+                    .send_request(NewSessionRequest::new(test_cwd()))
                     .block_task()
                     .await?;
                 let sid = ns.session_id.clone();
@@ -11711,7 +11729,7 @@ mod tests {
                     .block_task()
                     .await?;
                 let ns = cx
-                    .send_request(NewSessionRequest::new("/tmp"))
+                    .send_request(NewSessionRequest::new(test_cwd()))
                     .block_task()
                     .await?;
                 let sid = ns.session_id.clone();
@@ -11892,7 +11910,7 @@ mod tests {
                     .block_task()
                     .await?;
                 let ns = cx
-                    .send_request(NewSessionRequest::new("/tmp"))
+                    .send_request(NewSessionRequest::new(test_cwd()))
                     .block_task()
                     .await?;
                 let _sid = ns.session_id;
@@ -12090,7 +12108,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let _sid = ns.session_id;
@@ -12180,7 +12198,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let sid = ns.session_id;
@@ -12309,7 +12327,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id;
             wait_for_listener(&backend).await;
 
@@ -12403,7 +12421,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let _sid = ns.session_id;
             wait_for_listener(&backend).await;
 
@@ -12559,7 +12577,7 @@ mod tests {
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let ns = cx.send_request(NewSessionRequest::new("/tmp")).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
             let sid = ns.session_id;
             wait_for_listener(&backend).await;
 
@@ -12698,7 +12716,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let _sid = ns.session_id;
@@ -12777,7 +12795,7 @@ mod tests {
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
             let _ = cx.send_request(init_with_config_options()).block_task().await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let _sid = ns.session_id;
@@ -12820,7 +12838,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let _sid = ns.session_id;
@@ -12912,7 +12930,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let _sid = ns.session_id;
