@@ -99,7 +99,10 @@ pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallCon
         }
     }
 
-    out.into_iter().map(Diff::from).map(ToolCallContent::Diff).collect()
+    out.into_iter()
+        .map(Diff::from)
+        .map(ToolCallContent::Diff)
+        .collect()
 }
 
 /// Level ②: map `metadata.files[]` to diff blocks.
@@ -236,9 +239,10 @@ fn derive_path_from_headers(body: &[&str]) -> Option<String> {
             return Some(strip_git_prefix(p.trim()));
         }
         if candidate.is_none()
-            && let Some(p) = line.strip_prefix("--- ") {
-                candidate = Some(strip_git_prefix(p.trim()));
-            }
+            && let Some(p) = line.strip_prefix("--- ")
+        {
+            candidate = Some(strip_git_prefix(p.trim()));
+        }
     }
     candidate
 }
@@ -415,7 +419,10 @@ mod tests {
             panic!("expected Diff block, got {blocks:?}");
         };
         assert_eq!(d.path.to_string_lossy(), "/tmp/opencode/hello-acp-test.txt");
-        assert_eq!(d.old_text, None, "new file: old_text must be None (ACP contract)");
+        assert_eq!(
+            d.old_text, None,
+            "new file: old_text must be None (ACP contract)"
+        );
         assert_eq!(d.new_text, "bridge test line\n");
     }
 
@@ -432,7 +439,9 @@ mod tests {
         };
         let blocks = diff_blocks(&meta);
         assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else { panic!("Diff expected") };
+        let ToolCallContent::Diff(d) = &blocks[0] else {
+            panic!("Diff expected")
+        };
         assert_eq!(d.new_text, "bridge test line\n");
     }
 
@@ -455,7 +464,9 @@ mod tests {
         let meta = meta_with(patch);
         let blocks = diff_blocks(&meta);
         assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else { panic!("Diff expected") };
+        let ToolCallContent::Diff(d) = &blocks[0] else {
+            panic!("Diff expected")
+        };
         assert_eq!(d.path.to_string_lossy(), "/repo/src/main.rs");
         assert_eq!(
             d.old_text.as_deref(),
@@ -480,7 +491,9 @@ mod tests {
         let meta = meta_with(patch);
         let blocks = diff_blocks(&meta);
         assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else { panic!("Diff expected") };
+        let ToolCallContent::Diff(d) = &blocks[0] else {
+            panic!("Diff expected")
+        };
         assert_eq!(
             d.old_text.as_deref(),
             Some("line one\nline two\nline three\n")
@@ -670,9 +683,16 @@ mod tests {
         };
         let blocks = diff_blocks(&meta);
         assert_eq!(blocks.len(), 2, "one block per Index: section");
-        let ToolCallContent::Diff(d0) = &blocks[0] else { panic!() };
-        assert_eq!(d0.path.to_string_lossy(), "/tmp/opencode/hello-acp-test.txt");
-        let ToolCallContent::Diff(d1) = &blocks[1] else { panic!() };
+        let ToolCallContent::Diff(d0) = &blocks[0] else {
+            panic!()
+        };
+        assert_eq!(
+            d0.path.to_string_lossy(),
+            "/tmp/opencode/hello-acp-test.txt"
+        );
+        let ToolCallContent::Diff(d1) = &blocks[1] else {
+            panic!()
+        };
         assert_eq!(d1.path.to_string_lossy(), "/repo/util.rs");
         assert_eq!(d1.old_text.as_deref(), Some("old util\n"));
         assert_eq!(d1.new_text, "new util\nextra\n");
@@ -685,7 +705,9 @@ mod tests {
         let meta = meta_with(patch);
         let blocks = diff_blocks(&meta);
         assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else { panic!("Diff expected") };
+        let ToolCallContent::Diff(d) = &blocks[0] else {
+            panic!("Diff expected")
+        };
         assert_eq!(d.path.to_string_lossy(), "src/lib.rs");
     }
 
@@ -693,7 +715,10 @@ mod tests {
     fn bad_patch_never_breaks_the_call() {
         let meta = meta_with("this is not a diff at all\nno hunks here\n");
         let blocks = diff_blocks(&meta);
-        assert!(blocks.is_empty(), "bad patch must yield no blocks, not an error");
+        assert!(
+            blocks.is_empty(),
+            "bad patch must yield no blocks, not an error"
+        );
     }
 
     #[test]
@@ -807,7 +832,11 @@ mod tests {
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1, "files[] only — the diff string is not parsed");
+        assert_eq!(
+            blocks.len(),
+            1,
+            "files[] only — the diff string is not parsed"
+        );
         let ToolCallContent::Diff(d) = &blocks[0] else {
             panic!("expected a Diff block");
         };
@@ -838,7 +867,10 @@ mod tests {
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
-        assert!(blocks.is_empty(), "malformed entry skipped, no fallback to the string");
+        assert!(
+            blocks.is_empty(),
+            "malformed entry skipped, no fallback to the string"
+        );
     }
 
     /// Entry-level isolation: one malformed entry is skipped, the sibling

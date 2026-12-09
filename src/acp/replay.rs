@@ -125,10 +125,7 @@ fn user_message_chunks(record: &MessageRecord) -> Vec<SessionUpdate> {
 /// semantics — the bridge never decodes the base64 `data`). `None` when the
 /// file carries no usable uri (missing source / empty uri): a link without
 /// a target is worse than no link.
-pub(crate) fn user_file_link(
-    file: &AttachmentFile,
-    message_id: &str,
-) -> Option<SessionUpdate> {
+pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<SessionUpdate> {
     let uri = file.source.as_ref().and_then(|s| s.uri.as_deref())?;
     if uri.is_empty() {
         return None;
@@ -173,7 +170,9 @@ fn assistant_part(
                 )),
             ),
         )],
-        Part::Tool { id, name, state, .. } => {
+        Part::Tool {
+            id, name, state, ..
+        } => {
             let child = children.iter().find(|c| c.call_id == *id);
             tool_part(id, name, state, no_aft, child, cwd)
         }
@@ -200,9 +199,10 @@ fn tool_part(
     // The opening `ToolCall` — mirrors `session.tool.input.started` in the
     // live path (title = tool name).
     let title_for_call = match state {
-        ToolState::Completed { metadata, .. } => {
-            metadata.as_ref().and_then(|m| m.title.clone()).unwrap_or_else(|| name.to_string())
-        }
+        ToolState::Completed { metadata, .. } => metadata
+            .as_ref()
+            .and_then(|m| m.title.clone())
+            .unwrap_or_else(|| name.to_string()),
         _ => name.to_string(),
     };
     let mut call = ToolCall::new(id.to_string(), title_for_call);
@@ -228,7 +228,9 @@ fn tool_part(
             ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
         )),
 
-        ToolState::Completed { content, metadata, .. } => {
+        ToolState::Completed {
+            content, metadata, ..
+        } => {
             let mut blocks: Vec<ToolCallContent> = Vec::new();
             if let Some(content) = content {
                 blocks = tool_result_blocks(content, metadata, no_aft, cwd);
@@ -307,14 +309,20 @@ fn tool_part(
 /// transcript display to the trailing 8 anyway).
 fn subagent_meta_of(child: &ReplayChildMeta) -> serde_json::Map<String, serde_json::Value> {
     let mut info = serde_json::Map::new();
-    info.insert("session_id".into(), serde_json::Value::from(child.session_id.as_str()));
+    info.insert(
+        "session_id".into(),
+        serde_json::Value::from(child.session_id.as_str()),
+    );
     info.insert("message_start_index".into(), serde_json::Value::from(0));
     info.insert(
         "message_end_index".into(),
         serde_json::Value::from(child.entries.saturating_sub(1)),
     );
     let mut meta = serde_json::Map::new();
-    meta.insert("subagent_session_info".into(), serde_json::Value::Object(info));
+    meta.insert(
+        "subagent_session_info".into(),
+        serde_json::Value::Object(info),
+    );
     meta
 }
 
@@ -330,8 +338,7 @@ fn tool_update_meta(
 ) -> SessionUpdate {
     match child {
         Some(child) => SessionUpdate::ToolCallUpdate(
-            ToolCallUpdate::new(tool_call_id.to_string(), fields)
-                .meta(subagent_meta_of(child)),
+            ToolCallUpdate::new(tool_call_id.to_string(), fields).meta(subagent_meta_of(child)),
         ),
         None => tool_update(tool_call_id, fields),
     }
@@ -387,20 +394,34 @@ mod tests {
             .iter()
             .position(|u| matches!(u, SessionUpdate::ToolCall(t) if t.tool_call_id.0.as_ref() == "call_9663d4974690464f98d40e7c"))
             .expect("tool call present");
-        let SessionUpdate::ToolCall(call) = &updates[tool_idx] else { unreachable!() };
-        assert_eq!(call.title, "hello-acp-test.txt", "completed metadata title wins");
+        let SessionUpdate::ToolCall(call) = &updates[tool_idx] else {
+            unreachable!()
+        };
+        assert_eq!(
+            call.title, "hello-acp-test.txt",
+            "completed metadata title wins"
+        );
         // The assistant message that owns the tool call streams out first.
         let thought_before = &updates[tool_idx - 1];
-        assert!(matches!(thought_before, SessionUpdate::AgentThoughtChunk(_)));
+        assert!(matches!(
+            thought_before,
+            SessionUpdate::AgentThoughtChunk(_)
+        ));
 
         let terminal = &updates[tool_idx + 1];
         let SessionUpdate::ToolCallUpdate(update) = terminal else {
             panic!("expected ToolCallUpdate after ToolCall, got {terminal:?}");
         };
         assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
-        let blocks = update.fields.content.as_ref().expect("completed tool has content");
+        let blocks = update
+            .fields
+            .content
+            .as_ref()
+            .expect("completed tool has content");
         assert_eq!(blocks.len(), 2);
-        let ToolCallContent::Diff(d) = &blocks[1] else { panic!("diff block expected") };
+        let ToolCallContent::Diff(d) = &blocks[1] else {
+            panic!("diff block expected")
+        };
         assert_eq!(d.path.to_string_lossy(), "/tmp/opencode/hello-acp-test.txt");
         assert_eq!(d.old_text, None);
         assert_eq!(d.new_text, "bridge test line\n");
@@ -418,10 +439,15 @@ mod tests {
 
         // 4. Final assistant text.
         let last = updates.last().unwrap();
-        let SessionUpdate::AgentMessageChunk(c) = last else { panic!("last update is text") };
+        let SessionUpdate::AgentMessageChunk(c) = last else {
+            panic!("last update is text")
+        };
         assert_eq!(text_of(last).unwrap(), "done");
         // The two assistant messages keep their persisted ids.
-        assert_eq!(c.message_id.as_ref().map(|m| &*m.0), Some("msg_0fac22cb7001wso3ZZF1AWkVXt"));
+        assert_eq!(
+            c.message_id.as_ref().map(|m| &*m.0),
+            Some("msg_0fac22cb7001wso3ZZF1AWkVXt")
+        );
     }
 
     #[test]
@@ -438,8 +464,13 @@ mod tests {
             None,
         );
         assert_eq!(streaming.len(), 1);
-        let SessionUpdate::ToolCall(call) = &streaming[0] else { panic!() };
-        assert_eq!(call.raw_input, Some(serde_json::Value::String(r#"{"x":1}"#.into())));
+        let SessionUpdate::ToolCall(call) = &streaming[0] else {
+            panic!()
+        };
+        assert_eq!(
+            call.raw_input,
+            Some(serde_json::Value::String(r#"{"x":1}"#.into()))
+        );
 
         // Running: pending call + in-progress update.
         let running = replay_updates(
@@ -453,7 +484,9 @@ mod tests {
             None,
         );
         assert_eq!(running.len(), 2);
-        let SessionUpdate::ToolCallUpdate(u) = &running[1] else { panic!() };
+        let SessionUpdate::ToolCallUpdate(u) = &running[1] else {
+            panic!()
+        };
         assert_eq!(u.fields.status, Some(ToolCallStatus::InProgress));
     }
 
@@ -784,7 +817,10 @@ mod tests {
             kind: "synthetic".into(),
             id: "msg_syn".into(),
             files: None,
-            text: Some("<shell id=\"sh_1\" state=\"completed\" command=\"sleep 2\">\ndone\n</shell>".into()),
+            text: Some(
+                "<shell id=\"sh_1\" state=\"completed\" command=\"sleep 2\">\ndone\n</shell>"
+                    .into(),
+            ),
             agent: None,
             model: None,
             content: None,
@@ -846,7 +882,11 @@ mod tests {
             kind: "user".into(),
             id: "msg_u_files".into(),
             files: Some(vec![
-                link_file("notes.txt", Some("file:///tmp/notes.txt"), Some("text/plain")),
+                link_file(
+                    "notes.txt",
+                    Some("file:///tmp/notes.txt"),
+                    Some("text/plain"),
+                ),
                 link_file("empty.ts", None, None),
                 link_file("README.md", Some(""), Some("text/markdown")),
             ]),
@@ -915,7 +955,9 @@ mod tests {
         // before reload.
         let updates = replay_updates(&[rec], false, &[], false, None);
         assert_eq!(updates.len(), 2, "text chunk + resource link chunk");
-        let SessionUpdate::UserMessageChunk(c) = &updates[1] else { panic!() };
+        let SessionUpdate::UserMessageChunk(c) = &updates[1] else {
+            panic!()
+        };
         assert!(matches!(&c.content, ContentBlock::ResourceLink(_)));
         assert_eq!(c.message_id.as_ref().map(|m| m.0.as_ref()), Some("msg_att"));
     }

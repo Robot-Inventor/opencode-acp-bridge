@@ -18,12 +18,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::schema::{
     ClientCapabilities, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
     PromptRequest, SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent,
     ToolCallStatus,
 };
-use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
     Agent, Client, Error as AcpError, on_receive_notification, on_receive_request,
@@ -56,7 +56,10 @@ fn artifact_content(dir: &str) -> String {
 }
 
 fn remove_artifacts(dir: &str) {
-    for p in [format!("{dir}/it-e2e.txt"), "/tmp/opencode/it-e2e.txt".to_string()] {
+    for p in [
+        format!("{dir}/it-e2e.txt"),
+        "/tmp/opencode/it-e2e.txt".to_string(),
+    ] {
         if std::path::Path::new(&p).exists() {
             std::fs::remove_file(&p).expect("remove artifact");
         }
@@ -79,10 +82,11 @@ async fn lane_c_duplex_e2e() {
     remove_artifacts(SESSION_DIR);
 
     let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client
-        .config()
-        .await
-        .unwrap_or_else(|e| panic!("scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"));
+    client.config().await.unwrap_or_else(|e| {
+        panic!(
+            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
+        )
+    });
 
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
     let svc = Arc::new(AgentService::new(
@@ -91,12 +95,15 @@ async fn lane_c_duplex_e2e() {
     let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
     let agent_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { let _ = svc.serve(agent_side).await; }
+        async move {
+            let _ = svc.serve(agent_side).await;
+        }
     });
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<usize, AcpError> = Client.v1()
+    let outcome: Result<usize, AcpError> = Client
+        .v1()
         .name("bridge-it-lane-c")
         .on_receive_notification(
             {
@@ -169,7 +176,10 @@ async fn lane_c_duplex_e2e() {
                 assert!(!modes.available_modes.is_empty());
 
                 // 5. cleanup the opencode session.
-                client.delete_session(sid.0.as_ref()).await.expect("delete_session cleanup");
+                client
+                    .delete_session(sid.0.as_ref())
+                    .await
+                    .expect("delete_session cleanup");
 
                 Ok(replayed_before)
             }
@@ -189,15 +199,16 @@ async fn lane_c_duplex_e2e() {
             SessionUpdate::ToolCallUpdate(u) => {
                 if u.fields.status == Some(ToolCallStatus::Completed)
                     && let Some(content) = &u.fields.content
-                        && content.iter().any(|block| {
-                            matches!(
-                                block,
-                                ToolCallContent::Diff(d)
-                                    if d.path.to_string_lossy().ends_with("it-e2e.txt")
-                            )
-                        }) {
-                            saw_completed_diff = true;
-                        }
+                    && content.iter().any(|block| {
+                        matches!(
+                            block,
+                            ToolCallContent::Diff(d)
+                                if d.path.to_string_lossy().ends_with("it-e2e.txt")
+                        )
+                    })
+                {
+                    saw_completed_diff = true;
+                }
             }
             SessionUpdate::AgentMessageChunk(_) => saw_agent_chunk = true,
             _ => {}
@@ -216,11 +227,15 @@ async fn lane_c_duplex_e2e() {
 
     // ---- replay: full persisted history on the SAME session ----
     assert!(
-        replayed.iter().any(|n| matches!(&n.update, SessionUpdate::UserMessageChunk(_))),
+        replayed
+            .iter()
+            .any(|n| matches!(&n.update, SessionUpdate::UserMessageChunk(_))),
         "replay includes the user message"
     );
     assert!(
-        replayed.iter().any(|n| matches!(&n.update, SessionUpdate::ToolCall(_))),
+        replayed
+            .iter()
+            .any(|n| matches!(&n.update, SessionUpdate::ToolCall(_))),
         "replay includes the tool call"
     );
     assert!(
@@ -232,7 +247,9 @@ async fn lane_c_duplex_e2e() {
         "replay includes the completed tool call"
     );
     assert!(
-        replayed.iter().any(|n| matches!(&n.update, SessionUpdate::AgentMessageChunk(_))),
+        replayed
+            .iter()
+            .any(|n| matches!(&n.update, SessionUpdate::AgentMessageChunk(_))),
         "replay includes the final assistant text"
     );
 
@@ -258,10 +275,11 @@ async fn wave6a_session_management_e2e() {
     std::fs::create_dir_all(SESSION_DIR).expect("mkdir it-laneC");
 
     let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client
-        .config()
-        .await
-        .unwrap_or_else(|e| panic!("scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"));
+    client.config().await.unwrap_or_else(|e| {
+        panic!(
+            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
+        )
+    });
 
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
     let svc = Arc::new(AgentService::new(
@@ -270,12 +288,15 @@ async fn wave6a_session_management_e2e() {
     let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
     let agent_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { let _ = svc.serve(agent_side).await; }
+        async move {
+            let _ = svc.serve(agent_side).await;
+        }
     });
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<(), AcpError> = Client.v1()
+    let outcome: Result<(), AcpError> = Client
+        .v1()
         .name("bridge-it-wave6a")
         .on_receive_notification(
             {
@@ -297,8 +318,10 @@ async fn wave6a_session_management_e2e() {
                     .block_task()
                     .await?;
                 let sc = &init.agent_capabilities.session_capabilities;
-                assert!(sc.list.is_some() && sc.delete.is_some() && sc.resume.is_some(),
-                    "list/delete/resume advertised: {sc:?}");
+                assert!(
+                    sc.list.is_some() && sc.delete.is_some() && sc.resume.is_some(),
+                    "list/delete/resume advertised: {sc:?}"
+                );
 
                 // 2. newSession → initial available_commands_update push
                 //    (non-empty: the scratch server has slash commands).
@@ -307,18 +330,26 @@ async fn wave6a_session_management_e2e() {
                     .block_task()
                     .await?;
                 let sid = ns.session_id.clone();
-                assert!(sid.0.starts_with("ses_"), "opencode session id passthrough, got {}", sid.0);
+                assert!(
+                    sid.0.starts_with("ses_"),
+                    "opencode session id passthrough, got {}",
+                    sid.0
+                );
 
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 let push = loop {
-                    let found = all_updates.lock().expect("updates lock").iter().find_map(|n| {
-                        match &n.update {
-                            acp::SessionUpdate::AvailableCommandsUpdate(u) if n.session_id == sid => {
+                    let found = all_updates
+                        .lock()
+                        .expect("updates lock")
+                        .iter()
+                        .find_map(|n| match &n.update {
+                            acp::SessionUpdate::AvailableCommandsUpdate(u)
+                                if n.session_id == sid =>
+                            {
                                 Some(u.clone())
                             }
                             _ => None,
-                        }
-                    });
+                        });
                     if let Some(found) = found {
                         break found;
                     }
@@ -353,7 +384,9 @@ async fn wave6a_session_management_e2e() {
                     .expect("set_model on scratch");
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new("Reply with: e2e resume ok"))],
+                    vec![ContentBlock::Text(TextContent::new(
+                        "Reply with: e2e resume ok",
+                    ))],
                 ));
                 let resp = tokio::time::timeout(Duration::from_secs(120), prompt.block_task())
                     .await
@@ -363,8 +396,9 @@ async fn wave6a_session_management_e2e() {
                 // 3b. session/list with the cwd filter sees the session,
                 //     with an ISO 8601 UTC updatedAt from the wire time.
                 let list = cx
-                    .send_request(acp::ListSessionsRequest::new()
-                        .cwd(std::path::PathBuf::from(SESSION_DIR)))
+                    .send_request(
+                        acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
+                    )
                     .block_task()
                     .await?;
                 let listed = list
@@ -374,7 +408,10 @@ async fn wave6a_session_management_e2e() {
                     .expect("the new session appears in session/list");
                 if let Some(ts) = &listed.updated_at {
                     assert_eq!(ts.len(), 20, "YYYY-MM-DDTHH:MM:SSZ: {ts}");
-                    assert!(ts.as_bytes()[10] == b'T' && ts.ends_with('Z'), "ISO 8601 UTC: {ts}");
+                    assert!(
+                        ts.as_bytes()[10] == b'T' && ts.ends_with('Z'),
+                        "ISO 8601 UTC: {ts}"
+                    );
                 }
 
                 // 4. resume — zero replay. Only the resume's own commands
@@ -409,8 +446,9 @@ async fn wave6a_session_management_e2e() {
                     .block_task()
                     .await?;
                 let list = cx
-                    .send_request(acp::ListSessionsRequest::new()
-                        .cwd(std::path::PathBuf::from(SESSION_DIR)))
+                    .send_request(
+                        acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
+                    )
                     .block_task()
                     .await?;
                 assert!(
@@ -449,17 +487,22 @@ async fn wave6b_modes_e2e() {
     std::fs::create_dir_all(SESSION_DIR).expect("mkdir it-laneC");
 
     let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client
-        .config()
-        .await
-        .unwrap_or_else(|e| panic!("scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"));
+    client.config().await.unwrap_or_else(|e| {
+        panic!(
+            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
+        )
+    });
 
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
-    let svc = Arc::new(AgentService::new(http_backend.clone() as Arc<dyn OpenCodeBackend>));
+    let svc = Arc::new(AgentService::new(
+        http_backend.clone() as Arc<dyn OpenCodeBackend>
+    ));
     let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
     let agent_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { let _ = svc.serve(agent_side).await; }
+        async move {
+            let _ = svc.serve(agent_side).await;
+        }
     });
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
@@ -645,13 +688,20 @@ async fn binary_stdio_smoke() {
         .expect("stdout produced a line");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("stdout is JSON-RPC");
     assert_eq!(resp["id"].as_i64(), Some(0), "response correlates: {resp}");
-    assert_eq!(resp["result"]["protocolVersion"].as_i64(), Some(1), "{resp}");
+    assert_eq!(
+        resp["result"]["protocolVersion"].as_i64(),
+        Some(1),
+        "{resp}"
+    );
     assert_eq!(
         resp["result"]["agentCapabilities"]["loadSession"].as_bool(),
         Some(true),
         "{resp}"
     );
-    assert_eq!(resp["result"]["agentInfo"]["name"], "opencode-acp-bridge", "{resp}");
+    assert_eq!(
+        resp["result"]["agentInfo"]["name"], "opencode-acp-bridge",
+        "{resp}"
+    );
 
     // stdin EOF must shut the server down gracefully.
     drop(stdin);
@@ -690,10 +740,11 @@ async fn wave3_permission_loop_e2e() {
         .try_init();
 
     let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client
-        .config()
-        .await
-        .unwrap_or_else(|e| panic!("scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"));
+    client.config().await.unwrap_or_else(|e| {
+        panic!(
+            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
+        )
+    });
 
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
     let svc = Arc::new(AgentService::new(
@@ -702,14 +753,17 @@ async fn wave3_permission_loop_e2e() {
     let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
     let agent_task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { let _ = svc.serve(agent_side).await; }
+        async move {
+            let _ = svc.serve(agent_side).await;
+        }
     });
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
     let seen_asks = Arc::new(Mutex::new(Vec::new()));
     let sid_seen = Arc::new(Mutex::new(String::new()));
 
-    let outcome: Result<(), AcpError> = Client.v1()
+    let outcome: Result<(), AcpError> = Client
+        .v1()
         .name("bridge-it-wave3")
         .on_receive_request(
             {
@@ -720,7 +774,9 @@ async fn wave3_permission_loop_e2e() {
                     seen_asks.lock().expect("asks lock").push(req);
                     // Reply "once" — official routing: selected once → allow once.
                     responder.respond(acp::RequestPermissionResponse::new(
-                        acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new("once")),
+                        acp::RequestPermissionOutcome::Selected(
+                            acp::SelectedPermissionOutcome::new("once"),
+                        ),
                     ))
                 }
             },
@@ -771,11 +827,8 @@ async fn wave3_permission_loop_e2e() {
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new(PERM_PROMPT))],
                 ));
-                let resp = match tokio::time::timeout(
-                    Duration::from_secs(180),
-                    prompt.block_task(),
-                )
-                .await
+                let resp = match tokio::time::timeout(Duration::from_secs(180), prompt.block_task())
+                    .await
                 {
                     Ok(r) => r?,
                     Err(_) => {
@@ -789,7 +842,10 @@ async fn wave3_permission_loop_e2e() {
                 };
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-                client.delete_session(sid.0.as_ref()).await.expect("delete_session cleanup");
+                client
+                    .delete_session(sid.0.as_ref())
+                    .await
+                    .expect("delete_session cleanup");
                 Ok(())
             }
         })
@@ -800,7 +856,12 @@ async fn wave3_permission_loop_e2e() {
 
     // ---- the ask reached the client with the official shape ----
     let asks = seen_asks.lock().expect("asks lock");
-    assert_eq!(asks.len(), 1, "exactly one permission ask, got {}", asks.len());
+    assert_eq!(
+        asks.len(),
+        1,
+        "exactly one permission ask, got {}",
+        asks.len()
+    );
     let ask = &asks[0];
     assert_eq!(
         ask.session_id.0.as_ref(),
@@ -834,7 +895,9 @@ async fn wave3_permission_loop_e2e() {
         .as_ref()
         .expect("input merged from the cached tool input");
     assert!(
-        serde_json::to_string(raw).expect("serialize input").contains("echo perm-e2e-ok"),
+        serde_json::to_string(raw)
+            .expect("serialize input")
+            .contains("echo perm-e2e-ok"),
         "cached bash input reaches the client: {raw}"
     );
 
@@ -879,10 +942,16 @@ async fn wave4_child_projection_e2e() {
         .try_init();
 
     // Idempotent fixture content: give the explorer child something to find.
-    std::fs::write(format!("{FIXTURE_DIR}/notes-a.md"), "# Notes A\nwave4 fixture\n")
-        .expect("write notes-a.md");
-    std::fs::write(format!("{FIXTURE_DIR}/notes-b.md"), "# Notes B\nwave4 fixture\n")
-        .expect("write notes-b.md");
+    std::fs::write(
+        format!("{FIXTURE_DIR}/notes-a.md"),
+        "# Notes A\nwave4 fixture\n",
+    )
+    .expect("write notes-a.md");
+    std::fs::write(
+        format!("{FIXTURE_DIR}/notes-b.md"),
+        "# Notes B\nwave4 fixture\n",
+    )
+    .expect("write notes-b.md");
 
     let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
     client
@@ -892,7 +961,7 @@ async fn wave4_child_projection_e2e() {
 
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
     let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>,
+        http_backend.clone() as Arc<dyn OpenCodeBackend>
     ));
     let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
     let agent_task = tokio::spawn({
@@ -905,7 +974,8 @@ async fn wave4_child_projection_e2e() {
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
     let sid_seen = Arc::new(Mutex::new(String::new()));
 
-    let outcome: Result<(), AcpError> = Client.v1()
+    let outcome: Result<(), AcpError> = Client
+        .v1()
         .name("bridge-it-wave4")
         // A child bash ask (fixture rule bash=ask) must not hang the turn:
         // auto-allow once. The ask→reply routing to the child sessionID is
@@ -940,11 +1010,9 @@ async fn wave4_child_projection_e2e() {
             async move |cx| {
                 let _init = cx
                     .send_request(
-                        InitializeRequest::new(ProtocolVersion::V1)
-                            .client_capabilities(
-                                ClientCapabilities::new()
-                                    .subagents(acp::SubagentCapabilities::new()),
-                            ),
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
+                        ),
                     )
                     .block_task()
                     .await?;
@@ -971,11 +1039,8 @@ async fn wave4_child_projection_e2e() {
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new(SUBAGENT_PROMPT))],
                 ));
-                let resp = match tokio::time::timeout(
-                    Duration::from_secs(180),
-                    prompt.block_task(),
-                )
-                .await
+                let resp = match tokio::time::timeout(Duration::from_secs(180), prompt.block_task())
+                    .await
                 {
                     Ok(r) => r?,
                     Err(_) => {
@@ -988,7 +1053,10 @@ async fn wave4_child_projection_e2e() {
                 };
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-                client.delete_session(sid.0.as_ref()).await.expect("delete_session cleanup");
+                client
+                    .delete_session(sid.0.as_ref())
+                    .await
+                    .expect("delete_session cleanup");
                 Ok(())
             }
         })
@@ -1000,8 +1068,10 @@ async fn wave4_child_projection_e2e() {
     let sid = sid_seen.lock().expect("sid lock").clone();
     let updates = all_updates.lock().expect("updates lock");
     assert!(!updates.is_empty(), "no session updates collected");
-    let parent_updates: Vec<&SessionNotification> =
-        updates.iter().filter(|n| &*n.session_id.0 == sid.as_str()).collect();
+    let parent_updates: Vec<&SessionNotification> = updates
+        .iter()
+        .filter(|n| &*n.session_id.0 == sid.as_str())
+        .collect();
 
     // 1. Release 0.6.0 native subagents: the parent spawned a subagent —
     //    the announce (`tool_call_update` carrying `_meta.subagent_session_info`
@@ -1050,7 +1120,10 @@ async fn wave4_child_projection_e2e() {
         .iter()
         .filter(|n| &*n.session_id.0 == child_sid)
         .collect();
-    assert!(!child_updates.is_empty(), "child-addressed notifications exist");
+    assert!(
+        !child_updates.is_empty(),
+        "child-addressed notifications exist"
+    );
     assert!(
         child_updates.iter().any(|n| matches!(
             &n.update,
@@ -1059,10 +1132,9 @@ async fn wave4_child_projection_e2e() {
         "at least one child tool call completed"
     );
     assert!(
-        child_updates.iter().any(|n| matches!(
-            &n.update,
-            SessionUpdate::UserMessageChunk(_)
-        )),
+        child_updates
+            .iter()
+            .any(|n| matches!(&n.update, SessionUpdate::UserMessageChunk(_))),
         "the child's task prompt projects as its user message"
     );
 
@@ -1083,10 +1155,15 @@ async fn wave4_child_projection_e2e() {
     let SessionUpdate::ToolCallUpdate(cu) = &completion.update else {
         unreachable!()
     };
-    let info = cu.meta.as_ref().unwrap()["subagent_session_info"].as_object().unwrap().clone();
+    let info = cu.meta.as_ref().unwrap()["subagent_session_info"]
+        .as_object()
+        .unwrap()
+        .clone();
     assert_eq!(info["session_id"].as_str(), Some(child_sid.as_str()));
     let start = info["message_start_index"].as_u64().unwrap();
-    let end = info["message_end_index"].as_u64().expect("the closed slice has an end");
+    let end = info["message_end_index"]
+        .as_u64()
+        .expect("the closed slice has an end");
     assert!(end >= start, "slice covers the child transcript");
 
     // 4. The parent's own stream keeps parent content only; the announce
@@ -1118,9 +1195,9 @@ async fn wave4_child_projection_e2e() {
 /// 1×1 PNG (70 bytes): the smallest file that makes aft's hoisted `read`
 /// emit a data-URI file part.
 const PIXEL_PNG: [u8; 70] = [
-    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
-    0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80, 15,
-    0, 4, 133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80, 15, 0, 4,
+    133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
 /// Live aft-server coordinates come from the environment (never hardcode a
@@ -1167,7 +1244,8 @@ async fn run_image_read_turn(
          Then reply DONE with a one-sentence description of the image."
     );
 
-    let outcome: Result<(), AcpError> = Client.v1()
+    let outcome: Result<(), AcpError> = Client
+        .v1()
         .name("bridge-it-wave5")
         .on_receive_request(
             async move |req: acp::RequestPermissionRequest,
@@ -1223,19 +1301,22 @@ async fn run_image_read_turn(
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new(prompt_text))],
                 ));
-                let resp =
-                    match tokio::time::timeout(Duration::from_secs(180), prompt.block_task()).await
-                    {
-                        Ok(r) => r,
-                        Err(_) => panic!("live image-read turn did not finish within 180s"),
-                    };
+                let resp = match tokio::time::timeout(Duration::from_secs(180), prompt.block_task())
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => panic!("live image-read turn did not finish within 180s"),
+                };
                 let seen = match resp {
                     Ok(r) => TurnOutcome::Ended(r.stop_reason),
                     Err(e) => TurnOutcome::Failed(format!("{e}")),
                 };
                 *outcome_seen.lock().expect("outcome lock") = Some(seen);
 
-                client.delete_session(sid.0.as_ref()).await.expect("delete_session cleanup");
+                client
+                    .delete_session(sid.0.as_ref())
+                    .await
+                    .expect("delete_session cleanup");
                 Ok(())
             }
         })
@@ -1285,7 +1366,7 @@ async fn wave5_aft_image_passthrough_e2e() {
     // ---- phase 1: aft adaptation ON — the image reaches the ACP client ----
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
     let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>,
+        http_backend.clone() as Arc<dyn OpenCodeBackend>
     ));
     let (updates, outcome) = run_image_read_turn(Arc::clone(&svc), client.clone(), &dir).await;
     match &outcome {
@@ -1304,18 +1385,15 @@ async fn wave5_aft_image_passthrough_e2e() {
                 return false;
             };
             u.fields.status == Some(ToolCallStatus::Completed)
-                && u.fields
-                    .content
-                    .as_ref()
-                    .is_some_and(|blocks| {
-                        blocks.iter().any(|b| {
-                            matches!(
-                                b,
-                                acp::ToolCallContent::Content(c)
-                                    if matches!(c.content, acp::ContentBlock::Image(_))
-                            )
-                        })
+                && u.fields.content.as_ref().is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        matches!(
+                            b,
+                            acp::ToolCallContent::Content(c)
+                                if matches!(c.content, acp::ContentBlock::Image(_))
+                        )
                     })
+                })
         })
     };
     let census = |updates: &[SessionNotification]| {
@@ -1418,7 +1496,8 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<(), AcpError> = Client.v1()
+    let outcome: Result<(), AcpError> = Client
+        .v1()
         .name("bridge-it-wave5_5")
         .on_receive_request(
             async move |req: acp::RequestPermissionRequest,
@@ -1475,15 +1554,18 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
                          containing exactly one line: rung-ok. Then reply DONE.",
                     ))],
                 ));
-                let resp =
-                    match tokio::time::timeout(Duration::from_secs(180), prompt.block_task()).await
-                    {
-                        Ok(r) => r?,
-                        Err(_) => panic!("apply_patch turn did not finish within 180s"),
-                    };
+                let resp = match tokio::time::timeout(Duration::from_secs(180), prompt.block_task())
+                    .await
+                {
+                    Ok(r) => r?,
+                    Err(_) => panic!("apply_patch turn did not finish within 180s"),
+                };
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-                client.delete_session(sid.0.as_ref()).await.expect("delete_session cleanup");
+                client
+                    .delete_session(sid.0.as_ref())
+                    .await
+                    .expect("delete_session cleanup");
                 Ok(())
             }
         })
@@ -1504,9 +1586,13 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
         if u.fields.status != Some(ToolCallStatus::Completed) {
             continue;
         }
-        let Some(blocks) = &u.fields.content else { continue };
+        let Some(blocks) = &u.fields.content else {
+            continue;
+        };
         for b in blocks {
-            let ToolCallContent::Diff(d) = b else { continue };
+            let ToolCallContent::Diff(d) = b else {
+                continue;
+            };
             assert!(
                 d.path.to_string_lossy().ends_with("files-rung-e2e.txt"),
                 "diff path must be the absolute files[].filePath, got {}",

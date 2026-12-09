@@ -267,11 +267,16 @@ impl Supervisor {
         *attempt = None;
         let (_, budget) = self.io.start_timing();
         let deadline = Instant::now() + budget;
-        let result = timeout_at(deadline, self.connect(deadline)).await.unwrap_or_else(|_| {
-            Err(SupervisorError::Unavailable {
-                message: format!("OpenCode readiness timed out after {}s; check `opencode service status`", budget.as_secs()),
-            })
-        });
+        let result = timeout_at(deadline, self.connect(deadline))
+            .await
+            .unwrap_or_else(|_| {
+                Err(SupervisorError::Unavailable {
+                    message: format!(
+                        "OpenCode readiness timed out after {}s; check `opencode service status`",
+                        budget.as_secs()
+                    ),
+                })
+            });
         *attempt = Some(result.clone());
         result
     }
@@ -286,8 +291,10 @@ impl Supervisor {
                 Ok(()) => return Ok(()),
                 // The server answers — starting another daemon would fight it
                 // for the single-writer lease and fix nothing anyway.
-                Err(e) if !conn.config.from_service_file()
-                    || !matches!(e, ProbeError::Unreachable { .. }) => {
+                Err(e)
+                    if !conn.config.from_service_file()
+                        || !matches!(e, ProbeError::Unreachable { .. }) =>
+                {
                     return Err(SupervisorError::Unavailable {
                         message: e.to_string(),
                     });
@@ -404,9 +411,23 @@ impl Supervisor {
 
         let (poll, budget) = self.io.start_timing();
         if let Some(reg) = self.io.read_registration() {
-            let password = reg.password.or_else(|| cfg.as_ref().map(|c| c.password.clone())).unwrap_or_default();
-            if matches!(timeout_at((Instant::now() + Duration::from_secs(2)).min(deadline), self.io.probe(&reg.url, &password)).await, Ok(Ok(()))) {
-                return self.adopt(ConnectionConfig { base_url: reg.url, password, source: reg.path });
+            let password = reg
+                .password
+                .or_else(|| cfg.as_ref().map(|c| c.password.clone()))
+                .unwrap_or_default();
+            if matches!(
+                timeout_at(
+                    (Instant::now() + Duration::from_secs(2)).min(deadline),
+                    self.io.probe(&reg.url, &password)
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                return self.adopt(ConnectionConfig {
+                    base_url: reg.url,
+                    password,
+                    source: reg.path,
+                });
             }
         }
         if let Err(attempt) = self.io.spawn_daemon() {
@@ -707,7 +728,10 @@ mod tests {
         assert_eq!(first.to_string(), second.to_string());
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
 
-        supervisor.ensure_ready().await.expect_err("daemon is still unavailable");
+        supervisor
+            .ensure_ready()
+            .await
+            .expect_err("daemon is still unavailable");
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 2);
     }
 

@@ -226,8 +226,14 @@ mod tests {
         assert_eq!(parse(&["prog", "--help"]), ParseOutcome::Help);
         assert_eq!(parse(&["prog", "--version"]), ParseOutcome::Version);
         // Even when combined with --attach arguments.
-        assert_eq!(parse(&["prog", "--attach", "http://x", "--help"]), ParseOutcome::Help);
-        assert_eq!(parse(&["prog", "--attach", "--version"]), ParseOutcome::Version);
+        assert_eq!(
+            parse(&["prog", "--attach", "http://x", "--help"]),
+            ParseOutcome::Help
+        );
+        assert_eq!(
+            parse(&["prog", "--attach", "--version"]),
+            ParseOutcome::Version
+        );
     }
 
     #[test]
@@ -255,7 +261,10 @@ mod tests {
         }
         // Help/version still win over the deferred bare-attach error.
         assert_eq!(parse(&["prog", "--attach", "--help"]), ParseOutcome::Help);
-        assert_eq!(parse(&["prog", "--attach", "--version"]), ParseOutcome::Version);
+        assert_eq!(
+            parse(&["prog", "--attach", "--version"]),
+            ParseOutcome::Version
+        );
     }
 
     #[test]
@@ -327,7 +336,13 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(&["prog", "--no-aft", "--zed-git-add", "--attach", "http://127.0.0.1:44041"]),
+            parse(&[
+                "prog",
+                "--no-aft",
+                "--zed-git-add",
+                "--attach",
+                "http://127.0.0.1:44041"
+            ]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::ExplicitUrl("http://127.0.0.1:44041".into()),
                 no_aft: true,
@@ -392,7 +407,10 @@ mod tests {
     fn unknown_token_is_a_usage_error() {
         match parse(&["prog", "--frobnicate"]) {
             ParseOutcome::Error(msg) => {
-                assert!(msg.contains("--frobnicate"), "message names the token: {msg}");
+                assert!(
+                    msg.contains("--frobnicate"),
+                    "message names the token: {msg}"
+                );
                 assert!(msg.contains("--help"), "message points at --help: {msg}");
             }
             other => panic!("expected Error, got {other:?}"),

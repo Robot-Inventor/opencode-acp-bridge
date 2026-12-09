@@ -28,13 +28,17 @@ impl HttpBackend {
     /// connection mode allows it (default service-file setup, or nothing
     /// configured — never for `--attach` / `OPENCODE_URL`).
     pub fn for_mode(mode: ConnectMode) -> Self {
-        Self { conn: Arc::new(Supervisor::new(mode)) }
+        Self {
+            conn: Arc::new(Supervisor::new(mode)),
+        }
     }
 
     /// Pin a pre-established client: never resolve, never start anything
     /// (in-process integration tests against a server they manage).
     pub fn new(client: OpencodeClient) -> Self {
-        Self { conn: Arc::new(Supervisor::pinned(client)) }
+        Self {
+            conn: Arc::new(Supervisor::pinned(client)),
+        }
     }
 
     /// The current client snapshot (`None` until the first successful probe).
@@ -156,8 +160,12 @@ impl OpenCodeBackend for HttpBackend {
                     agents: None,
                     // Skill attachment = `{id}` (the wire's only REQUIRED key —
                     // `name`/`text`/`mention` are optional echo metadata).
-                    skills: (!skills.is_empty())
-                        .then(|| skills.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>()),
+                    skills: (!skills.is_empty()).then(|| {
+                        skills
+                            .iter()
+                            .map(|id| serde_json::json!({ "id": id }))
+                            .collect::<Vec<_>>()
+                    }),
                     metadata: None,
                 };
                 // Release 0.5.0: report the enqueued user message's inbox id —
@@ -202,7 +210,10 @@ impl OpenCodeBackend for HttpBackend {
                     name,
                     text,
                     files: (!files.is_empty()).then(|| {
-                        files.iter().map(|f| serde_json::to_value(f).unwrap_or_default()).collect::<Vec<_>>()
+                        files
+                            .iter()
+                            .map(|f| serde_json::to_value(f).unwrap_or_default())
+                            .collect::<Vec<_>>()
                     }),
                     agents: None,
                     skills: None,
@@ -245,7 +256,9 @@ impl OpenCodeBackend for HttpBackend {
     fn event_stream_global(&self) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
         let conn = Arc::clone(&self.conn);
         Box::pin(async move {
-            let client = conn.client().ok_or_else(|| anyhow::anyhow!("OpenCode is not initialized"))?;
+            let client = conn
+                .client()
+                .ok_or_else(|| anyhow::anyhow!("OpenCode is not initialized"))?;
             Ok(crate::opencode::sse::event_stream_with(client, move || {
                 conn.client().expect("OpenCode connection was initialized")
             })
@@ -266,8 +279,13 @@ impl OpenCodeBackend for HttpBackend {
             let request_id = request_id.clone();
             let decision = decision.clone();
             async move {
-                let req = crate::dto::PermissionReplyRequest { decision, message: None };
-                client.permission_reply(&session_id, &request_id, &req).await?;
+                let req = crate::dto::PermissionReplyRequest {
+                    decision,
+                    message: None,
+                };
+                client
+                    .permission_reply(&session_id, &request_id, &req)
+                    .await?;
                 Ok(())
             }
         }))
@@ -439,8 +457,10 @@ impl OpenCodeBackend for HttpBackend {
     ) -> BoxFuture<'_, Result<SessionList, anyhow::Error>> {
         let directory = directory.map(str::to_string);
         // ACP cursor is opaque — forward it as the wire `next` token.
-        let cursor =
-            cursor.map(|c| crate::dto::Cursor { previous: None, next: Some(c.to_string()) });
+        let cursor = cursor.map(|c| crate::dto::Cursor {
+            previous: None,
+            next: Some(c.to_string()),
+        });
         Box::pin(self.call(move |client| {
             let directory = directory.clone();
             let cursor = cursor.clone();
@@ -562,7 +582,7 @@ mod tests {
     use super::*;
     use crate::bridge::args::ConnectMode;
     use crate::bridge::supervisor::test_support::{
-        env_with_service_file, registration, temp_home, write_service_file, FakeIo, FakeProbe,
+        FakeIo, FakeProbe, env_with_service_file, registration, temp_home, write_service_file,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -592,7 +612,9 @@ mod tests {
     }
 
     fn backend_with_io(io: FakeIo) -> HttpBackend {
-        HttpBackend { conn: Arc::new(Supervisor::with_io(ConnectMode::Default, Box::new(io))) }
+        HttpBackend {
+            conn: Arc::new(Supervisor::with_io(ConnectMode::Default, Box::new(io))),
+        }
     }
 
     /// A service file whose port is guaranteed dead, so the first real call
@@ -635,14 +657,21 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly one retry");
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 1, "one daemon spawn");
         let client = backend.client().expect("connection adopted");
-        assert_eq!(client.base_url(), reg.url, "the retry runs on the restarted server");
+        assert_eq!(
+            client.base_url(),
+            reg.url,
+            "the retry runs on the restarted server"
+        );
     }
 
     #[tokio::test]
     async fn non_connect_errors_are_not_retried() {
         // An HTTP error means the request REACHED the server — retrying
         // could double-deliver it (e.g. a prompt).
-        let io = FakeIo::new(env_with_service_file(temp_home("call-http")), &[FakeProbe::Ok]);
+        let io = FakeIo::new(
+            env_with_service_file(temp_home("call-http")),
+            &[FakeProbe::Ok],
+        );
         let spawn_calls = Arc::clone(&io.spawn_calls);
         let backend = backend_with_io(io);
 
@@ -663,7 +692,10 @@ mod tests {
             }) as BoxFuture<'static, Result<(), anyhow::Error>>
         };
 
-        let err = backend.call(op).await.expect_err("the HTTP error propagates");
+        let err = backend
+            .call(op)
+            .await
+            .expect_err("the HTTP error propagates");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry");
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 0, "no start attempt");
         assert!(err.to_string().contains("HTTP 500"), "{err}");
@@ -681,7 +713,9 @@ mod tests {
                 FakeProbe::Unreachable,
             ],
         )
-        .with_spawn(Err("the `opencode` executable was not found on PATH".to_string()));
+        .with_spawn(Err(
+            "the `opencode` executable was not found on PATH".to_string()
+        ));
         let backend = backend_with_io(io);
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -690,9 +724,19 @@ mod tests {
             .await
             .expect_err("the failed start surfaces");
 
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry when the start fails");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no retry when the start fails"
+        );
         let text = err.to_string();
-        assert!(text.contains("unreachable"), "original error present: {text}");
-        assert!(text.contains("not found on PATH"), "start outcome present: {text}");
+        assert!(
+            text.contains("unreachable"),
+            "original error present: {text}"
+        );
+        assert!(
+            text.contains("not found on PATH"),
+            "start outcome present: {text}"
+        );
     }
 }

@@ -241,7 +241,11 @@ pub struct PromptFile {
 }
 
 impl PromptFile {
-    pub fn new(uri: impl Into<String>, filename: impl Into<String>, mime: impl Into<String>) -> Self {
+    pub fn new(
+        uri: impl Into<String>,
+        filename: impl Into<String>,
+        mime: impl Into<String>,
+    ) -> Self {
         let filename = filename.into();
         Self {
             kind: "file",
@@ -657,9 +661,7 @@ pub enum Part {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolState {
     /// Input still streaming as raw JSON text.
-    Streaming {
-        input: String,
-    },
+    Streaming { input: String },
     /// Executing.
     Running {
         input: Value,
@@ -703,7 +705,9 @@ impl ToolState {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolContent {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     /// A file reference in tool output — produced by the aft tool-call hoist
     /// (aft v0.58.0) for image reads: `{type: "file", uri: "data:image/png;base64,…",
     /// mime: "image/png"}`. The uri is a data-URI; the mime drives the ACP
@@ -1574,8 +1578,14 @@ mod tests {
             );
             decoded += 1;
         }
-        assert!(decoded > 20, "expected a real turn, got {decoded} relevant frames");
-        assert!(envelopes > decoded, "fixture should contain skipped kinds too");
+        assert!(
+            decoded > 20,
+            "expected a real turn, got {decoded} relevant frames"
+        );
+        assert!(
+            envelopes > decoded,
+            "fixture should contain skipped kinds too"
+        );
     }
 
     /// Release 0.8.5: the synthetic form capture decodes end-to-end — the
@@ -1667,10 +1677,9 @@ mod tests {
             if line.is_empty() || line == ": heartbeat" {
                 continue;
             }
-            let env: EventEnvelope = serde_json::from_str(
-                line.strip_prefix("data: ").expect("data: prefix"),
-            )
-            .expect("envelope parses");
+            let env: EventEnvelope =
+                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
+                    .expect("envelope parses");
             envelopes += 1;
             let skipped = env.kind.starts_with("rpc.")
                 || matches!(
@@ -1684,8 +1693,9 @@ mod tests {
             if skipped {
                 continue;
             }
-            let event = decode_event(&env.kind, &env.data)
-                .unwrap_or_else(|| panic!("frame kind `{}` must decode to a typed event", env.kind));
+            let event = decode_event(&env.kind, &env.data).unwrap_or_else(|| {
+                panic!("frame kind `{}` must decode to a typed event", env.kind)
+            });
             if let SessionEvent::PermissionAsked(pa) = event {
                 asked = Some(pa);
             }
@@ -1700,10 +1710,22 @@ mod tests {
         assert_eq!(asked.metadata.as_ref(), Some(&serde_json::Map::new()));
         let source = asked.source.expect("source present");
         assert_eq!(source.kind.as_deref(), Some("tool"));
-        assert!(source.messageID.as_deref().unwrap_or("").starts_with("msg_"));
+        assert!(
+            source
+                .messageID
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("msg_")
+        );
         assert!(source.id.starts_with("call_"));
-        assert!(decoded > 5, "expected a real turn, got {decoded} relevant frames");
-        assert!(envelopes > decoded, "fixture should contain skipped kinds too");
+        assert!(
+            decoded > 5,
+            "expected a real turn, got {decoded} relevant frames"
+        );
+        assert!(
+            envelopes > decoded,
+            "fixture should contain skipped kinds too"
+        );
     }
 
     /// Wave 3: the post-reply resume capture decodes fully, including the
@@ -1719,10 +1741,9 @@ mod tests {
             if line.is_empty() || line == ": heartbeat" {
                 continue;
             }
-            let env: EventEnvelope = serde_json::from_str(
-                line.strip_prefix("data: ").expect("data: prefix"),
-            )
-            .expect("envelope parses");
+            let env: EventEnvelope =
+                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
+                    .expect("envelope parses");
             match env.kind.as_str() {
                 "server.connected" | "project.updated" => continue,
                 "permission.replied" => {
@@ -1745,8 +1766,14 @@ mod tests {
             }
             decoded += 1;
         }
-        assert!(saw_replied, "fixture must contain the permission.replied echo");
-        assert!(decoded > 10, "expected the resumed turn, got {decoded} relevant frames");
+        assert!(
+            saw_replied,
+            "fixture must contain the permission.replied echo"
+        );
+        assert!(
+            decoded > 10,
+            "expected the resumed turn, got {decoded} relevant frames"
+        );
         assert!(
             raw.contains("session.execution.succeeded"),
             "fixture resumes to a successful turn end"
@@ -1813,16 +1840,29 @@ mod tests {
                     | "session.tool.called"
                     | "session.tool.success"
                     | "session.tool.progress"
-            ) && env.data.get("sessionID").and_then(|v| v.as_str()) != Some("ses_f0434a963ffendAHE24ngf0ScP")
+            ) && env.data.get("sessionID").and_then(|v| v.as_str())
+                != Some("ses_f0434a963ffendAHE24ngf0ScP")
             {
                 child_tool_events += 1;
             }
             decoded += 1;
         }
-        assert!(decoded > 100, "expected the full subagent turns, got {decoded} frames");
-        assert!(created_with_parent >= 2, "children announced with parentID: {created_with_parent}");
-        assert!(child_tool_events >= 4, "child tool events ride their own sessionID");
-        assert!(saw_model_updated && saw_provider_updated, "catalog reload events present");
+        assert!(
+            decoded > 100,
+            "expected the full subagent turns, got {decoded} frames"
+        );
+        assert!(
+            created_with_parent >= 2,
+            "children announced with parentID: {created_with_parent}"
+        );
+        assert!(
+            child_tool_events >= 4,
+            "child tool events ride their own sessionID"
+        );
+        assert!(
+            saw_model_updated && saw_provider_updated,
+            "catalog reload events present"
+        );
     }
 
     /// Release 0.8.0: `step.ended.files` decodes defensively — a string
@@ -1893,7 +1933,12 @@ mod tests {
                         panic!("wrong variant");
                     };
                     assert_eq!(started.reason.as_deref(), Some("manual"));
-                    assert!(started.inputID.as_deref().is_some_and(|i| i.starts_with("msg_")));
+                    assert!(
+                        started
+                            .inputID
+                            .as_deref()
+                            .is_some_and(|i| i.starts_with("msg_"))
+                    );
                     saw_started = true;
                 }
                 "session.compaction.failed" => {
@@ -1917,8 +1962,14 @@ mod tests {
                 }
             }
         }
-        assert!(saw_started && saw_failed, "compaction started+failed frames present");
-        assert!(raw.contains("session.execution.succeeded"), "compact run ends the turn");
+        assert!(
+            saw_started && saw_failed,
+            "compaction started+failed frames present"
+        );
+        assert!(
+            raw.contains("session.execution.succeeded"),
+            "compact run ends the turn"
+        );
     }
 
     /// The persisted tool part must expose the diff-fix data source.
@@ -1929,7 +1980,11 @@ mod tests {
         let mut found = false;
         for record in &env.data {
             for part in record.content.iter().flatten() {
-                if let Part::Tool { state: ToolState::Completed { metadata, .. }, .. } = part {
+                if let Part::Tool {
+                    state: ToolState::Completed { metadata, .. },
+                    ..
+                } = part
+                {
                     let meta = metadata.as_ref().expect("completed tool has metadata");
                     let fd = meta.filediff.as_ref().expect("filediff present");
                     assert!(
@@ -1985,7 +2040,10 @@ mod tests {
                 None => panic!("frame kind `{}` must decode to a typed event", env.kind),
             }
         }
-        assert!(decoded_kinds > 10, "expected a real turn, got {decoded_kinds} non-tool frames");
+        assert!(
+            decoded_kinds > 10,
+            "expected a real turn, got {decoded_kinds} non-tool frames"
+        );
         successes
     }
 
@@ -2016,14 +2074,27 @@ mod tests {
         }
         let edit = &successes[1].1;
         let edit_meta = edit.metadata.as_ref().expect("edit metadata");
-        assert!(edit_meta.filediff.is_some(), "edit carries the structured filediff");
+        assert!(
+            edit_meta.filediff.is_some(),
+            "edit carries the structured filediff"
+        );
         assert!(edit_meta.diff.is_some(), "edit carries the diff string too");
-        let patch_meta = successes[2].1.metadata.as_ref().expect("apply_patch metadata");
+        let patch_meta = successes[2]
+            .1
+            .metadata
+            .as_ref()
+            .expect("apply_patch metadata");
         assert!(patch_meta.filediff.is_none(), "apply_patch has no filediff");
-        assert!(patch_meta.diff.is_some(), "apply_patch carries only the diff string");
+        assert!(
+            patch_meta.diff.is_some(),
+            "apply_patch carries only the diff string"
+        );
         // files[] — the structured apply_patch payload — must decode with
         // its wire field names (`filePath`/`relativePath`/`type`/`patch`).
-        let files = patch_meta.files.as_ref().expect("apply_patch files[] present");
+        let files = patch_meta
+            .files
+            .as_ref()
+            .expect("apply_patch files[] present");
         assert_eq!(files.len(), 1);
         let entry = &files[0];
         assert_eq!(
@@ -2057,9 +2128,15 @@ mod tests {
         assert_eq!(content.len(), 2, "text + file");
         assert!(matches!(&content[0], ToolContent::Text { .. }));
         let ToolContent::File { uri, mime } = &content[1] else {
-            panic!("file part must decode to the File variant, got {:?}", content[1]);
+            panic!(
+                "file part must decode to the File variant, got {:?}",
+                content[1]
+            );
         };
-        assert!(uri.starts_with("data:image/png;base64,"), "data-URI on the wire");
+        assert!(
+            uri.starts_with("data:image/png;base64,"),
+            "data-URI on the wire"
+        );
         assert_eq!(mime.as_deref(), Some("image/png"));
         assert!(matches!(&content[1], ToolContent::File { .. }));
     }

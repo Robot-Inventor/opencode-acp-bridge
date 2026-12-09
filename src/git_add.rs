@@ -267,7 +267,11 @@ mod tests {
         state.add("sub/a.txt");
         let mut pending = state.pending();
         pending.sort();
-        assert_eq!(pending, vec!["notes.txt", "sub/a.txt"], "raw strings, deduped");
+        assert_eq!(
+            pending,
+            vec!["notes.txt", "sub/a.txt"],
+            "raw strings, deduped"
+        );
         state.clear();
         assert!(state.is_empty());
     }
@@ -364,7 +368,13 @@ mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)
-            .args(["-c", "diff.renames=false", "diff", "--cached", "--name-only"])
+            .args([
+                "-c",
+                "diff.renames=false",
+                "diff",
+                "--cached",
+                "--name-only",
+            ])
             .output()
             .expect("git diff runs in tests");
         assert!(out.status.success());

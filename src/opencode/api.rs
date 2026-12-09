@@ -61,10 +61,7 @@ const AUTH_USER: &str = "opencode";
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("invalid base URL `{given}`: {detail}")]
-    BadBase {
-        given: String,
-        detail: String,
-    },
+    BadBase { given: String, detail: String },
     #[error("HTTP {status} on {method} {path}: {body}")]
     Http {
         status: u16,
@@ -206,12 +203,19 @@ impl OpencodeClient {
 
     /// Execute a request, map transport failures, and surface non-2xx as
     /// [`ApiError::Http`] (body truncated to 500 chars).
-    async fn execute(&self, method: Method, url: Url, body: Option<String>) -> Result<Response, ApiError> {
+    async fn execute(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<String>,
+    ) -> Result<Response, ApiError> {
         let method_name = method.to_string();
         let path = url.path().to_string();
         let mut rb = self.request(method, url);
         if let Some(json) = body {
-            rb = rb.header(CONTENT_TYPE, HeaderValue::from_static("application/json")).body(json);
+            rb = rb
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(json);
         }
         let resp = rb.send().await.map_err(|source| ApiError::Transport {
             method: method_name.clone(),
@@ -253,13 +257,23 @@ impl OpencodeClient {
     }
 
     /// Execute and ignore the body (204-style mutations; also tolerates 200).
-    async fn send_unit(&self, method: Method, url: Url, body: Option<String>) -> Result<(), ApiError> {
+    async fn send_unit(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<String>,
+    ) -> Result<(), ApiError> {
         self.execute(method, url, body).await?;
         Ok(())
     }
 
     /// Serialize a request body, mapping failures to [`ApiError::Encode`].
-    fn encode<T: Serialize + ?Sized>(&self, method: &Method, url: &Url, value: &T) -> Result<String, ApiError> {
+    fn encode<T: Serialize + ?Sized>(
+        &self,
+        method: &Method,
+        url: &Url,
+        value: &T,
+    ) -> Result<String, ApiError> {
         serde_json::to_string(value).map_err(|source| ApiError::Encode {
             method: method.to_string(),
             path: url.path().to_string(),
@@ -272,10 +286,16 @@ impl OpencodeClient {
     // ------------------------------------------------------------
 
     /// `POST /api/session` — create a session in `req.location.directory`.
-    pub async fn create_session(&self, req: &SessionCreateRequest) -> Result<SessionInfo, ApiError> {
+    pub async fn create_session(
+        &self,
+        req: &SessionCreateRequest,
+    ) -> Result<SessionInfo, ApiError> {
         let url = self.endpoint_url("/session");
         let body = self.encode(&Method::POST, &url, req)?;
-        Ok(self.send_json::<SessionInfo>(Method::POST, url, Some(body)).await?.data)
+        Ok(self
+            .send_json::<SessionInfo>(Method::POST, url, Some(body))
+            .await?
+            .data)
     }
 
     /// `GET /api/session?directory=&cursor=` — list sessions, newest first.
@@ -298,13 +318,17 @@ impl OpencodeClient {
                 q.append_pair("cursor", &token);
             }
         }
-        self.send_json::<Vec<SessionInfo>>(Method::GET, url, None).await
+        self.send_json::<Vec<SessionInfo>>(Method::GET, url, None)
+            .await
     }
 
     /// `GET /api/session/{id}`.
     pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}", encode_segment(session_id)));
-        Ok(self.send_json::<SessionInfo>(Method::GET, url, None).await?.data)
+        Ok(self
+            .send_json::<SessionInfo>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `GET /api/session?parentID=<id>` — the child (subagent) sessions of
@@ -315,7 +339,8 @@ impl OpencodeClient {
     pub async fn list_children(&self, parent_id: &str) -> Result<Vec<SessionInfo>, ApiError> {
         let mut url = self.endpoint_url("/session");
         url.query_pairs_mut().append_pair("parentID", parent_id);
-        self.send_json::<Vec<SessionInfo>>(Method::GET, url, None).await
+        self.send_json::<Vec<SessionInfo>>(Method::GET, url, None)
+            .await
             .map(|env| env.data)
     }
 
@@ -343,15 +368,20 @@ impl OpencodeClient {
         let url = self.endpoint_url("/session/active");
         self.send_json::<serde_json::Map<String, Value>>(Method::GET, url, None)
             .await
-            .map(|env| env.data.into_iter().map(|(session_id, _)| session_id).collect())
+            .map(|env| {
+                env.data
+                    .into_iter()
+                    .map(|(session_id, _)| session_id)
+                    .collect()
+            })
     }
 
     pub async fn session_inbox(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/inbox",
-            encode_segment(session_id)
-        ));
-        Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
+        let url = self.endpoint_url(&format!("/session/{}/inbox", encode_segment(session_id)));
+        Ok(self
+            .send_json::<Vec<Value>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     fn cancel_inbox_url(&self, session_id: &str, inbox_id: &str) -> Url {
@@ -384,11 +414,19 @@ impl OpencodeClient {
     ///
     /// OpenAPI also allows `metadata` / `permissions` on this endpoint; add
     /// fields to [`SessionPatchRequest`] when the mapping lane needs them.
-    pub async fn patch_session(&self, session_id: &str, title: Option<&str>) -> Result<(), ApiError> {
+    pub async fn patch_session(
+        &self,
+        session_id: &str,
+        title: Option<&str>,
+    ) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!("/session/{}", encode_segment(session_id)));
-        let body = self.encode(&Method::PATCH, &url, &SessionPatchRequest {
-            title: title.map(str::to_string),
-        })?;
+        let body = self.encode(
+            &Method::PATCH,
+            &url,
+            &SessionPatchRequest {
+                title: title.map(str::to_string),
+            },
+        )?;
         self.send_unit(Method::PATCH, url, Some(body)).await
     }
 
@@ -406,18 +444,32 @@ impl OpencodeClient {
     ///
     /// Returns **immediately** with the inbox user message; the turn plays out
     /// on the event stream (`sse::event_stream`).
-    pub async fn prompt(&self, session_id: &str, req: &PromptRequest) -> Result<InboxUserMessage, ApiError> {
+    pub async fn prompt(
+        &self,
+        session_id: &str,
+        req: &PromptRequest,
+    ) -> Result<InboxUserMessage, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/prompt", encode_segment(session_id)));
         let body = self.encode(&Method::POST, &url, req)?;
-        Ok(self.send_json::<InboxUserMessage>(Method::POST, url, Some(body)).await?.data)
+        Ok(self
+            .send_json::<InboxUserMessage>(Method::POST, url, Some(body))
+            .await?
+            .data)
     }
 
     /// `POST /api/session/{id}/command` — run a registered agent command by
     /// name (mirrors prompt; response is the enqueued inbox user message).
-    pub async fn command(&self, session_id: &str, req: &CommandRequest) -> Result<InboxUserMessage, ApiError> {
+    pub async fn command(
+        &self,
+        session_id: &str,
+        req: &CommandRequest,
+    ) -> Result<InboxUserMessage, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/command", encode_segment(session_id)));
         let body = self.encode(&Method::POST, &url, req)?;
-        Ok(self.send_json::<InboxUserMessage>(Method::POST, url, Some(body)).await?.data)
+        Ok(self
+            .send_json::<InboxUserMessage>(Method::POST, url, Some(body))
+            .await?
+            .data)
     }
 
     /// `POST /api/session/{id}/compact` — request compaction of the session.
@@ -467,7 +519,10 @@ impl OpencodeClient {
     ///
     /// Unlike the rest, this answers a **bare** `{"interrupted": bool}`.
     pub async fn interrupt(&self, session_id: &str) -> Result<InterruptResponse, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/interrupt", encode_segment(session_id)));
+        let url = self.endpoint_url(&format!(
+            "/session/{}/interrupt",
+            encode_segment(session_id)
+        ));
         let resp = self.execute(Method::POST, url, None).await?;
         let path = resp.url().path().to_string();
         let bytes = resp.bytes().await.map_err(|source| ApiError::Transport {
@@ -484,12 +539,23 @@ impl OpencodeClient {
 
     /// `POST /api/session/{id}/fork` — fork the session, optionally at a
     /// boundary message.
-    pub async fn fork(&self, session_id: &str, before: Option<&str>) -> Result<SessionInfo, ApiError> {
+    pub async fn fork(
+        &self,
+        session_id: &str,
+        before: Option<&str>,
+    ) -> Result<SessionInfo, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/fork", encode_segment(session_id)));
-        let body = self.encode(&Method::POST, &url, &ForkRequest {
-            before: before.map(str::to_string),
-        })?;
-        Ok(self.send_json::<SessionInfo>(Method::POST, url, Some(body)).await?.data)
+        let body = self.encode(
+            &Method::POST,
+            &url,
+            &ForkRequest {
+                before: before.map(str::to_string),
+            },
+        )?;
+        Ok(self
+            .send_json::<SessionInfo>(Method::POST, url, Some(body))
+            .await?
+            .data)
     }
 
     /// `POST /api/session/{id}/model` — switch the session model (204).
@@ -513,8 +579,13 @@ impl OpencodeClient {
     /// `session/load` failed outright with `missing field \`filePath\``.
     /// The record is now skipped with a warning — the same tolerance the
     /// replay layer already grants to per-message mapping failures.
-    pub async fn messages(&self, session_id: &str, cursor: Option<&Cursor>) -> Result<MessagesEnvelope, ApiError> {
-        let mut url = self.endpoint_url(&format!("/session/{}/message", encode_segment(session_id)));
+    pub async fn messages(
+        &self,
+        session_id: &str,
+        cursor: Option<&Cursor>,
+    ) -> Result<MessagesEnvelope, ApiError> {
+        let mut url =
+            self.endpoint_url(&format!("/session/{}/message", encode_segment(session_id)));
         {
             let mut q = url.query_pairs_mut();
             if let Some(token) = cursor_token(cursor) {
@@ -530,13 +601,20 @@ impl OpencodeClient {
     }
 
     /// `GET /api/session/{id}/message/{messageID}` — one record.
-    pub async fn message_detail(&self, session_id: &str, message_id: &str) -> Result<MessageRecord, ApiError> {
+    pub async fn message_detail(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<MessageRecord, ApiError> {
         let url = self.endpoint_url(&format!(
             "/session/{}/message/{}",
             encode_segment(session_id),
             encode_segment(message_id)
         ));
-        Ok(self.send_json::<MessageRecord>(Method::GET, url, None).await?.data)
+        Ok(self
+            .send_json::<MessageRecord>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `DELETE /api/session/{id}/message/{messageID}` (204).
@@ -558,8 +636,14 @@ impl OpencodeClient {
     /// Untyped until the permission event type is verified live (see
     /// docs/opencode-api.md "Unverified event names").
     pub async fn list_permissions(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/permission", encode_segment(session_id)));
-        Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
+        let url = self.endpoint_url(&format!(
+            "/session/{}/permission",
+            encode_segment(session_id)
+        ));
+        Ok(self
+            .send_json::<Vec<Value>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `POST /api/session/{id}/permission/{requestID}/reply`.
@@ -635,20 +719,26 @@ impl OpencodeClient {
     /// bracketed form — the plain `location` key is not a filter.
     pub async fn agents(&self, directory: &str) -> Result<Vec<AgentInfo>, ApiError> {
         let mut url = self.endpoint_url("/agent");
-        url.query_pairs_mut().append_pair("location[directory]", directory);
-        Ok(self.send_json::<Vec<AgentInfo>>(Method::GET, url, None).await?.data)
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        Ok(self
+            .send_json::<Vec<AgentInfo>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `POST /api/session/{id}/agent` body `{"agent": "<id>"}` → 204.
     /// Switches the agent running a session (the ACP `session/set_mode`
     /// wire; wire-verified: 204 with no body).
-    pub async fn set_session_agent(
-        &self,
-        session_id: &str,
-        agent: &str,
-    ) -> Result<(), ApiError> {
+    pub async fn set_session_agent(&self, session_id: &str, agent: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/agent", encode_segment(session_id)));
-        let body = self.encode(&Method::POST, &url, &SessionAgentRequest { agent: agent.to_string() })?;
+        let body = self.encode(
+            &Method::POST,
+            &url,
+            &SessionAgentRequest {
+                agent: agent.to_string(),
+            },
+        )?;
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
@@ -657,8 +747,12 @@ impl OpencodeClient {
     /// session's cwd, official-adapter parity: `command.list({location})`).
     pub async fn commands(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         let mut url = self.endpoint_url("/command");
-        url.query_pairs_mut().append_pair("location[directory]", directory);
-        Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        Ok(self
+            .send_json::<Vec<Value>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `GET /api/skill?location[directory]=<cwd>` → `{location, data:
@@ -666,21 +760,31 @@ impl OpencodeClient {
     /// (`location[directory]`, not the plain key).
     pub async fn skills(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         let mut url = self.endpoint_url("/skill");
-        url.query_pairs_mut().append_pair("location[directory]", directory);
-        Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        Ok(self
+            .send_json::<Vec<Value>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `GET /api/model` → `{data: [{id, modelID, providerID, name}…]}`.
     pub async fn models(&self) -> Result<Vec<ModelInfo>, ApiError> {
         let url = self.endpoint_url("/model");
-        Ok(self.send_json::<Vec<ModelInfo>>(Method::GET, url, None).await?.data)
+        Ok(self
+            .send_json::<Vec<ModelInfo>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `GET /api/provider` → `{data: [{id, name, activation, package}…]}`
     /// (settings deliberately not modeled — may hold credentials).
     pub async fn providers(&self) -> Result<Vec<ProviderInfo>, ApiError> {
         let url = self.endpoint_url("/provider");
-        Ok(self.send_json::<Vec<ProviderInfo>>(Method::GET, url, None).await?.data)
+        Ok(self
+            .send_json::<Vec<ProviderInfo>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 
     /// `GET /api/config` — configuration documents. **Bare array**, not
@@ -704,14 +808,16 @@ impl OpencodeClient {
     /// `GET /api/session/{id}/diff` — `{data: [...]}`.
     pub async fn diff(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/diff", encode_segment(session_id)));
-        Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
+        Ok(self
+            .send_json::<Vec<Value>>(Method::GET, url, None)
+            .await?
+            .data)
     }
 }
 
 /// Pick the pagination token to send: `next` wins, else `previous`.
 fn cursor_token(cursor: Option<&Cursor>) -> Option<String> {
-    cursor
-        .and_then(|c| c.next.clone().or_else(|| c.previous.clone()))
+    cursor.and_then(|c| c.next.clone().or_else(|| c.previous.clone()))
 }
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved chars only).
@@ -719,7 +825,9 @@ fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -814,10 +922,16 @@ mod tests {
         );
         // trailing-slash base must not double the separator
         let c2 = OpencodeClient::new("http://127.0.0.1:44041/", "x").expect("valid");
-        assert_eq!(c2.endpoint_url("/model").as_str(), "http://127.0.0.1:44041/api/model");
+        assert_eq!(
+            c2.endpoint_url("/model").as_str(),
+            "http://127.0.0.1:44041/api/model"
+        );
         // existing base path is preserved
         let c3 = OpencodeClient::new("http://127.0.0.1:44041/proxy", "x").expect("valid");
-        assert_eq!(c3.endpoint_url("/session").as_str(), "http://127.0.0.1:44041/proxy/api/session");
+        assert_eq!(
+            c3.endpoint_url("/session").as_str(),
+            "http://127.0.0.1:44041/proxy/api/session"
+        );
     }
 
     #[test]
@@ -853,8 +967,16 @@ mod tests {
     #[test]
     fn basic_auth_header_is_fixed_user_plus_password() {
         let c = client();
-        let req = c.request(Method::GET, c.endpoint_url("/session")).build().expect("build");
-        let auth = req.headers().get(AUTHORIZATION).expect("auth header").to_str().unwrap();
+        let req = c
+            .request(Method::GET, c.endpoint_url("/session"))
+            .build()
+            .expect("build");
+        let auth = req
+            .headers()
+            .get(AUTHORIZATION)
+            .expect("auth header")
+            .to_str()
+            .unwrap();
         // base64("opencode:test123")
         assert_eq!(auth, "Basic b3BlbmNvZGU6dGVzdDEyMw==");
     }
@@ -880,9 +1002,15 @@ mod tests {
 
     #[test]
     fn cursor_token_prefers_next() {
-        let both = Cursor { previous: Some("prev".into()), next: Some("next".into()) };
+        let both = Cursor {
+            previous: Some("prev".into()),
+            next: Some("next".into()),
+        };
         assert_eq!(cursor_token(Some(&both)).as_deref(), Some("next"));
-        let only_prev = Cursor { previous: Some("prev".into()), next: None };
+        let only_prev = Cursor {
+            previous: Some("prev".into()),
+            next: None,
+        };
         assert_eq!(cursor_token(Some(&only_prev)).as_deref(), Some("prev"));
         assert_eq!(cursor_token(None), None);
     }
@@ -917,7 +1045,11 @@ mod tests {
             "expected GLM-5.3-astra in models fixture"
         );
         // Reasoning effort is modeled as model variants.
-        let variant_model = env.data.iter().find(|m| m.id == "gpt-6-sol").expect("gpt-6-sol");
+        let variant_model = env
+            .data
+            .iter()
+            .find(|m| m.id == "gpt-6-sol")
+            .expect("gpt-6-sol");
         assert!(
             variant_model.variants.iter().any(|v| v.id == "high"),
             "expected the model's effort variants to parse"
@@ -1068,7 +1200,10 @@ mod tests {
         let dir = "/tmp/opencode/it-laneA";
         std::fs::create_dir_all(dir).expect("mkdir it-laneA");
         // Remove leftovers from a previous partial run (this test's own files).
-        for p in [format!("{dir}/it-test.txt"), "/tmp/opencode/it-test.txt".to_string()] {
+        for p in [
+            format!("{dir}/it-test.txt"),
+            "/tmp/opencode/it-test.txt".to_string(),
+        ] {
             if std::path::Path::new(&p).exists() {
                 std::fs::remove_file(&p).expect("remove leftover it-test.txt");
             }
@@ -1081,7 +1216,9 @@ mod tests {
                 title: None,
                 agent: None,
                 model: None,
-                location: Location { directory: dir.to_string() },
+                location: Location {
+                    directory: dir.to_string(),
+                },
                 metadata: None,
             })
             .await
@@ -1091,7 +1228,11 @@ mod tests {
         client
             .set_model(
                 &session_id,
-                &ModelRef { id: "GLM-5.3-astra".to_string(), providerID: "astra".to_string(), variant: None },
+                &ModelRef {
+                    id: "GLM-5.3-astra".to_string(),
+                    providerID: "astra".to_string(),
+                    variant: None,
+                },
             )
             .await
             .expect("set_model");
@@ -1146,8 +1287,13 @@ mod tests {
         // Cleanup the session regardless of outcome.
         let deleted = client.delete_session(&session_id).await;
 
-        assert!(succeeded, "execution.succeeded within 120s (failed={failed:?})");
-        let filediff = tool_successes.first().expect("saw session.tool.success with filediff");
+        assert!(
+            succeeded,
+            "execution.succeeded within 120s (failed={failed:?})"
+        );
+        let filediff = tool_successes
+            .first()
+            .expect("saw session.tool.success with filediff");
         let file = filediff
             .file
             .as_deref()
@@ -1162,7 +1308,10 @@ mod tests {
         assert!(content.contains("laneA ok"), "content = {content:?}");
         // Clean up the artifact we created (and any root-level variant), then
         // the session.
-        for p in [format!("{dir}/it-test.txt"), "/tmp/opencode/it-test.txt".to_string()] {
+        for p in [
+            format!("{dir}/it-test.txt"),
+            "/tmp/opencode/it-test.txt".to_string(),
+        ] {
             if std::path::Path::new(&p).exists() {
                 std::fs::remove_file(&p).expect("remove it-test.txt");
             }

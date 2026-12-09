@@ -22,8 +22,7 @@ pub const SERVICE_FILE_REL: [&str; 3] = [".config", "opencode", "service.json"];
 
 /// Hint printed alongside service-file errors: a running server keeps its old
 /// registration on disk, so the file can be stale.
-pub const SERVICE_FILE_STALE_HINT: &str =
-    "note: a running opencode server keeps its OLD port/password registration on disk; \
+pub const SERVICE_FILE_STALE_HINT: &str = "note: a running opencode server keeps its OLD port/password registration on disk; \
      if the file looks stale, restart the server (or pass --attach <url> explicitly)";
 
 /// Fully resolved connection parameters.
@@ -79,7 +78,10 @@ pub struct MapEnv {
 
 impl MapEnv {
     pub fn new(vars: impl IntoIterator<Item = (String, String)>, home: Option<PathBuf>) -> Self {
-        Self { vars: vars.into_iter().collect(), home }
+        Self {
+            vars: vars.into_iter().collect(),
+            home,
+        }
     }
 }
 
@@ -107,7 +109,10 @@ pub enum ConfigError {
     #[error("service file {path} not found or unreadable: {source}")]
     ServiceFileIo { path: String, source: io::Error },
     #[error("service file {path} is not valid JSON: {source}")]
-    ServiceFileJson { path: String, source: serde_json::Error },
+    ServiceFileJson {
+        path: String,
+        source: serde_json::Error,
+    },
 }
 
 /// Resolve the connection for a mode.
@@ -117,7 +122,10 @@ pub enum ConfigError {
 /// - default (no flags): try the service file; when it is *absent* (not found,
 ///   or HOME unset) fall back to `OPENCODE_URL` + password env. A present but
 ///   broken file is surfaced as-is — a corrupt registration must not be masked.
-pub fn resolve_config(mode: &ConnectMode, env: &dyn EnvLike) -> Result<ConnectionConfig, ConfigError> {
+pub fn resolve_config(
+    mode: &ConnectMode,
+    env: &dyn EnvLike,
+) -> Result<ConnectionConfig, ConfigError> {
     match mode {
         ConnectMode::ExplicitUrl(url) => {
             let password = find_password(env).ok_or_else(|| ConfigError::MissingPassword {
@@ -243,7 +251,9 @@ mod tests {
     }
 
     fn write_service_file(home: &Path, json: &str) -> PathBuf {
-        let path = SERVICE_FILE_REL.iter().fold(home.to_path_buf(), |p, part| p.join(part));
+        let path = SERVICE_FILE_REL
+            .iter()
+            .fold(home.to_path_buf(), |p, part| p.join(part));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("mkdir .config/opencode");
         }
@@ -257,7 +267,10 @@ mod tests {
         let err = resolve_config(&ConnectMode::ExplicitUrl("http://h:1".into()), &env)
             .expect_err("password must come from env");
         let msg = err.to_string();
-        assert!(msg.contains("OPENCODE_PASSWORD") && msg.contains("OPENCODE_SERVER_PASSWORD"), "{msg}");
+        assert!(
+            msg.contains("OPENCODE_PASSWORD") && msg.contains("OPENCODE_SERVER_PASSWORD"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -266,12 +279,15 @@ mod tests {
         vars.insert("OPENCODE_PASSWORD".into(), "primary".into());
         vars.insert("OPENCODE_SERVER_PASSWORD".into(), "secondary".into());
         let env = MapEnv::new(vars, None);
-        let cfg = resolve_config(&ConnectMode::ExplicitUrl("http://h:1".into()), &env)
-            .expect("resolves");
+        let cfg =
+            resolve_config(&ConnectMode::ExplicitUrl("http://h:1".into()), &env).expect("resolves");
         assert_eq!(cfg.password, "primary", "OPENCODE_PASSWORD wins");
 
         let env2 = MapEnv::new(
-            [("OPENCODE_SERVER_PASSWORD".to_string(), "secondary".to_string())],
+            [(
+                "OPENCODE_SERVER_PASSWORD".to_string(),
+                "secondary".to_string(),
+            )],
             None,
         );
         let cfg2 = resolve_config(&ConnectMode::ExplicitUrl("http://h:1".into()), &env2)
@@ -284,7 +300,10 @@ mod tests {
         // No HOME ⇒ the service file path cannot be located ⇒ env fallback.
         let env = MapEnv::new(
             [
-                ("OPENCODE_URL".to_string(), "http://127.0.0.1:44041".to_string()),
+                (
+                    "OPENCODE_URL".to_string(),
+                    "http://127.0.0.1:44041".to_string(),
+                ),
                 ("OPENCODE_PASSWORD".to_string(), "pw".to_string()),
             ],
             None,
@@ -293,7 +312,10 @@ mod tests {
         assert_eq!(cfg.base_url, "http://127.0.0.1:44041");
         assert_eq!(cfg.password, "pw");
         assert!(cfg.source.contains("OPENCODE_URL"));
-        assert!(!cfg.from_service_file(), "env fallback is not the service file");
+        assert!(
+            !cfg.from_service_file(),
+            "env fallback is not the service file"
+        );
     }
 
     #[test]
@@ -301,7 +323,11 @@ mod tests {
         let env = MapEnv::new([], None);
         let err = resolve_config(&ConnectMode::Default, &env).expect_err("nothing configured");
         let msg = err.to_string();
-        for needle in ["--attach http://127.0.0.1:44041", "service.json", "OPENCODE_URL"] {
+        for needle in [
+            "--attach http://127.0.0.1:44041",
+            "service.json",
+            "OPENCODE_URL",
+        ] {
             assert!(msg.contains(needle), "expected '{needle}' in:\n{msg}");
         }
     }
@@ -310,15 +336,25 @@ mod tests {
     fn default_mode_prefers_service_file_over_env() {
         // (a) File present wins, even with OPENCODE_URL also set.
         let home = temp_home("def-file");
-        let path = write_service_file(&home, r#"{"port":47779,"password":"pw","hostname":"0.0.0.0"}"#);
+        let path = write_service_file(
+            &home,
+            r#"{"port":47779,"password":"pw","hostname":"0.0.0.0"}"#,
+        );
         let env = MapEnv::new(
-            [("OPENCODE_URL".to_string(), "http://127.0.0.1:44041".to_string())],
+            [(
+                "OPENCODE_URL".to_string(),
+                "http://127.0.0.1:44041".to_string(),
+            )],
             Some(home.clone()),
         );
         let cfg = resolve_config(&ConnectMode::Default, &env).expect("resolves");
         assert_eq!(cfg.base_url, "http://127.0.0.1:47779", "file wins over env");
         assert_eq!(cfg.password, "pw");
-        assert_eq!(cfg.source, path.display().to_string(), "source names the actual path");
+        assert_eq!(
+            cfg.source,
+            path.display().to_string(),
+            "source names the actual path"
+        );
         assert!(cfg.from_service_file());
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
@@ -329,7 +365,10 @@ mod tests {
         let home = temp_home("def-absent");
         let env = MapEnv::new(
             [
-                ("OPENCODE_URL".to_string(), "http://127.0.0.1:44041".to_string()),
+                (
+                    "OPENCODE_URL".to_string(),
+                    "http://127.0.0.1:44041".to_string(),
+                ),
                 ("OPENCODE_PASSWORD".to_string(), "pw".to_string()),
             ],
             Some(home.clone()),
@@ -337,7 +376,10 @@ mod tests {
         let cfg = resolve_config(&ConnectMode::Default, &env).expect("resolves");
         assert_eq!(cfg.base_url, "http://127.0.0.1:44041");
         assert_eq!(cfg.source, "OPENCODE_URL=http://127.0.0.1:44041");
-        assert!(!cfg.from_service_file(), "env fallback is not the service file");
+        assert!(
+            !cfg.from_service_file(),
+            "env fallback is not the service file"
+        );
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
@@ -348,7 +390,11 @@ mod tests {
         let env = MapEnv::new([], Some(home.clone()));
         let err = resolve_config(&ConnectMode::Default, &env).expect_err("nothing configured");
         let msg = err.to_string();
-        for needle in ["--attach http://127.0.0.1:44041", "service.json", "OPENCODE_URL"] {
+        for needle in [
+            "--attach http://127.0.0.1:44041",
+            "service.json",
+            "OPENCODE_URL",
+        ] {
             assert!(msg.contains(needle), "expected '{needle}' in:\n{msg}");
         }
         std::fs::remove_dir_all(&home).expect("cleanup");
@@ -361,7 +407,10 @@ mod tests {
         write_service_file(&home, "{not json");
         let env = MapEnv::new(
             [
-                ("OPENCODE_URL".to_string(), "http://127.0.0.1:44041".to_string()),
+                (
+                    "OPENCODE_URL".to_string(),
+                    "http://127.0.0.1:44041".to_string(),
+                ),
                 ("OPENCODE_PASSWORD".to_string(), "pw".to_string()),
             ],
             Some(home.clone()),
@@ -370,7 +419,10 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("service.json"), "{msg}");
         assert!(msg.contains("not valid JSON"), "{msg}");
-        assert!(!msg.contains("OPENCODE_URL="), "no env fallback for a corrupt file:\n{msg}");
+        assert!(
+            !msg.contains("OPENCODE_URL="),
+            "no env fallback for a corrupt file:\n{msg}"
+        );
 
         // Wrong shape (valid JSON, missing port) is equally fatal.
         write_service_file(&home, r#"{"password":"pw"}"#);
@@ -382,12 +434,22 @@ mod tests {
     #[test]
     fn service_file_happy_path_and_hostname_mapping() {
         let home = temp_home("happy");
-        let path = write_service_file(&home, r#"{"port":47779,"password":"pw","hostname":"0.0.0.0"}"#);
+        let path = write_service_file(
+            &home,
+            r#"{"port":47779,"password":"pw","hostname":"0.0.0.0"}"#,
+        );
         let env = MapEnv::new([], Some(home.clone()));
         let cfg = resolve_config(&ConnectMode::Default, &env).expect("resolves");
-        assert_eq!(cfg.base_url, "http://127.0.0.1:47779", "0.0.0.0 maps to loopback");
+        assert_eq!(
+            cfg.base_url, "http://127.0.0.1:47779",
+            "0.0.0.0 maps to loopback"
+        );
         assert_eq!(cfg.password, "pw");
-        assert_eq!(cfg.source, path.display().to_string(), "source names the actual path");
+        assert_eq!(
+            cfg.source,
+            path.display().to_string(),
+            "source names the actual path"
+        );
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 

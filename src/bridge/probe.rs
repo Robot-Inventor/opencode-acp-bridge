@@ -15,10 +15,18 @@ pub enum ProbeError {
     Unreachable { url: String, detail: String },
     /// The server answered but rejected the credentials.
     #[error("the opencode server at {url} rejected the credentials (HTTP {status}): {detail}")]
-    Auth { url: String, status: u16, detail: String },
+    Auth {
+        url: String,
+        status: u16,
+        detail: String,
+    },
     /// The server answered with another HTTP error.
     #[error("the opencode server at {url} answered HTTP {status}: {detail}")]
-    Http { url: String, status: u16, detail: String },
+    Http {
+        url: String,
+        status: u16,
+        detail: String,
+    },
     /// Anything else (bad URL, decode failure).
     #[error("connection probe failed at {url}: {detail}")]
     Other { url: String, detail: String },
@@ -42,7 +50,10 @@ pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
             status: *status,
             detail: err.to_string(),
         },
-        _ => ProbeError::Other { url: url.into(), detail: err.to_string() },
+        _ => ProbeError::Other {
+            url: url.into(),
+            detail: err.to_string(),
+        },
     }
 }
 

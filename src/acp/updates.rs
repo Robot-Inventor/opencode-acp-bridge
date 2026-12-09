@@ -306,7 +306,9 @@ impl MappingState {
         if !self.introduced_tools.insert(id.to_string()) {
             return None;
         }
-        let mut call = ToolCall::new(id.to_string(), title).kind(kind).status(status);
+        let mut call = ToolCall::new(id.to_string(), title)
+            .kind(kind)
+            .status(status);
         if let Some(input) = raw_input {
             call = call.raw_input(input);
         }
@@ -411,7 +413,10 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
         dto::SessionEvent::StepStarted(_) => {
             // Official: a pending retry is cleared when the next step starts.
             state.take_retry().map_or_else(Vec::new, |_| {
-                vec![info_update_with_meta("opencode/retry", &serde_json::Value::Null)]
+                vec![info_update_with_meta(
+                    "opencode/retry",
+                    &serde_json::Value::Null,
+                )]
             })
         }
         dto::SessionEvent::CompactionStarted(c) => {
@@ -596,12 +601,7 @@ fn truncate_title(s: &str) -> String {
 /// the child thread from this update and only then links the parent's task
 /// card to a real transcript — without it the card renders but cannot be
 /// opened. Must precede any update addressed to the child's session id.
-pub fn subagent_announce(
-    child_id: &str,
-    title: &str,
-    cwd: &str,
-    running: bool,
-) -> SessionUpdate {
+pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) -> SessionUpdate {
     let mut update = SubagentUpdate::new(child_id.to_string()).title(title.to_string());
     if running {
         update = update.state(StateUpdate::Running(RunningStateUpdate::new()));
@@ -621,10 +621,9 @@ pub fn subagent_idle(child_id: &str, succeeded: bool) -> SessionUpdate {
     } else {
         IdleStopReason::Error(ErrorStopReason::new())
     };
-    SessionUpdate::SubagentUpdate(
-        SubagentUpdate::new(child_id.to_string())
-            .state(StateUpdate::Idle(IdleStateUpdate::new().stop_reason(stop_reason))),
-    )
+    SessionUpdate::SubagentUpdate(SubagentUpdate::new(child_id.to_string()).state(
+        StateUpdate::Idle(IdleStateUpdate::new().stop_reason(stop_reason)),
+    ))
 }
 
 /// The `_meta.subagent_session_info` object: `message_end_index` None → the
@@ -737,11 +736,7 @@ impl ChildTrack {
     /// Zed's native `num_entries - 1` convention).
     pub fn meta_closed(&self) -> serde_json::Map<String, serde_json::Value> {
         let start = self.announced_start.unwrap_or(self.entries);
-        subagent_meta(
-            &self.child_id,
-            start,
-            Some(self.entries.saturating_sub(1)),
-        )
+        subagent_meta(&self.child_id, start, Some(self.entries.saturating_sub(1)))
     }
 
     /// Whether a meta with this start was already announced (spam guard).
@@ -1013,21 +1008,14 @@ pub fn track_event(
             }
             pair_announce(tracker, &p.base.id, child, None)
         }
-        dto::SessionEvent::ToolSuccess(t) => {
-            terminal_call(tracker, &t.base.id)
-        }
-        dto::SessionEvent::ToolFailed(t) => {
-            terminal_call(tracker, &t.base.id)
-        }
+        dto::SessionEvent::ToolSuccess(t) => terminal_call(tracker, &t.base.id),
+        dto::SessionEvent::ToolFailed(t) => terminal_call(tracker, &t.base.id),
         _ => TrackerOutcome::default(),
     }
 }
 
 /// Terminal bookkeeping for a paired/unpaired spawner call.
-fn terminal_call(
-    tracker: &mut SubagentTracker,
-    id: &str,
-) -> TrackerOutcome {
+fn terminal_call(tracker: &mut SubagentTracker, id: &str) -> TrackerOutcome {
     match tracker.call_child(id) {
         Some(child_id) => {
             let meta = tracker
@@ -1061,7 +1049,10 @@ fn pair_announce(
         .unwrap_or_default();
     match tracker.pair_direct(call_id, child, &title) {
         Some((child_id, call_id)) => {
-            let meta = tracker.child(&child_id).expect("paired child tracked").meta_open();
+            let meta = tracker
+                .child(&child_id)
+                .expect("paired child tracked")
+                .meta_open();
             TrackerOutcome {
                 announce: Some((child_id, call_id, meta)),
                 ..TrackerOutcome::default()
@@ -1651,11 +1642,15 @@ pub enum TurnEnd {
 /// error stop with the safe message.
 pub(crate) fn failure_outcome(error: &dto::StructuredError) -> TurnEnd {
     match error.kind.as_deref() {
-        Some("provider.auth") => TurnEnd::AuthRequired { message: error.message.clone() },
+        Some("provider.auth") => TurnEnd::AuthRequired {
+            message: error.message.clone(),
+        },
         Some("content-filter") => TurnEnd::Refusal,
         Some("aborted") => TurnEnd::Cancelled,
         Some("length") => TurnEnd::MaxTokens,
-        _ => TurnEnd::Error { message: error.message.clone() },
+        _ => TurnEnd::Error {
+            message: error.message.clone(),
+        },
     }
 }
 
@@ -1731,10 +1726,7 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
     }
 }
 
-fn tool_update(
-    tool_call_id: &str,
-    fields: ToolCallUpdateFields,
-) -> SessionUpdate {
+fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdate {
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id.to_string(), fields))
 }
 
@@ -1977,8 +1969,9 @@ pub fn tool_result_blocks(
     let mut blocks: Vec<ToolCallContent> = Vec::new();
     for part in content {
         match part {
-            ToolContent::Text { text } => blocks
-                .push(ToolCallContent::from(ContentBlock::Text(TextContent::new(text.clone())))),
+            ToolContent::Text { text } => blocks.push(ToolCallContent::from(ContentBlock::Text(
+                TextContent::new(text.clone()),
+            ))),
             ToolContent::File { .. } => {
                 if let Some(block) = image_content_block(part, no_aft) {
                     blocks.push(block);
@@ -2148,7 +2141,11 @@ mod tests {
 
         // 5. Completed carries text + the #52636 diff block.
         let completed = &tool[3];
-        let blocks = completed.fields.content.as_ref().expect("completed has content");
+        let blocks = completed
+            .fields
+            .content
+            .as_ref()
+            .expect("completed has content");
         assert_eq!(blocks.len(), 2, "one text block + one diff block");
         let ToolCallContent::Content(text) = &blocks[0] else {
             panic!("first block should be text");
@@ -2283,8 +2280,7 @@ mod tests {
         assert_eq!(diffs.len(), 1);
         let expected_path = std::path::PathBuf::from("/home/dev/proj").join("src/foo.ts");
         assert_eq!(
-            diffs[0].path,
-            expected_path,
+            diffs[0].path, expected_path,
             "relative FileDiff.Info.file resolves against the session cwd"
         );
         assert_eq!(diffs[0].old_text.as_deref(), Some("old\n"));
@@ -2467,7 +2463,9 @@ mod tests {
     #[test]
     fn execution_failed_maps_to_error_outcome() {
         let ev = dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
-            session: dto::SessionRef { sessionID: "ses_x".into() },
+            session: dto::SessionRef {
+                sessionID: "ses_x".into(),
+            },
             error: dto::StructuredError {
                 kind: Some("internal".into()),
                 message: Some("boom".into()),
@@ -2486,7 +2484,9 @@ mod tests {
 
         fn failed(kind: &str) -> dto::SessionEvent {
             dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
-                session: dto::SessionRef { sessionID: "ses_x".into() },
+                session: dto::SessionRef {
+                    sessionID: "ses_x".into(),
+                },
                 error: dto::StructuredError {
                     kind: Some(kind.into()),
                     message: Some(format!("{kind} boom")),
@@ -2495,18 +2495,33 @@ mod tests {
         }
         // (kind, expected TurnEnd variant, message check)
         let cases: Vec<Case> = vec![
-            ("provider.auth", |t| matches!(t, TurnEnd::AuthRequired { .. }), None),
+            (
+                "provider.auth",
+                |t| matches!(t, TurnEnd::AuthRequired { .. }),
+                None,
+            ),
             ("content-filter", |t| matches!(t, TurnEnd::Refusal), None),
             ("aborted", |t| matches!(t, TurnEnd::Cancelled), None),
             ("length", |t| matches!(t, TurnEnd::MaxTokens), None),
-            ("internal", |t| matches!(t, TurnEnd::Error { .. }), Some("internal boom")),
-            ("provider.rate_limited", |t| matches!(t, TurnEnd::Error { .. }), None),
+            (
+                "internal",
+                |t| matches!(t, TurnEnd::Error { .. }),
+                Some("internal boom"),
+            ),
+            (
+                "provider.rate_limited",
+                |t| matches!(t, TurnEnd::Error { .. }),
+                None,
+            ),
             ("", |t| matches!(t, TurnEnd::Error { .. }), None),
         ];
         for (kind, check, message) in cases {
             match stop_update(&failed(kind)) {
                 Some(outcome) => {
-                    assert!(check(&outcome), "kind `{kind}`: unexpected outcome {outcome:?}");
+                    assert!(
+                        check(&outcome),
+                        "kind `{kind}`: unexpected outcome {outcome:?}"
+                    );
                     if let Some(expected) = message {
                         let TurnEnd::Error { message } = &outcome else {
                             panic!("kind `{kind}`: expected Error with message");
@@ -2530,10 +2545,12 @@ mod tests {
             other => panic!("expected Cancelled, got {other:?}"),
         }
         // not a stop signal for other events
-        assert!(stop_update(&dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-            sessionID: "ses_x".into()
-        }))
-        .is_none());
+        assert!(
+            stop_update(&dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: "ses_x".into()
+            }))
+            .is_none()
+        );
     }
 
     /// Wave 3: permission events belong to a session (so the agent filter can
@@ -2562,7 +2579,10 @@ mod tests {
                 Some("ses_x"),
                 "permission events filter by session"
             );
-            assert!(to_updates(ev, &mut state).is_empty(), "no ACP update counterpart");
+            assert!(
+                to_updates(ev, &mut state).is_empty(),
+                "no ACP update counterpart"
+            );
         }
     }
 
@@ -2618,9 +2638,13 @@ mod tests {
     fn unmapped_events_produce_no_updates() {
         let mut state = MappingState::new();
         for ev in [
-            dto::SessionEvent::ExecutionStarted(dto::SessionRef { sessionID: "ses_x".into() }),
+            dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: "ses_x".into(),
+            }),
             dto::SessionEvent::StepStarted(dto::StepStarted {
-                session: dto::SessionRef { sessionID: "ses_x".into() },
+                session: dto::SessionRef {
+                    sessionID: "ses_x".into(),
+                },
                 agent: None,
                 model: None,
                 assistantMessageID: "msg_x".into(),
@@ -2636,7 +2660,10 @@ mod tests {
                 metadata: None,
             }),
         ] {
-            assert!(to_updates(&ev, &mut state).is_empty(), "{ev:?} must map to nothing");
+            assert!(
+                to_updates(&ev, &mut state).is_empty(),
+                "{ev:?} must map to nothing"
+            );
         }
     }
 
@@ -3110,11 +3137,11 @@ mod tests {
                         declarations += 1;
                         assert!(!c.title.is_empty(), "declared call must carry a title");
                         let id = c.tool_call_id.0.as_ref().to_string();
-                        assert!(id.starts_with("call_"), "id must be a real call id, got {id}");
                         assert!(
-                            introduced.insert(id),
-                            "an id must be declared at most once"
+                            id.starts_with("call_"),
+                            "id must be a real call id, got {id}"
                         );
+                        assert!(introduced.insert(id), "an id must be declared at most once");
                     }
                     SessionUpdate::ToolCallUpdate(u) => {
                         let id = u.tool_call_id.0.as_ref().to_string();
@@ -3132,9 +3159,15 @@ mod tests {
         // The declaration carries the tool name as title (input.started arm)
         // and an edit-family kind for `write`.
         let mut state = MappingState::new();
-        let all: Vec<SessionUpdate> =
-            events.iter().flat_map(|ev| to_updates(ev, &mut state)).collect();
-        let SessionUpdate::ToolCall(c) = all.iter().find(|u| matches!(u, SessionUpdate::ToolCall(_))).expect("fixture has a declaration") else {
+        let all: Vec<SessionUpdate> = events
+            .iter()
+            .flat_map(|ev| to_updates(ev, &mut state))
+            .collect();
+        let SessionUpdate::ToolCall(c) = all
+            .iter()
+            .find(|u| matches!(u, SessionUpdate::ToolCall(_)))
+            .expect("fixture has a declaration")
+        else {
             panic!("the fixture's first tool emission must be the declaration")
         };
         assert_eq!(c.title, "write");
@@ -3188,7 +3221,11 @@ mod tests {
             panic!("success-first must declare the call")
         };
         assert_eq!(c.tool_call_id.0.as_ref(), "call_ok");
-        assert_eq!(c.status, acp::ToolCallStatus::Completed, "terminal status, not pending");
+        assert_eq!(
+            c.status,
+            acp::ToolCallStatus::Completed,
+            "terminal status, not pending"
+        );
         assert_eq!(c.title, "call_ok", "no title anywhere → the id fallback");
 
         let mut state = MappingState::new();
@@ -3526,7 +3563,10 @@ mod tests {
         assert_eq!(successes.len(), 1);
 
         let mut state = MappingState::new();
-        let updates = to_updates(&dto::SessionEvent::ToolSuccess(successes[0].clone()), &mut state);
+        let updates = to_updates(
+            &dto::SessionEvent::ToolSuccess(successes[0].clone()),
+            &mut state,
+        );
         // Release 0.3.2: success-first introductions declare the call with
         // its terminal status, then update.
         assert_eq!(updates.len(), 2);
@@ -3548,7 +3588,10 @@ mod tests {
             panic!("expected an image block, got {:?}", c.content);
         };
         assert_eq!(img.mime_type, "image/png");
-        assert!(img.data.starts_with("iVBORw0KGgo"), "base64 payload after the data-URI prefix");
+        assert!(
+            img.data.starts_with("iVBORw0KGgo"),
+            "base64 payload after the data-URI prefix"
+        );
         assert!(
             !img.data.contains("data:"),
             "the data-URI prefix must be stripped from the payload"
@@ -3562,13 +3605,18 @@ mod tests {
 
         // --no-aft: image passthrough off, text stays.
         let mut no_aft = MappingState::new().with_no_aft(true);
-        let updates = to_updates(&dto::SessionEvent::ToolSuccess(successes[0].clone()), &mut no_aft);
+        let updates = to_updates(
+            &dto::SessionEvent::ToolSuccess(successes[0].clone()),
+            &mut no_aft,
+        );
         let acp::SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
             panic!("expected a tool_call update")
         };
         let blocks = u.fields.content.as_ref().expect("content present");
         assert_eq!(blocks.len(), 1, "image dropped under --no-aft");
-        assert!(matches!(&blocks[0], acp::ToolCallContent::Content(c) if matches!(&c.content, acp::ContentBlock::Text(_))));
+        assert!(
+            matches!(&blocks[0], acp::ToolCallContent::Content(c) if matches!(&c.content, acp::ContentBlock::Text(_)))
+        );
     }
 
     /// aft read/edit/apply_patch turn through the live mapping: the edit's
@@ -3585,8 +3633,7 @@ mod tests {
         let n_diffs: Vec<usize> = successes
             .iter()
             .map(|t| {
-                let updates =
-                    to_updates(&dto::SessionEvent::ToolSuccess(t.clone()), &mut state);
+                let updates = to_updates(&dto::SessionEvent::ToolSuccess(t.clone()), &mut state);
                 // Release 0.3.2: [ToolCall, ToolCallUpdate] for these
                 // success-first sequences.
                 assert!(matches!(&updates[0], acp::SessionUpdate::ToolCall(_)));
@@ -3607,7 +3654,10 @@ mod tests {
             .collect();
         assert_eq!(n_diffs[0], 0, "the read carries no file changes");
         assert_eq!(n_diffs[1], 1, "the edit's filediff maps to one Diff block");
-        assert_eq!(n_diffs[2], 1, "the apply_patch's diff-string fallback maps too");
+        assert_eq!(
+            n_diffs[2], 1,
+            "the apply_patch's diff-string fallback maps too"
+        );
     }
 
     #[test]
@@ -3623,14 +3673,24 @@ mod tests {
             }),
         });
         let updates = to_updates(&retry, &mut state);
-        assert_eq!(updates.len(), 1, "retry.scheduled → one session_info_update");
+        assert_eq!(
+            updates.len(),
+            1,
+            "retry.scheduled → one session_info_update"
+        );
         let acp::SessionUpdate::SessionInfoUpdate(info) = &updates[0] else {
             panic!("expected session_info_update")
         };
         let meta = info.meta.as_ref().expect("_meta present");
-        let obj = meta.get("opencode/retry").and_then(|v| v.as_object()).expect("retry object");
+        let obj = meta
+            .get("opencode/retry")
+            .and_then(|v| v.as_object())
+            .expect("retry object");
         assert_eq!(obj.get("attempt"), Some(&serde_json::json!(2)));
-        assert_eq!(obj.get("nextRetryAt"), Some(&serde_json::json!({"ms": 1790930000000u64})));
+        assert_eq!(
+            obj.get("nextRetryAt"),
+            Some(&serde_json::json!({"ms": 1790930000000u64}))
+        );
         assert_eq!(
             obj.get("error").and_then(|e| e.get("type")),
             Some(&serde_json::json!("provider.internal"))
@@ -3639,7 +3699,9 @@ mod tests {
 
         // step.started clears the pending retry (official: meta → null).
         let started = dto::SessionEvent::StepStarted(dto::StepStarted {
-            session: dto::SessionRef { sessionID: "ses_x".into() },
+            session: dto::SessionRef {
+                sessionID: "ses_x".into(),
+            },
             agent: None,
             model: None,
             assistantMessageID: "msg_x".into(),
@@ -3680,7 +3742,10 @@ mod tests {
             .and_then(|v| v.as_object())
             .expect("compaction object");
         assert_eq!(obj.get("status"), Some(&serde_json::json!("started")));
-        assert_eq!(obj.get("messageId"), Some(&serde_json::json!("msg_inbox_1")));
+        assert_eq!(
+            obj.get("messageId"),
+            Some(&serde_json::json!("msg_inbox_1"))
+        );
 
         let failed = dto::SessionEvent::CompactionFailed(dto::CompactionFailed {
             sessionID: "ses_x".into(),
@@ -3725,7 +3790,7 @@ mod tests {
         );
     }
 
-// ================== Release 0.6.0: native subagent sessions ==================
+    // ================== Release 0.6.0: native subagent sessions ==================
 
     fn child_track(id: &str, title: &str) -> ChildTrack {
         let mut t = ChildTrack::new(id, title);
@@ -3772,7 +3837,9 @@ mod tests {
         let acp::ToolCallContent::Content(block) = &content[0] else {
             panic!("card line is a text block")
         };
-        let acp::ContentBlock::Text(t) = &block.content else { panic!("text") };
+        let acp::ContentBlock::Text(t) = &block.content else {
+            panic!("text")
+        };
         assert_eq!(t.text, "Explore the repo: grep");
         assert_eq!(track.entries, 1, "one tool call entry");
 
@@ -3792,7 +3859,9 @@ mod tests {
         let acp::ToolCallContent::Content(block) = content.last().expect("newest line") else {
             panic!()
         };
-        let acp::ContentBlock::Text(t) = &block.content else { panic!() };
+        let acp::ContentBlock::Text(t) = &block.content else {
+            panic!()
+        };
         assert_eq!(t.text, "Explore the repo: grep **/*.rs");
         assert_eq!(track.entries, 1, "same call id counts once");
 
@@ -3803,7 +3872,11 @@ mod tests {
         });
         let _ = to_child_updates(&started2, &mut state, &mut track);
         assert_eq!(track.entries, 2);
-        assert_eq!(track.card_content().len(), 3, "started + called + started2 lines");
+        assert_eq!(
+            track.card_content().len(),
+            3,
+            "started + called + started2 lines"
+        );
 
         // The card line list wraps at MAX_CARD_LINES.
         for i in 0..8 {
@@ -3842,7 +3915,10 @@ mod tests {
         let acp::SessionUpdate::UserMessageChunk(c) = &updates[0] else {
             panic!("expected user chunk")
         };
-        assert_eq!(c.message_id.as_ref().map(|m| m.0.as_ref()), Some("msg_inbox_child"));
+        assert_eq!(
+            c.message_id.as_ref().map(|m| m.0.as_ref()),
+            Some("msg_inbox_child")
+        );
         assert_eq!(track.entries, 1, "the user prompt is one entry");
 
         // Many deltas of the SAME assistant message count once.
@@ -3857,7 +3933,10 @@ mod tests {
             });
             let (updates, card) = to_child_updates(&ev, &mut state, &mut track);
             assert!(card.is_none());
-            assert!(matches!(&updates[0], acp::SessionUpdate::AgentThoughtChunk(_)));
+            assert!(matches!(
+                &updates[0],
+                acp::SessionUpdate::AgentThoughtChunk(_)
+            ));
         }
         assert_eq!(track.entries, 2, "one entry per distinct assistant message");
         let text = dto::SessionEvent::TextDelta(dto::TextDelta {
@@ -3869,7 +3948,10 @@ mod tests {
             delta: "answer".into(),
         });
         let (updates, _) = to_child_updates(&text, &mut state, &mut track);
-        assert!(matches!(&updates[0], acp::SessionUpdate::AgentMessageChunk(_)));
+        assert!(matches!(
+            &updates[0],
+            acp::SessionUpdate::AgentMessageChunk(_)
+        ));
         assert_eq!(track.entries, 3);
     }
 
@@ -3944,9 +4026,15 @@ mod tests {
         assert_eq!(child_id, "ses_child_a");
         assert_eq!(call_id, "call_task_1", "oldest unpaired call wins");
         let info = subagent_info(&meta);
-        assert_eq!(info.get("session_id").and_then(|v| v.as_str()), Some("ses_child_a"));
+        assert_eq!(
+            info.get("session_id").and_then(|v| v.as_str()),
+            Some("ses_child_a")
+        );
         assert_eq!(info.get("message_start_index"), Some(&serde_json::json!(0)));
-        assert_eq!(info.get("message_end_index"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            info.get("message_end_index"),
+            Some(&serde_json::Value::Null)
+        );
 
         let created2 = dto::SessionEvent::SessionCreated(dto::SessionCreated {
             sessionID: Some("ses_child_b".into()),
@@ -3985,8 +4073,14 @@ mod tests {
         });
         let _ = track_event(&mut tracker, &created, "ses_parent");
         // Simulate a full turn-1 child stream: prompt + one tool call.
-        tracker.child_mut("ses_child").unwrap().record_message("msg_in1");
-        tracker.child_mut("ses_child").unwrap().record_tool("call_c1");
+        tracker
+            .child_mut("ses_child")
+            .unwrap()
+            .record_message("msg_in1");
+        tracker
+            .child_mut("ses_child")
+            .unwrap()
+            .record_tool("call_c1");
         assert_eq!(tracker.child("ses_child").unwrap().entries, 2);
 
         // Turn 2 continuation: called carries sessionID; NO session.created.
@@ -4011,10 +4105,15 @@ mod tests {
         );
         // The continuation call completes: end = the LAST entry index
         // INCLUDING the new turn's traffic.
-        tracker.child_mut("ses_child").unwrap().record_tool("call_c2");
+        tracker
+            .child_mut("ses_child")
+            .unwrap()
+            .record_tool("call_c2");
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
             base: tool_ref("ses_parent", "msg_p2", "call_task_2"),
-            content: Some(vec![dto::ToolContent::Text { text: "done".into() }]),
+            content: Some(vec![dto::ToolContent::Text {
+                text: "done".into(),
+            }]),
             metadata: None,
             executed: None,
         });
@@ -4043,7 +4142,10 @@ mod tests {
         });
         let out = track_event(&mut tracker, &progress, "ses_parent");
         let (child_id, call_id, meta) = out.announce.expect("progress announces");
-        assert_eq!((child_id.as_str(), call_id.as_str()), ("ses_child", "call_task_1"));
+        assert_eq!(
+            (child_id.as_str(), call_id.as_str()),
+            ("ses_child", "call_task_1")
+        );
         assert!(meta.contains_key(SUBAGENT_META_KEY));
         // Idempotent: the same linkage again does not re-announce.
         let out = track_event(&mut tracker, &progress, "ses_parent");
@@ -4054,7 +4156,11 @@ mod tests {
             base: tool_ref("ses_child", "msg_c", "call_c1"),
             metadata: Some(dto::ToolProgressMeta::default()),
         });
-        assert!(track_event(&mut tracker, &child_progress, "ses_parent").announce.is_none());
+        assert!(
+            track_event(&mut tracker, &child_progress, "ses_parent")
+                .announce
+                .is_none()
+        );
         let foreign = dto::SessionEvent::ToolProgress(dto::ToolProgress {
             base: tool_ref("ses_other", "msg_o", "call_o"),
             metadata: Some(dto::ToolProgressMeta {
@@ -4063,7 +4169,11 @@ mod tests {
                 shellID: None,
             }),
         });
-        assert!(track_event(&mut tracker, &foreign, "ses_parent").announce.is_none());
+        assert!(
+            track_event(&mut tracker, &foreign, "ses_parent")
+                .announce
+                .is_none()
+        );
     }
 
     /// A spawner call that dies without a child is retired — a later child
@@ -4086,7 +4196,10 @@ mod tests {
             metadata: None,
         });
         let out = track_event(&mut tracker, &failed, "ses_parent");
-        assert!(out.complete.is_none(), "unpaired calls get no completion meta");
+        assert!(
+            out.complete.is_none(),
+            "unpaired calls get no completion meta"
+        );
         let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
             sessionID: Some("ses_child".into()),
             parentID: Some("ses_parent".into()),
@@ -4162,19 +4275,40 @@ mod tests {
         // completion metas, all on the same child.
         assert_eq!(announces.len(), 2, "fresh + continuation announce");
         assert_eq!(completions.len(), 2);
-        assert!(announces[0].0.starts_with("call_"), "announce rides the spawner call");
+        assert!(
+            announces[0].0.starts_with("call_"),
+            "announce rides the spawner call"
+        );
         assert!(completions[0].0.starts_with("call_"));
         let first = subagent_info(&announces[0].1);
-        assert_eq!(first.get("session_id").and_then(|v| v.as_str()), Some(child));
-        assert_eq!(first.get("message_start_index"), Some(&serde_json::json!(0)));
+        assert_eq!(
+            first.get("session_id").and_then(|v| v.as_str()),
+            Some(child)
+        );
+        assert_eq!(
+            first.get("message_start_index"),
+            Some(&serde_json::json!(0))
+        );
         let second = subagent_info(&announces[1].1);
-        assert_eq!(second.get("session_id").and_then(|v| v.as_str()), Some(child));
-        let second_start = second.get("message_start_index").and_then(|v| v.as_u64()).unwrap();
-        assert!(second_start > 0, "continuation re-slices from the accumulated count");
+        assert_eq!(
+            second.get("session_id").and_then(|v| v.as_str()),
+            Some(child)
+        );
+        let second_start = second
+            .get("message_start_index")
+            .and_then(|v| v.as_u64())
+            .unwrap();
+        assert!(
+            second_start > 0,
+            "continuation re-slices from the accumulated count"
+        );
         let end = subagent_info(&completions[1].1)["message_end_index"]
             .as_u64()
             .unwrap();
-        assert!(end >= second_start, "the closed slice covers the second turn");
+        assert!(
+            end >= second_start,
+            "the closed slice covers the second turn"
+        );
         assert!(child_updates > 0, "child events project");
         assert!(cards > 0, "card lines appear on child tool boundaries");
         let track = tracker.child(child).expect("child tracked");
@@ -4206,7 +4340,9 @@ mod tests {
             .iter()
             .filter(|(id, _)| id.starts_with("call_"))
             .map(|(_, t)| t.as_str())
-            .filter(|t| *t != "grep" && *t != "read" && *t != "glob" && *t != "bash" && *t != "ctx_reduce")
+            .filter(|t| {
+                *t != "grep" && *t != "read" && *t != "glob" && *t != "bash" && *t != "ctx_reduce"
+            })
             .collect();
         assert_eq!(
             spawner_titles,
@@ -4313,7 +4449,11 @@ mod tests {
     #[test]
     fn spawner_blank_description_falls_back_to_tool_name() {
         for (text, name, expected) in [
-            ("{\"agent\":\"explorer\",\"prompt\":\"go\"}", "subagent", "subagent"),
+            (
+                "{\"agent\":\"explorer\",\"prompt\":\"go\"}",
+                "subagent",
+                "subagent",
+            ),
             (
                 "{\"agent\":\"explorer\",\"description\":\"\",\"prompt\":\"go\"}",
                 "subagent",
@@ -4425,7 +4565,9 @@ mod tests {
     #[test]
     fn step_failed_maps_through_the_failure_taxonomy() {
         let event = dto::SessionEvent::StepFailed(dto::StepFailed {
-            session: dto::SessionRef { sessionID: "ses_x".into() },
+            session: dto::SessionRef {
+                sessionID: "ses_x".into(),
+            },
             assistantMessageID: "msg_x".into(),
             error: dto::StructuredError {
                 kind: Some("provider.auth".into()),
@@ -4440,10 +4582,15 @@ mod tests {
         assert_eq!(event_session_id(&event), Some("ses_x"));
         // …but the taxonomy is exposed for the agent layer to log.
         let outcome = step_failed_outcome(&event).expect("step outcome");
-        assert!(matches!(outcome, TurnEnd::AuthRequired { .. }), "{outcome:?}");
-        assert!(step_failed_outcome(&dto::SessionEvent::ExecutionSucceeded(
-            dto::SessionRef { sessionID: "ses_x".into() }
-        ))
-        .is_none());
+        assert!(
+            matches!(outcome, TurnEnd::AuthRequired { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            step_failed_outcome(&dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: "ses_x".into()
+            }))
+            .is_none()
+        );
     }
 }

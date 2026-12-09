@@ -18,7 +18,7 @@
 
 #![allow(dead_code)]
 
-use crate::dto::{self, decode_event, EventEnvelope, SessionEvent};
+use crate::dto::{self, EventEnvelope, SessionEvent, decode_event};
 use crate::opencode::api::{ApiError, OpencodeClient};
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -38,10 +38,12 @@ const BACKOFF_CAP_SECS: u64 = 5;
 /// [`dto::decode_event`] with its `data` payload.
 fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
     match envelope.kind.as_str() {
-        "skill.updated" | "command.updated" => Some(SessionEvent::CatalogUpdated(dto::CatalogUpdated {
-            kind: envelope.kind,
-            location: envelope.location,
-        })),
+        "skill.updated" | "command.updated" => {
+            Some(SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: envelope.kind,
+                location: envelope.location,
+            }))
+        }
         _ => decode_event(&envelope.kind, &envelope.data),
     }
 }
@@ -52,7 +54,9 @@ fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
 /// skipped silently by design) and for unparseable frames. The pure function
 /// is also the unit-test seam: fixtures feed raw payloads straight in.
 pub fn decode_frame(payload: &str) -> Option<SessionEvent> {
-    serde_json::from_str::<EventEnvelope>(payload).ok().and_then(decode_envelope)
+    serde_json::from_str::<EventEnvelope>(payload)
+        .ok()
+        .and_then(decode_envelope)
 }
 
 /// Like [`decode_frame`], but logs malformed envelopes at warn level.
@@ -87,7 +91,13 @@ async fn open_event_stream(
         })?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default().chars().take(500).collect();
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(500)
+            .collect();
         return Err(ApiError::Http {
             status,
             method: "GET".to_string(),
@@ -102,7 +112,9 @@ async fn open_event_stream(
 /// `pub(crate)`: the background listener (Release 0.5.0) reuses the same
 /// escalation for its initial-connect retry loop.
 pub(crate) fn backoff(attempt: u32) -> Duration {
-    let secs = 2u64.saturating_pow(attempt.saturating_sub(1)).min(BACKOFF_CAP_SECS);
+    let secs = 2u64
+        .saturating_pow(attempt.saturating_sub(1))
+        .min(BACKOFF_CAP_SECS);
     Duration::from_secs(secs.max(1))
 }
 
@@ -157,7 +169,11 @@ pub(crate) async fn event_stream_with(
                     State::Connect { attempt } => {
                         if attempt > 0 {
                             let delay = backoff(attempt);
-                            warn!(attempt, delay_ms = delay.as_millis(), "event stream reconnect");
+                            warn!(
+                                attempt,
+                                delay_ms = delay.as_millis(),
+                                "event stream reconnect"
+                            );
                             sleep(delay).await;
                         }
                         match open_event_stream(&client).await {
@@ -167,7 +183,12 @@ pub(crate) async fn event_stream_with(
                             }
                             Err(e) => {
                                 warn!(attempt, error = %e, "event stream connect failed");
-                                (State::Connect { attempt: attempt + 1 }, None)
+                                (
+                                    State::Connect {
+                                        attempt: attempt + 1,
+                                    },
+                                    None,
+                                )
                             }
                         }
                     }
@@ -264,8 +285,14 @@ mod tests {
         let kinds: Vec<&str> = events.iter().map(event_kind).collect();
 
         assert!(kinds.contains(&"session.text.delta"), "text delta present");
-        assert!(kinds.contains(&"session.tool.success"), "tool success present");
-        assert!(kinds.contains(&"session.execution.succeeded"), "turn gate present");
+        assert!(
+            kinds.contains(&"session.tool.success"),
+            "tool success present"
+        );
+        assert!(
+            kinds.contains(&"session.execution.succeeded"),
+            "turn gate present"
+        );
         // the turn the fixture captured: reasoning → write tool → text reply
         assert!(kinds.contains(&"session.reasoning.delta"));
         assert!(kinds.contains(&"session.tool.input.started"));
@@ -292,7 +319,14 @@ mod tests {
         let success = events
             .iter()
             .find_map(|ev| match ev {
-                ToolSuccess(t) if t.metadata.as_ref().and_then(|m| m.filediff.as_ref()).is_some() => Some(t),
+                ToolSuccess(t)
+                    if t.metadata
+                        .as_ref()
+                        .and_then(|m| m.filediff.as_ref())
+                        .is_some() =>
+                {
+                    Some(t)
+                }
                 _ => None,
             })
             .expect("tool success with filediff");
@@ -312,14 +346,20 @@ mod tests {
         assert!(md.title.is_some());
 
         // text deltas carry actual content
-        let saw_done = events.iter().any(|ev| matches!(
-            ev,
-            TextDelta(TextDelta { base: _, delta }) if delta == "done"
-        ));
+        let saw_done = events.iter().any(|ev| {
+            matches!(
+                ev,
+                TextDelta(TextDelta { base: _, delta }) if delta == "done"
+            )
+        });
         assert!(saw_done, "text.delta with payload");
 
         // sanity: a full turn produced a healthy event count
-        assert!(kinds.len() > 20, "expected a real turn, got {}", kinds.len());
+        assert!(
+            kinds.len() > 20,
+            "expected a real turn, got {}",
+            kinds.len()
+        );
     }
 
     /// Release 0.9.0: `skill.updated` / `command.updated` decode from the
@@ -341,12 +381,16 @@ mod tests {
             "the scoping directory comes from the envelope"
         );
 
-        let command = decode_frame(r#"{"type":"command.updated","data":{}}"#).expect("command.updated decodes");
+        let command = decode_frame(r#"{"type":"command.updated","data":{}}"#)
+            .expect("command.updated decodes");
         let dto::SessionEvent::CatalogUpdated(catalog) = &command else {
             panic!("expected CatalogUpdated, got {command:?}");
         };
         assert_eq!(catalog.kind, "command.updated");
-        assert!(catalog.location.is_none(), "no envelope location → reload-everything scope");
+        assert!(
+            catalog.location.is_none(),
+            "no envelope location → reload-everything scope"
+        );
     }
 
     /// Release 0.8.5: the synthetic form capture round-trips through the
@@ -375,7 +419,10 @@ mod tests {
                 _ => None,
             })
             .expect("execution.failed present");
-        assert!(failed.error.message.is_some(), "failure carries an error message");
+        assert!(
+            failed.error.message.is_some(),
+            "failure carries an error message"
+        );
         assert!(!kinds.contains(&"session.execution.succeeded"));
     }
 
@@ -383,7 +430,12 @@ mod tests {
     fn unknown_and_malformed_frames_are_skipped() {
         // plugin traffic flows on the same stream — must vanish silently
         assert!(decode_frame(r#"{"type":"rpc.aft.statusInvalidated","data":{}}"#).is_none());
-        assert!(decode_frame(r#"{"type":"rpc.aft.indexProgress","data":{"index":"search","status":"loading"}}"#).is_none());
+        assert!(
+            decode_frame(
+                r#"{"type":"rpc.aft.indexProgress","data":{"index":"search","status":"loading"}}"#
+            )
+            .is_none()
+        );
         // future / unverified kinds
         assert!(decode_frame(r#"{"type":"session.deleted","data":{}}"#).is_none());
         // malformed JSON
