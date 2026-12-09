@@ -638,15 +638,21 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    /// `GET /api/command` → `{location, data: [...]}`.
-    pub async fn commands(&self) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url("/command");
+    /// `GET /api/command?location[directory]=<cwd>` → `{location, data:
+    /// [...]}`. Commands are location-scoped (project commands come from the
+    /// session's cwd, official-adapter parity: `command.list({location})`).
+    pub async fn commands(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
+        let mut url = self.endpoint_url("/command");
+        url.query_pairs_mut().append_pair("location[directory]", directory);
         Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
     }
 
-    /// `GET /api/skill` → `{location, data: [...]}`.
-    pub async fn skills(&self) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url("/skill");
+    /// `GET /api/skill?location[directory]=<cwd>` → `{location, data:
+    /// Skill.Info[]}`. Same deepObject directory filter as [`Self::agents`]
+    /// (`location[directory]`, not the plain key).
+    pub async fn skills(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
+        let mut url = self.endpoint_url("/skill");
+        url.query_pairs_mut().append_pair("location[directory]", directory);
         Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
     }
 

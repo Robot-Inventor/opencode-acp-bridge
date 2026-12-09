@@ -178,9 +178,12 @@ All of these are off by default:
   model, agent, and the selected model's reasoning-effort variants as ACP
   config options (Zed's pickers), all switchable live, with remote switches
   and catalog reloads pushed back.
-- **Slash commands** — available commands are pushed to the editor as they
-  become available; submitting one is routed client-side: `/compact` triggers
-  compaction, catalog commands go through the server's command endpoint,
+- **Slash commands & skills** — available commands and skills are pushed to
+  the editor as they become available (cwd-scoped, re-pushed when the server
+  announces a `skill.updated` / `command.updated` change); submitting one is
+  routed client-side: `/compact` triggers compaction, catalog commands go
+  through the server's command endpoint, a skill id attaches the skill via
+  the prompt's structured `skills[]` field and keeps the typed text verbatim,
   anything else falls back to a plain prompt.
 - **Forms** — opencode's `question` tool surfaces as an ACP elicitation form
   card (single/multi-select options and custom answers); answers route back

@@ -1724,6 +1724,10 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         dto::SessionEvent::FormCreated(f) => Some(&f.form.sessionID),
         dto::SessionEvent::FormReplied(f) => Some(&f.sessionID),
         dto::SessionEvent::FormCancelled(f) => Some(&f.sessionID),
+        // Release 0.9.0: catalog events carry no session — the agent layer
+        // consumes them for the watch-driven commands republish (routed by
+        // cwd, not session id).
+        dto::SessionEvent::CatalogUpdated(_) => None,
     }
 }
 

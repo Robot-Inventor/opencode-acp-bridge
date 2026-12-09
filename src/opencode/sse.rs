@@ -18,7 +18,7 @@
 
 #![allow(dead_code)]
 
-use crate::dto::{decode_event, EventEnvelope, SessionEvent};
+use crate::dto::{self, decode_event, EventEnvelope, SessionEvent};
 use crate::opencode::api::{ApiError, OpencodeClient};
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -30,21 +30,36 @@ use tracing::{info, warn};
 /// Backoff cap: 5 s between reconnect attempts.
 const BACKOFF_CAP_SECS: u64 = 5;
 
+/// One decoded SSE frame: envelope → typed event.
+///
+/// `skill.updated` / `command.updated` are built straight from the envelope
+/// (empty wire payload; the scoping directory is an envelope field — see
+/// [`dto::CatalogUpdated`]). Every other kind routes through
+/// [`dto::decode_event`] with its `data` payload.
+fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
+    match envelope.kind.as_str() {
+        "skill.updated" | "command.updated" => Some(SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+            kind: envelope.kind,
+            location: envelope.location,
+        })),
+        _ => decode_event(&envelope.kind, &envelope.data),
+    }
+}
+
 /// Two-step decode of one SSE `data:` frame payload.
 ///
 /// Returns `None` both for unconsumed event kinds (`rpc.*`, unknown types —
 /// skipped silently by design) and for unparseable frames. The pure function
 /// is also the unit-test seam: fixtures feed raw payloads straight in.
 pub fn decode_frame(payload: &str) -> Option<SessionEvent> {
-    let envelope: EventEnvelope = serde_json::from_str(payload).ok()?;
-    decode_event(&envelope.kind, &envelope.data)
+    serde_json::from_str::<EventEnvelope>(payload).ok().and_then(decode_envelope)
 }
 
 /// Like [`decode_frame`], but logs malformed envelopes at warn level.
 /// Unknown-but-valid kinds are still skipped silently.
 fn decode_frame_traced(payload: &str) -> Option<SessionEvent> {
     match serde_json::from_str::<EventEnvelope>(payload) {
-        Ok(envelope) => decode_event(&envelope.kind, &envelope.data),
+        Ok(envelope) => decode_envelope(envelope),
         Err(e) => {
             warn!(error = %e, "malformed event frame");
             None
@@ -197,6 +212,7 @@ mod tests {
             CompactionFailed(_) => "session.compaction.failed",
             ModelUpdated(_) => "model.updated",
             ProviderUpdated(_) => "provider.updated",
+            CatalogUpdated(_) => "skill.updated",
             StepStarted(_) => "session.step.started",
             StepStreamed(_) => "session.step.streamed",
             StepEnded(_) => "session.step.ended",
@@ -297,6 +313,33 @@ mod tests {
 
         // sanity: a full turn produced a healthy event count
         assert!(kinds.len() > 20, "expected a real turn, got {}", kinds.len());
+    }
+
+    /// Release 0.9.0: `skill.updated` / `command.updated` decode from the
+    /// envelope — the wire payload is empty and the scoping directory rides
+    /// the envelope (official schema: `ephemeral({type, schema: {}})`).
+    #[test]
+    fn catalog_updates_decode_from_the_envelope_location() {
+        let skill = decode_frame(
+            r#"{"type":"skill.updated","location":{"directory":"/tmp/proj"},"data":{}}"#,
+        )
+        .expect("skill.updated decodes");
+        let dto::SessionEvent::CatalogUpdated(catalog) = &skill else {
+            panic!("expected CatalogUpdated, got {skill:?}");
+        };
+        assert_eq!(catalog.kind, "skill.updated");
+        assert_eq!(
+            catalog.location.as_ref().map(|l| l.directory.as_str()),
+            Some("/tmp/proj"),
+            "the scoping directory comes from the envelope"
+        );
+
+        let command = decode_frame(r#"{"type":"command.updated","data":{}}"#).expect("command.updated decodes");
+        let dto::SessionEvent::CatalogUpdated(catalog) = &command else {
+            panic!("expected CatalogUpdated, got {command:?}");
+        };
+        assert_eq!(catalog.kind, "command.updated");
+        assert!(catalog.location.is_none(), "no envelope location → reload-everything scope");
     }
 
     /// Release 0.8.5: the synthetic form capture round-trips through the

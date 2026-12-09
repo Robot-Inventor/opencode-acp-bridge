@@ -44,8 +44,8 @@ only — the wire contract is what this document says.
 | Permission reply | `POST /api/session/{id}/permission/{requestID}/reply` | `{decision: "once"\|"always"\|"reject", message?}` |
 | Event stream | `GET /api/event` | SSE (see taxonomy) |
 | Agents | `GET /api/agent` | → `{location, data: [...]}` (fixture `agents.json`) |
-| Commands | `GET /api/command` | → `{location, data: [...]}` |
-| Skills | `GET /api/skill` | → `{location, data: [...]}` |
+| Commands | `GET /api/command?location[directory]=<cwd>` | → `{location, data: [{name, description?}…]}` |
+| Skills | `GET /api/skill?location[directory]=<cwd>` | → `{location, data: Skill.Info[]}`; `Skill.Info = {id, name, description?, autoinvoke?, path, content}` (description optional, `name`/`id`/`path`/`content` required) |
 | Models | `GET /api/model` | → `{data: [{id, modelID, providerID, name}…]}` |
 | Providers | `GET /api/provider` | → `{data: [{id, name, activation, package, settings}…]}` |
 | Config | `GET /api/config` | → config documents array |
@@ -134,6 +134,11 @@ by its session tree.
 - `session.created {sessionID, slug, version, projectID, location, subpath}`
 - `session.instructions.updated {sessionID, delta}`
 - `model.updated` / `provider.updated` `{}` (directory changed → re-fetch model list)
+- `skill.updated` / `command.updated` `{}` (a skill/command catalog source
+  changed → re-fetch both lists; the scoping directory rides the ENVELOPE
+  `location` field, not the payload — official schema is `ephemeral({})`;
+  official adapter parity: reload on both, publish only when the built list
+  changed)
 - `project.updated {id, canonical, vcs, time, sandboxes}`
 - `server.connected {}` (first frame after connect)
 
@@ -391,7 +396,14 @@ The prompt body is `{text, files, agents, skills, metadata}`; `files[]` entries
 are `{type: "file", url, filename, name, mime}` — `name` is the openapi
 `PromptInput.FileAttachment` display-name key (the server echoes it into the
 inbox payload and the persisted record; `filename` is official-adapter parity
-and is ignored by the server). Mapping per ACP `ContentBlock` (a
+and is ignored by the server). `skills[]` entries are `{id}` (the openapi
+`PromptInput.SkillAttachment`; `name`/`text`/`mention` are optional echo
+metadata) — **the server loads the skill from the structured attachment and
+does NOT parse `@skill` mentions out of `text`** (verified against the server
+source `packages/core/src/session/prompt.ts`: text passes through verbatim;
+the `@skill-id` syntax is TUI-side parsing). The server resolves each id,
+injects the SKILL.md body into the turn, and rejects unknown ids with a 400
+(`Skill not found`, field `skills`). Mapping per ACP `ContentBlock` (a
 block that cannot be mapped is DROPPED with a `warn` — it never kills the
 turn; only a prompt that ends up with BOTH empty text and no files is
 rejected):

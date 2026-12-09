@@ -52,6 +52,7 @@ impl OpenCodeBackend for HttpBackend {
         session_id: &str,
         text: &str,
         files: &[crate::dto::PromptFile],
+        skills: &[String],
     ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
         let session_id = session_id.to_string();
         let req = crate::dto::PromptRequest {
@@ -62,7 +63,13 @@ impl OpenCodeBackend for HttpBackend {
                 Some(files.to_vec())
             },
             agents: None,
-            skills: None,
+            // Skill attachment = `{id}` (the wire's only REQUIRED key —
+            // `name`/`text`/`mention` are optional echo metadata).
+            skills: if skills.is_empty() {
+                None
+            } else {
+                Some(skills.iter().map(|id| serde_json::json!({ "id": id })).collect())
+            },
             metadata: None,
         };
         // The trait ties the future's lifetime to &self, so params are copied.
@@ -325,9 +332,16 @@ impl OpenCodeBackend for HttpBackend {
     // overrides — live wire calls mirroring the trait's default-unavailable
     // contract, now in production.
 
-    fn list_commands(&self) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+    fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
         let client = self.client.clone();
-        Box::pin(async move { client.commands().await.ok() })
+        let directory = directory.to_string();
+        Box::pin(async move { client.commands(&directory).await.ok() })
+    }
+
+    fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        let client = self.client.clone();
+        let directory = directory.to_string();
+        Box::pin(async move { client.skills(&directory).await.ok() })
     }
 
     fn list_sessions(

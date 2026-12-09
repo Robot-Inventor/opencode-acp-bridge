@@ -54,7 +54,10 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     /// Enqueue a prompt (turn start). `files` are the official `files[]`
     /// entries (`{type:"file", url, filename, mime}`) derived from the ACP
     /// prompt's Image/ResourceLink/Resource blocks — `file://` urls are
-    /// resolved by the opencode server (co-located with the client). Returns
+    /// resolved by the opencode server (co-located with the client). `skills`
+    /// (Release 0.9.0) are the skill ids from a skill slash route — attached
+    /// as the wire `skills[]` entries (`{id}`), the server's structured
+    /// skill-load path (it does NOT parse text for skill mentions). Returns
     /// once enqueued — the turn itself plays out on the event stream. The
     /// Ok value (Release 0.5.0) is the enqueued user message's inbox id,
     /// when the backend can report it: the background listener matches
@@ -65,6 +68,7 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         session_id: &str,
         text: &str,
         files: &[dto::PromptFile],
+        skills: &[String],
     ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>>;
 
     /// Interrupt a running turn (`session/cancel`).
@@ -192,8 +196,19 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     }
 
     /// Wave 4 slash-command catalog for `available_commands_update` pushes.
-    /// Same default-unavailable contract as [`Self::list_models`].
-    fn list_commands(&self) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+    /// Same default-unavailable contract as [`Self::list_models`]. Scoped to
+    /// the session cwd (Release 0.9.0: the wire `location[directory]` filter,
+    /// official `command.list({location})` parity).
+    fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        let _ = directory;
+        Box::pin(async { None })
+    }
+
+    /// Release 0.9.0: the skill catalog backing the skill slash commands
+    /// (wire `Skill.Info[]`, `GET /api/skill?location[directory]=<cwd>`).
+    /// Same default-unavailable contract as [`Self::list_commands`].
+    fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        let _ = directory;
         Box::pin(async { None })
     }
 
@@ -395,6 +410,17 @@ struct SessionEntry {
     /// was loaded as a CHILD (subagent) session. A child's own prompt must
     /// NEVER trigger staging; its edits accumulate under the ROOT session.
     parent_id: Option<String>,
+    /// Release 0.9.0: the last pushed `available_commands` list — the
+    /// change gate for watch-driven republishes (a push only goes out when
+    /// the freshly built list differs). `None` until the first push.
+    pushed_commands: Mutex<Option<Vec<acp::AvailableCommand>>>,
+    /// Serializes catalog fetches so concurrent `skill.updated` /
+    /// `command.updated` events (and a racing lifecycle push) can never
+    /// interleave fetches and push a stale list over a newer one. A reload
+    /// holds the permit across fetch+compare+push, so a burst of events
+    /// collapses into sequential fresh fetches whose LAST state is always
+    /// the current one.
+    catalog_reload: tokio::sync::Mutex<()>,
     /// Release 0.7.0 (`--zed-git-add`): this ROOT session's turn-scoped
     /// staging state — paths the agent's write/edit/apply_patch tools
     /// touched (from this session AND its children, resolved via the
@@ -915,6 +941,8 @@ impl AgentService {
                 // client never creates subagent (child) sessions.
                 parent_id: None,
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                pushed_commands: Mutex::new(None),
+                catalog_reload: tokio::sync::Mutex::new(()),
             }),
         );
         tracing::info!(%session_id, modes = %modes.len(), current_mode = ?current, "ACP newSession -> opencode session");
@@ -948,7 +976,7 @@ impl AgentService {
         responder.respond(response)?;
         // Wave 6a: initial `available_commands_update` push, AFTER the
         // response, spawned so the fetch can never gate session creation.
-        self.spawn_commands_push(&session_id, &cx);
+        self.spawn_commands_push(&session_id, &cwd, &cx);
         Ok(())
     }
 
@@ -1066,6 +1094,8 @@ impl AgentService {
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                pushed_commands: Mutex::new(None),
+                catalog_reload: tokio::sync::Mutex::new(()),
             }),
         );
         // No pickable modes → omit the payload (Zed renders no picker
@@ -1095,7 +1125,7 @@ impl AgentService {
         responder.respond(response)?;
         // Wave 6a: initial `available_commands_update` push, after the
         // response (spawned — never gate the resume).
-        self.spawn_commands_push(&req.session_id, &cx);
+        self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
         Ok(())
     }
 
@@ -1516,6 +1546,8 @@ impl AgentService {
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: info.parentID.clone(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                pushed_commands: Mutex::new(None),
+                catalog_reload: tokio::sync::Mutex::new(()),
             }),
         );
         let mut response = if modes.is_empty() {
@@ -1541,7 +1573,7 @@ impl AgentService {
         responder.respond(response)?;
         // Same session-establishment push as new/load/resume (spawned — it
         // must never gate the fork).
-        self.spawn_commands_push(&new_id, &cx);
+        self.spawn_commands_push(&new_id, &cwd, &cx);
         Ok(())
     }
 
@@ -1669,6 +1701,8 @@ impl AgentService {
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                pushed_commands: Mutex::new(None),
+                catalog_reload: tokio::sync::Mutex::new(()),
             }),
         );
         // No pickable modes → omit the payload (Zed renders no picker
@@ -1697,7 +1731,7 @@ impl AgentService {
         responder.respond(response)?;
         // Wave 6a: initial `available_commands_update` push, after the
         // response (spawned — never gate the load).
-        self.spawn_commands_push(&req.session_id, &cx);
+        self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
         Ok(())
     }
 
@@ -1872,32 +1906,56 @@ impl AgentService {
             }
         };
         // Release 0.8.5: slash-command routing — official
-        // `detectSlashCommand` + catalog: `/compact` is a builtin;
-        // other names run as commands ONLY when the catalog lists them
-        // (catalog fetch failure degrades to a normal prompt); anything
-        // else prompts normally. Commands share the normal turn wait —
-        // the command's agent turn emits the same execution events.
+        // `detectSlashCommand` + catalog. `/compact` is a builtin; a listed
+        // command runs as a command; an advertised skill id (Release 0.9.0)
+        // attaches the skill over a normal prompt with the text VERBATIM
+        // (official parity: "as an @skill mention does elsewhere" — the
+        // server loads the skill from the structured attachment, it does not
+        // parse text); anything else prompts normally. Fetch failures
+        // degrade to a normal prompt.
         let slash = detect_slash_command(&text);
-        let command_name = match &slash {
-            Some((name, _)) if name != "compact" => match self.backend.list_commands().await {
-                Some(commands)
-                    if commands.iter().any(|c| {
-                        c.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str())
-                    }) =>
+        let (command_name, skill_id) = match &slash {
+            Some((name, _)) if name != "compact" => {
+                let commands = self
+                    .backend
+                    .list_commands(&entry.cwd)
+                    .await
+                    .unwrap_or_default();
+                if commands
+                    .iter()
+                    .any(|c| c.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str()))
                 {
-                    Some(name.clone())
+                    (Some(name.clone()), None)
+                } else {
+                    let skills = self
+                        .backend
+                        .list_skills(&entry.cwd)
+                        .await
+                        .unwrap_or_default();
+                    let is_skill = skills
+                        .iter()
+                        .any(|s| s.get("id").and_then(serde_json::Value::as_str) == Some(name.as_str()));
+                    (None, is_skill.then(|| name.clone()))
                 }
-                _ => None,
-            },
-            _ => None,
+            }
+            _ => (None, None),
         };
         let inbox_id = if slash.as_ref().is_some_and(|(n, _)| n == "compact") {
             backend.compact(&req.session_id.0).await
         } else if let Some(name) = &command_name {
             let (_, args) = slash.as_ref().expect("command implies slash");
             backend.command(&req.session_id.0, name, args, &files).await
+        } else if let Some(skill) = &skill_id {
+            backend
+                .prompt(
+                    &req.session_id.0,
+                    &text,
+                    &files,
+                    std::slice::from_ref(skill),
+                )
+                .await
         } else {
-            backend.prompt(&req.session_id.0, &text, &files).await
+            backend.prompt(&req.session_id.0, &text, &files, &[]).await
         };
         let inbox_id = match inbox_id {
             Ok(id) => id,
@@ -3397,64 +3455,101 @@ impl AgentService {
         discovered
     }
 
-    /// Wave 6a: initial `available_commands_update` push (full-replacement
-    /// semantics) after a session lifecycle response — newSession, loadSession
-    /// and resume each push once, targeted at the new/loaded session. The
-    /// wire catalog is global (`GET /api/command` carries no directory), so
-    /// the fetch is per-push and the cwd scoping is the session the push
-    /// targets. Sent on a spawned task so the lifecycle response is never
-    /// gated on the catalog fetch.
-    fn spawn_commands_push(self: &Arc<Self>, session_id: &acp::SessionId, cx: &ConnectionTo<Client>) {
+    /// Wave 6a (Release 0.9.0 reworked): one cwd-scoped catalog fetch +
+    /// `available_commands_update` push (full-replacement semantics) for a
+    /// session — the initial push after a lifecycle response AND the
+    /// `skill.updated` / `command.updated` watch reloads share this entry
+    /// point. Spawned so the caller is never gated on the fetch.
+    fn spawn_commands_push(
+        self: &Arc<Self>,
+        session_id: &acp::SessionId,
+        cwd: &str,
+        cx: &ConnectionTo<Client>,
+    ) {
         let session_id = session_id.clone();
+        let cwd = cwd.to_string();
         let svc = Arc::clone(self);
         let task_cx = cx.clone();
         let log_id = session_id.clone();
         if let Err(e) = cx.clone().spawn(async move {
-            svc.push_available_commands(&session_id, &task_cx).await;
+            svc.reload_and_push_commands(&session_id, &cwd, &task_cx).await;
             Ok(())
         }) {
             tracing::warn!(error = %e, session = %log_id, "commands push spawn failed");
         }
     }
 
-    /// The push itself: fetch the command catalog and send one
-    /// `available_commands_update` (full replacement). opencode commands have
-    /// no input schema, so ACP `input` is omitted. Degrades gracefully: no
-    /// catalog or an empty one → warn/skip, never an error (session
-    /// establishment is unaffected).
-    async fn push_available_commands(self: &Arc<Self>, session_id: &acp::SessionId, cx: &ConnectionTo<Client>) {
-        // Fetch failures surface as `None` (the trait's Option return cannot
-        // express the error distantly); warn per the drop-degradation
-        // contract so the skip is visible in logs.
-        let Some(commands) = self.backend.list_commands().await else {
+    /// The push itself: fetch the cwd-scoped command + skill catalogs and
+    /// send one `available_commands_update` (full replacement) — skipped
+    /// when the built list equals the last pushed one (watch reloads fire on
+    /// every catalog event; only a real change reaches the client).
+    ///
+    /// Reloads serialize on the session's `catalog_reload` permit (held
+    /// across fetch+compare+push), so concurrent events — or a watch reload
+    /// racing a lifecycle push — can never interleave fetches and push a
+    /// stale list over a newer one: the LAST reload of a burst always
+    /// carries the current catalog. Degrades gracefully: both fetches
+    /// failing → warn/skip, never an error (session establishment and the
+    /// listener are unaffected).
+    async fn reload_and_push_commands(
+        self: &Arc<Self>,
+        session_id: &acp::SessionId,
+        cwd: &str,
+        cx: &ConnectionTo<Client>,
+    ) {
+        let Some(entry) = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get(session_id)
+            .cloned()
+        else {
+            return;
+        };
+        let _permit = entry.catalog_reload.lock().await;
+        let commands = self.backend.list_commands(cwd).await;
+        let skills = self.backend.list_skills(cwd).await;
+        // Per-endpoint degrade (LOAD-BEARING): a server without the skill
+        // endpoint (or a one-off skills fetch failure) must still push its
+        // commands, so a partial failure proceeds with an empty half. The
+        // trade-off: a transient failure of ONE endpoint briefly shrinks the
+        // advertised menu until the next successful reload (typed commands
+        // keep working; watch events and lifecycle pushes self-heal).
+        let Some((commands, skills)) = (match (commands, skills) {
+            (Some(c), Some(s)) => Some((c, s)),
+            (Some(c), None) => Some((c, Vec::new())),
+            (None, Some(s)) => Some((Vec::new(), s)),
+            (None, None) => None,
+        }) else {
+            // Fetch failures surface as `None` (the trait's Option return
+            // cannot express the error distantly); warn per the
+            // drop-degradation contract so the skip is visible in logs.
             tracing::warn!(session = %session_id, "commands push skipped: no command catalog");
             return;
         };
-        if commands.is_empty() {
+        let available = build_available_commands(&commands, &skills);
+        let mut pushed = entry.pushed_commands.lock().expect("pushed lock");
+        // Wave 6a: nothing to advertise and nothing ever pushed → no push
+        // (session establishment is unaffected). Once a list HAS gone out,
+        // an empty rebuild is a real change (the last command/skill was
+        // deleted) and must clear the editor's stale menu.
+        if available.is_empty() && pushed.is_none() {
             return;
         }
-        // Command shape on the wire: `{name, description?}` (Command.Info,
-        // live-probed; `changelog`-style entries carry no description).
-        // ACP requires a description — default to "". No input schema.
-        let available: Vec<acp::AvailableCommand> = commands
-            .iter()
-            .filter_map(|c| {
-                let name = c.get("name")?.as_str()?;
-                let description = c
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                Some(acp::AvailableCommand::new(name.to_string(), description))
-            })
-            .collect();
-        if available.is_empty() {
+        if pushed.as_ref() == Some(&available) {
             return;
         }
-        let update =
-            acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(available));
-        tracing::info!(session = %session_id, "available_commands_update push");
+        let update = acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
+            available.clone(),
+        ));
+        tracing::info!(
+            session = %session_id,
+            commands = commands.len(),
+            skills = skills.len(),
+            "available_commands_update push"
+        );
         let _ = cx.send_notification(acp::SessionNotification::new(session_id.clone(), update));
+        *pushed = Some(available);
     }
 
     /// Release 0.3.0: fetch the catalogs (agents for the session's cwd +
@@ -3834,6 +3929,47 @@ impl AgentService {
         child_parents: &mut HashMap<String, (String, String)>,
         cx: &ConnectionTo<Client>,
     ) -> bool {
+        // Release 0.9.0: a skill/command catalog source changed — reload the
+        // cwd-scoped catalogs of the affected sessions and republish only
+        // when the built list differs (`reload_and_push_commands` gates on
+        // the last pushed list). The payload is empty; the scoping directory
+        // rides the envelope (decoded into the variant). A directory that
+        // matches NO session (the server may normalize the path) falls back
+        // to reloading every session — the change gate keeps the redundant
+        // fetches invisible to the client.
+        if let dto::SessionEvent::CatalogUpdated(catalog) = event {
+            tracing::debug!(
+                kind = %catalog.kind,
+                directory = ?catalog.location.as_ref().map(|l| &l.directory),
+                "catalog source changed — reloading command/skill catalogs"
+            );
+            let directory = catalog.location.as_ref().map(|l| l.directory.clone());
+            let targets: Vec<(acp::SessionId, Arc<SessionEntry>)> = {
+                let sessions = self.sessions.lock().expect("sessions lock");
+                let matched = directory
+                    .as_deref()
+                    .map(|dir| {
+                        sessions
+                            .iter()
+                            .filter(|(_, e)| e.cwd == dir)
+                            .map(|(id, e)| (id.clone(), Arc::clone(e)))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if matched.is_empty() {
+                    sessions
+                        .iter()
+                        .map(|(id, e)| (id.clone(), Arc::clone(e)))
+                        .collect()
+                } else {
+                    matched
+                }
+            };
+            for (session_id, entry) in targets {
+                self.spawn_commands_push(&session_id, &entry.cwd, cx);
+            }
+            return true;
+        }
         // Release 0.6.0: learn children globally (`session.created` carries
         // no session id — handled before the routability gate). Only
         // parented sessions are children; root sessions are ignored here.
@@ -4551,6 +4687,64 @@ fn detect_slash_command(text: &str) -> Option<(String, String)> {
     Some((name.to_string(), args))
 }
 
+/// Release 0.9.0: the advertised command list — opencode commands first
+/// (wire order; a user command NAMED `compact` is dropped so the builtin's
+/// description wins — official `catalog.ts` filter parity), then the
+/// `/compact` builtin ("Compact the session", official `builtinCommands`),
+/// then skills whose id does not collide. Official-adapter parity
+/// (`catalog.ts`): a skill id matching the builtin or a listed command is
+/// DROPPED, not renamed (`!builtinCommands.has(id) &&
+/// !commandNames.has(id)`); skills advertise bare (the id as the command
+/// name). Descriptions: commands default to "" (ACP requires one); skills
+/// fall back to the display name (the wire `Skill.Info.name`), then the id —
+/// a deliberate superset of the official `?? ""` (settled requirement: the
+/// display name is more informative in the editor). No `input` — neither
+/// source carries an input schema.
+fn build_available_commands(
+    commands: &[serde_json::Value],
+    skills: &[serde_json::Value],
+) -> Vec<acp::AvailableCommand> {
+    let mut available: Vec<acp::AvailableCommand> = commands
+        .iter()
+        .filter_map(|c| {
+            let name = c.get("name")?.as_str()?;
+            if name == "compact" {
+                return None;
+            }
+            let description = c
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(acp::AvailableCommand::new(name.to_string(), description))
+        })
+        .collect();
+    let command_names: HashSet<&str> = commands
+        .iter()
+        .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    available.push(acp::AvailableCommand::new(
+        "compact".to_string(),
+        "Compact the session".to_string(),
+    ));
+    for skill in skills {
+        let Some(id) = skill.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if id == "compact" || command_names.contains(id) {
+            continue;
+        }
+        let description = skill
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| skill.get("name").and_then(serde_json::Value::as_str))
+            .unwrap_or(id)
+            .to_string();
+        available.push(acp::AvailableCommand::new(id.to_string(), description));
+    }
+    available
+}
+
 // ============================================================
 // Wave 6a mapping helpers (session/list)
 // ============================================================
@@ -4935,6 +5129,10 @@ mod tests {
     /// One recorded form reply (Release 0.8.5) — (session, form, answer).
     type FormReplyRecord = (String, String, serde_json::Map<String, serde_json::Value>);
 
+    /// One recorded prompt route (Release 0.3.1; `skills` appended in
+    /// Release 0.9.0) — (session, text, files, skill ids).
+    type PromptRecord = (String, String, Vec<dto::PromptFile>, Vec<String>);
+
     /// One recorded slash-command run (Release 0.8.5) — (session, name, args, files).
     type CommandCallRecord = (String, String, String, Vec<dto::PromptFile>);
 
@@ -4984,6 +5182,11 @@ mod tests {
         deleted: Mutex<Vec<String>>,
         /// Wave 6a: canned command catalog for `available_commands_update`.
         commands: Mutex<Option<Vec<serde_json::Value>>>,
+        /// Release 0.9.0: canned skill catalog for the skill slash routes.
+        skills: Mutex<Option<Vec<serde_json::Value>>>,
+        /// Release 0.9.0: every (kind, directory) passed to
+        /// `list_commands`/`list_skills` — the cwd-scoping assertions.
+        listed_directories: Mutex<Vec<(String, String)>>,
         /// Wave 6a: optional gate — `list_commands` blocks until released
         /// (proves the lifecycle response is not gated on the catalog fetch).
         commands_gate: Mutex<Option<oneshot::Receiver<()>>>,
@@ -4998,8 +5201,9 @@ mod tests {
         session_out: Mutex<Option<dto::SessionInfo>>,
         /// Release 0.3.0: session ids passed to `get_session`.
         get_session_calls: Mutex<Vec<String>>,
-        /// Release 0.3.1: every (session_id, text, files) passed to `prompt`.
-        prompt_bodies: Mutex<Vec<(String, String, Vec<dto::PromptFile>)>>,
+        /// Release 0.3.1: every (session_id, text, files, skills) passed to
+        /// `prompt`.
+        prompt_bodies: Mutex<Vec<PromptRecord>>,
         prompt_inbox: Mutex<Option<String>>,
         cancelled_inboxes: Mutex<Vec<(String, String)>>,
         /// Release 0.8.5: every (session_id, name, text, files) passed to
@@ -5065,6 +5269,8 @@ mod tests {
                 list_calls: Mutex::new(Vec::new()),
                 deleted: Mutex::new(Vec::new()),
                 commands: Mutex::new(None),
+                skills: Mutex::new(None),
+                listed_directories: Mutex::new(Vec::new()),
                 commands_gate: Mutex::new(None),
                 agents_out: Mutex::new(None),
                 agents_fail: AtomicBool::new(false),
@@ -5158,6 +5364,11 @@ mod tests {
             *self.commands.lock().expect("commands lock") = Some(commands);
         }
 
+        /// Release 0.9.0: canned skill catalog (wire `Skill.Info[]`).
+        fn set_skills(&self, skills: Vec<serde_json::Value>) {
+            *self.skills.lock().expect("skills lock") = Some(skills);
+        }
+
         fn set_agents(&self, agents: Vec<dto::AgentInfo>) {
             *self.agents_out.lock().expect("agents lock") = Some(agents);
         }
@@ -5172,8 +5383,20 @@ mod tests {
             self.set_agent_calls.lock().expect("set_agent lock").clone()
         }
 
-        fn recorded_prompt_bodies(&self) -> Vec<(String, String, Vec<dto::PromptFile>)> {
+        fn recorded_prompt_bodies(&self) -> Vec<PromptRecord> {
             self.prompt_bodies.lock().expect("prompt lock").clone()
+        }
+
+        /// Release 0.9.0: skill ids recorded with the prompt route (one
+        /// element when a skill slash attached a skill, else empty).
+        fn recorded_prompt_skills(&self) -> Vec<Vec<String>> {
+            self.prompt_bodies
+                .lock()
+                .expect("prompt lock")
+                .clone()
+                .into_iter()
+                .map(|record| record.3)
+                .collect()
         }
 
         fn set_prompt_inbox(&self, inbox_id: &str) {
@@ -5214,6 +5437,14 @@ mod tests {
         /// Release 0.8.5: shell ids the poller asked for.
         fn recorded_shell_outputs(&self) -> Vec<String> {
             self.shell_output_calls.lock().expect("shell lock").clone()
+        }
+
+        /// Release 0.9.0: (kind, directory) pairs the catalog fetches ran with.
+        fn recorded_listed_directories(&self) -> Vec<(String, String)> {
+            self.listed_directories
+                .lock()
+                .expect("listed lock")
+                .clone()
         }
 
         /// Block the next `list_commands` call until the returned sender
@@ -5334,11 +5565,17 @@ mod tests {
             session_id: &str,
             text: &str,
             files: &[dto::PromptFile],
+            skills: &[String],
         ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
             self.prompt_bodies
                 .lock()
                 .expect("prompt lock")
-                .push((session_id.to_string(), text.to_string(), files.to_vec()));
+                .push((
+                    session_id.to_string(),
+                    text.to_string(),
+                    files.to_vec(),
+                    skills.to_vec(),
+                ));
             let inbox = self.prompt_inbox.lock().expect("inbox lock").clone();
             Box::pin(async move { Ok(inbox) })
         }
@@ -5623,8 +5860,12 @@ mod tests {
             Box::pin(async move { models })
         }
 
-        fn list_commands(&self) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
             let commands = self.commands.lock().expect("commands lock").clone();
+            self.listed_directories
+                .lock()
+                .expect("listed lock")
+                .push(("command".to_string(), directory.to_string()));
             let gate = self.commands_gate.lock().expect("gate lock").take();
             Box::pin(async move {
                 if let Some(rx) = gate {
@@ -5638,6 +5879,15 @@ mod tests {
                 }
                 commands
             })
+        }
+
+        fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+            let skills = self.skills.lock().expect("skills lock").clone();
+            self.listed_directories
+                .lock()
+                .expect("listed lock")
+                .push(("skill".to_string(), directory.to_string()));
+            Box::pin(async move { skills })
         }
 
         fn list_sessions(
@@ -9934,9 +10184,10 @@ mod tests {
         assert!(notifications.iter().all(|n| &*n.session_id.0 == "ses_mock_1"));
         let pushes = commands_pushes(&notifications);
         assert_eq!(pushes.len(), 1, "one push per newSession");
-        // Full replacement shape: every command, in wire order, name+
-        // description; `input` omitted (opencode has no input schema).
-        assert_eq!(pushes[0].available_commands.len(), 2);
+        // Full replacement shape: every command (wire order) + the compact
+        // builtin, name+description; `input` omitted (opencode has no input
+        // schema).
+        assert_eq!(pushes[0].available_commands.len(), 3);
         let c0 = &pushes[0].available_commands[0];
         assert_eq!(c0.name.as_str(), "review");
         assert_eq!(c0.description.as_str(), "review changes");
@@ -9944,6 +10195,9 @@ mod tests {
         let c1 = &pushes[0].available_commands[1];
         assert_eq!(c1.name.as_str(), "changelog");
         assert_eq!(c1.description.as_str(), "", "missing wire description defaults to empty");
+        let c2 = &pushes[0].available_commands[2];
+        assert_eq!(c2.name.as_str(), "compact");
+        assert_eq!(c2.description.as_str(), "Compact the session");
     }
 
     #[tokio::test]
@@ -9991,8 +10245,166 @@ mod tests {
             sessions.into_iter().collect::<Vec<_>>(),
             vec!["ses_mock_1", "ses_mock_2"]
         );
-        assert!(pushes.iter().all(|p| p.available_commands.len() == 1));
+        assert!(pushes.iter().all(|p| p.available_commands.len() == 2));
         assert_eq!(pushes[0].available_commands[0].name.as_str(), "commit");
+        assert_eq!(pushes[0].available_commands[1].name.as_str(), "compact");
+    }
+
+    /// Release 0.9.0: skills join the push as bare-id commands; a skill id
+    /// colliding with a listed command or the `/compact` builtin is dropped
+    /// (official-adapter parity), and both fetches run cwd-scoped.
+    #[tokio::test]
+    async fn commands_push_includes_skills_with_collisions_dropped() {
+        let backend = MockBackend::new();
+        backend.set_commands(vec![serde_json::json!({
+            "name": "review",
+            "description": "review changes"
+        })]);
+        backend.set_skills(vec![
+            serde_json::json!({
+                "id": "review",
+                "name": "Review",
+                "description": "collides with the command — dropped"
+            }),
+            serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "prepare a release"
+            }),
+            // Wire shape: description is OPTIONAL (Skill.Info) — the display
+            // name is the ACP description fallback.
+            serde_json::json!({ "id": "no-desc", "name": "No Desc" }),
+            serde_json::json!({
+                "id": "compact",
+                "name": "Compact",
+                "description": "the builtin's name — dropped"
+            }),
+        ]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_backend, collected, cx| async move {
+            let _ = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let _ = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?;
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+        let notifications = collected.lock().expect("collected lock");
+        let pushes = commands_pushes(&notifications);
+        assert_eq!(pushes.len(), 1);
+        // review (command) → compact (builtin) → git-release → no-desc; the
+        // colliding skill and the compact-named skill are dropped. No input
+        // on any entry.
+        let names: Vec<&str> = pushes[0]
+            .available_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["review", "compact", "git-release", "no-desc"]);
+        assert_eq!(pushes[0].available_commands[2].description.as_str(), "prepare a release");
+        assert_eq!(
+            pushes[0].available_commands[3].description.as_str(),
+            "No Desc",
+            "a description-less skill falls back to its display name"
+        );
+        assert!(pushes[0].available_commands.iter().all(|c| c.input.is_none()));
+        // Both catalogs were fetched with the session cwd (deepObject
+        // location filter, official `command.list`/`skill.list` parity).
+        assert_eq!(
+            backend.recorded_listed_directories(),
+            vec![
+                ("command".to_string(), test_cwd()),
+                ("skill".to_string(), test_cwd()),
+            ]
+        );
+    }
+
+    /// Release 0.9.0: `skill.updated` / `command.updated` events reload the
+    /// catalogs and republish ONLY when the built list differs. Scoped by
+    /// the envelope location; a non-matching directory reloads everything
+    /// (the server may normalize the path).
+    #[tokio::test]
+    async fn catalog_events_republish_on_change_and_skip_when_unchanged() {
+        let backend = MockBackend::new();
+        backend.set_commands(vec![serde_json::json!({
+            "name": "review",
+            "description": "review changes"
+        })]);
+        backend.set_skills(vec![serde_json::json!({
+            "id": "git-release",
+            "name": "Git Release",
+            "description": "prepare a release"
+        })]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            let _ = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let _ = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?;
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            assert_eq!(commands_pushes(&collected.lock().expect("c"))[0].available_commands.len(), 3);
+            // The server-wide listener must be subscribed before an event is
+            // pushed (the broadcast has no replay).
+            wait_for_listener(&backend).await;
+
+            // A skill change → one republish with the new list.
+            backend.set_skills(vec![serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "changed"
+            })]);
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "skill.updated".to_string(),
+                location: Some(dto::Location { directory: test_cwd() }),
+            }));
+            wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
+            assert_eq!(
+                commands_pushes(&collected.lock().expect("c"))[1].available_commands[2]
+                    .description
+                    .as_str(),
+                "changed"
+            );
+
+            // An UNCHANGED catalog (same content, re-set) → the reload runs
+            // but no push goes out. The deterministic gate is the fetch
+            // count: it grows to 6 (two kinds × three reloads) while the
+            // push count stays at 2.
+            backend.set_skills(vec![serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "changed"
+            })]);
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "command.updated".to_string(),
+                location: None,
+            }));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while backend.recorded_listed_directories().len() < 6 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the unchanged-catalog reload never ran"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                commands_pushes(&collected.lock().expect("c")).len(),
+                2,
+                "an unchanged catalog never republishes"
+            );
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
     }
 
     #[test]
@@ -11458,6 +11870,7 @@ mod tests {
                     "opencode.jsonc",
                     "application/json",
                 )],
+                Vec::new(),
             )],
             "resource_link → files entry with the uri verbatim and its name"
         );
@@ -12809,6 +13222,99 @@ mod tests {
         assert_eq!(prompts[0].1, "/nope just text");
     }
 
+    /// Release 0.9.0: `/skill args` attaches the skill over a NORMAL prompt
+    /// with the text verbatim (official parity: "as an @skill mention does
+    /// elsewhere"); a slash name that collides with a command routes to the
+    /// command API (the same winner the push advertises).
+    #[tokio::test]
+    async fn slash_skill_route_attaches_the_skill_and_keeps_the_text() {
+        let backend = MockBackend::new();
+        backend.set_commands(vec![serde_json::json!({
+            "name": "mycmd",
+            "description": "MYCMD-DESC"
+        })]);
+        backend.set_skills(vec![
+            serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "prepare a release"
+            }),
+            // Collides with the command — the command wins the route too.
+            serde_json::json!({
+                "id": "mycmd",
+                "name": "Collides",
+                "description": "dropped from the push"
+            }),
+        ]);
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _collected) = run_client(
+            svc,
+            Arc::clone(&backend),
+            move |backend, _c, cx| async move {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let ns = cx
+                    .send_request(NewSessionRequest::new(test_cwd()))
+                    .block_task()
+                    .await?;
+                let sid = ns.session_id.clone();
+
+                // 1. Skill route: the skill runs a real turn (execution
+                //    events stream like any prompt).
+                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: "ses_mock_1".into(),
+                }));
+                let skill_req = cx
+                    .send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("/git-release   summarize"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(skill_req.stop_reason, acp::StopReason::EndTurn);
+                // The skill route is a PROMPT — nothing on the command wire.
+                assert!(backend.recorded_command_calls().is_empty());
+
+                // 2. Collision route: /mycmd is a command, not the skill.
+                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: "ses_mock_1".into(),
+                }));
+                let cmd_req = cx
+                    .send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("/mycmd arg"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
+                Ok(())
+            },
+        )
+        .await;
+        outcome.expect("client run ok");
+
+        // The skill route: text verbatim, skill attached.
+        let prompts = backend.recorded_prompt_bodies();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].1, "/git-release   summarize");
+        assert_eq!(backend.recorded_prompt_skills(), vec![vec!["git-release".to_string()]]);
+
+        // The collision: the command API ran with the args.
+        let commands = backend.recorded_command_calls();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].1, "mycmd");
+        assert_eq!(commands[0].2, "arg");
+
+        // Both routing fetches ran cwd-scoped (plus the lifecycle push's two).
+        let listed = backend.recorded_listed_directories();
+        assert!(listed.contains(&("skill".to_string(), test_cwd())));
+        assert!(listed.contains(&("command".to_string(), test_cwd())));
+    }
+
     /// The official `detectSlashCommand` port: trim, leading "/", first
     /// whitespace token as the name, rest rejoined+trimmed as args.
     #[test]
@@ -12828,6 +13334,133 @@ mod tests {
             detect_slash_command("/nospace/"),
             Some(("nospace/".to_string(), String::new()))
         );
+    }
+
+    /// Release 0.9.0: the advertised list merges commands and skills —
+    /// bare skill ids, description fallbacks, collision drops.
+    #[test]
+    fn build_available_commands_merges_skills_with_collisions_dropped() {
+        let commands = vec![
+            serde_json::json!({ "name": "review", "description": "review changes" }),
+            // Wire shape: a command may carry no description.
+            serde_json::json!({ "name": "changelog" }),
+        ];
+        let skills = vec![
+            serde_json::json!({
+                "id": "review",
+                "name": "Review",
+                "description": "collides with the command"
+            }),
+            serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "prepare a release"
+            }),
+            serde_json::json!({ "id": "compact", "name": "Compact" }),
+            serde_json::json!({ "id": "no-desc", "name": "No Desc" }),
+            serde_json::json!({ "id": "no-name" }),
+        ];
+        let built = build_available_commands(&commands, &skills);
+        let pairs: Vec<(String, String)> = built
+            .iter()
+            .map(|c| (c.name.to_string(), c.description.to_string()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("review".to_string(), "review changes".to_string()),
+                ("changelog".to_string(), String::new()),
+                // The builtin rides between commands and skills.
+                ("compact".to_string(), "Compact the session".to_string()),
+                ("git-release".to_string(), "prepare a release".to_string()),
+                ("no-desc".to_string(), "No Desc".to_string()),
+                // No display name either → the id itself.
+                ("no-name".to_string(), "no-name".to_string()),
+            ]
+        );
+        assert!(built.iter().all(|c| c.input.is_none()));
+    }
+
+    /// Release 0.9.0: the reload serialization guard — a burst of catalog
+    /// events collapses into sequential fresh fetches, so the LAST pushed
+    /// list is always the CURRENT one. Reload A blocks on the gate (it
+    /// cloned the OLD catalog at call entry); reload B queues on the
+    /// session's permit; after release A's stale-but-unchanged list is
+    /// change-gated away and B pushes the fresh one. Without the permit the
+    /// order would invert and the stale list would win.
+    #[tokio::test]
+    async fn catalog_reload_burst_converges_to_the_freshest_list() {
+        let backend = MockBackend::new();
+        backend.set_commands(vec![serde_json::json!({
+            "name": "review",
+            "description": "review changes"
+        })]);
+        backend.set_skills(vec![serde_json::json!({
+            "id": "git-release",
+            "name": "Git Release",
+            "description": "prepare a release"
+        })]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            let _ = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let _ = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?;
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            wait_for_listener(&backend).await;
+
+            // Reload A starts and blocks INSIDE its list_commands call (the
+            // gate fires after the canned value was cloned).
+            let gate = backend.gate_commands();
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "skill.updated".to_string(),
+                location: Some(dto::Location { directory: test_cwd() }),
+            }));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while backend.recorded_listed_directories().len() < 3 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "reload A never reached its command fetch"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            // The catalog changes NOW; reload B arrives while A still holds
+            // the session's permit.
+            backend.set_commands(vec![
+                serde_json::json!({ "name": "review", "description": "review changes" }),
+                serde_json::json!({ "name": "newcmd", "description": "added later" }),
+            ]);
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "command.updated".to_string(),
+                location: None,
+            }));
+
+            // Release A: its stale clone equals the pushed list (change gate
+            // skips it), then B fetches fresh and pushes `newcmd`.
+            let _ = gate.send(());
+            wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
+            let notifications = collected.lock().expect("c").clone();
+            let pushes = commands_pushes(&notifications);
+            let last = pushes.last().expect("a reload push happened");
+            let names: Vec<&str> = last
+                .available_commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["review", "newcmd", "compact", "git-release"],
+                "the freshest catalog wins the burst"
+            );
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
     }
 
     /// Release 0.8.5 (registry fix): the shared terminal registry holds

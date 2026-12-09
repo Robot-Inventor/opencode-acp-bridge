@@ -1198,6 +1198,17 @@ pub struct CompactionFailed {
 pub struct ModelOrProviderUpdated {}
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct CatalogUpdated {
+    /// The wire kind ("skill.updated" or "command.updated") — observability
+    /// only; both reload the same catalog.
+    pub kind: String,
+    /// The location whose catalog changed. `None` scopes nothing on the wire;
+    /// consumers treat it as "reload every session".
+    #[serde(default)]
+    pub location: Option<Location>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct UsageUpdated {
     #[serde(flatten)]
     pub session: SessionRef,
@@ -1385,6 +1396,11 @@ pub enum SessionEvent {
     /// `provider.updated {}` — the provider directory changed; clients
     /// refresh the model catalog.
     ProviderUpdated(ModelOrProviderUpdated),
+    /// `skill.updated` / `command.updated` — a command/skill catalog source
+    /// changed (official adapter reloads its catalog on both). The payload
+    /// is empty; the scoping directory rides on the event envelope, so the
+    /// frame decoder builds this variant directly (see `sse::decode_frame`).
+    CatalogUpdated(CatalogUpdated),
     // meta
     UsageUpdated(UsageUpdated),
     Renamed(SessionRenamed),
