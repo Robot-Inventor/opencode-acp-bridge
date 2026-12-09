@@ -895,6 +895,12 @@ mod tests {
             env.data.iter().any(|m| m.id == "GLM-5.3-astra"),
             "expected GLM-5.3-astra in models fixture"
         );
+        // Reasoning effort is modeled as model variants.
+        let variant_model = env.data.iter().find(|m| m.id == "gpt-6-sol").expect("gpt-6-sol");
+        assert!(
+            variant_model.variants.iter().any(|v| v.id == "high"),
+            "expected the model's effort variants to parse"
+        );
     }
 
     #[test]
@@ -924,6 +930,15 @@ mod tests {
         assert!(!env.data.is_empty());
         // newest first: the first record is the idle outcome of the turn
         assert_eq!(env.data[0].kind, "idle");
+        // The captured wire spells "no explicit variant" as `"default"`.
+        // The DTO normalizes it to `None` so tracked model state is stable.
+        let default_model = env
+            .data
+            .iter()
+            .filter_map(|record| record.model.as_ref())
+            .find(|model| model.id == "GLM-5.3-astra")
+            .expect("assistant model record");
+        assert_eq!(default_model.variant, None);
         // cursor present (fixture carries base64 tokens for paging)
         let cursor = env.cursor.expect("fixture has a cursor");
         assert!(cursor.previous.as_deref().is_some_and(|t| !t.is_empty()));

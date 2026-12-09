@@ -249,6 +249,22 @@ mod tests {
         assert!(kinds.contains(&"session.step.ended"));
         assert!(!kinds.contains(&"session.execution.failed"));
 
+        // The captured session's `step.started` spells "no explicit variant"
+        // as `"variant":"default"`; ModelRef deserialization normalizes it so
+        // effort tracking does not flip the picker every turn.
+        let step = events
+            .iter()
+            .find_map(|ev| match ev {
+                StepStarted(step) => Some(step),
+                _ => None,
+            })
+            .expect("step.started present");
+        assert_eq!(
+            step.model.as_ref().expect("step model").variant,
+            None,
+            "\"default\" is the provider-default sentinel"
+        );
+
         // tool.success carries metadata.filediff (the #52636 diff-fix source)
         let success = events
             .iter()

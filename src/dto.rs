@@ -50,12 +50,49 @@ pub type MessagesEnvelope = Envelope<Vec<MessageRecord>>;
 // Sessions & directory
 // ============================================================
 
+/// opencode's wire spelling for "no explicit variant selected".
+pub const DEFAULT_VARIANT: &str = "default";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRef {
     pub id: String,
     pub providerID: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// opencode's wire shapes use the literal `"default"` when no variant is
+    /// selected (see the captured `step.started` / message fixtures), while
+    /// the API also accepts an omitted field. Normalize both to `None` so the
+    /// bridge's tracked state is stable across turns and reloads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_model_variant"
+    )]
     pub variant: Option<String>,
+}
+
+impl ModelRef {
+    /// The explicitly selected effort, treating opencode's `"default"`
+    /// sentinel as no variant.
+    pub fn effort(&self) -> Option<&str> {
+        self.variant
+            .as_deref()
+            .filter(|variant| *variant != DEFAULT_VARIANT)
+    }
+
+    /// Whether two refs select the same provider/model/effort. The wire's
+    /// `"default"` sentinel and an absent variant mean the same selection.
+    pub fn same_selection(&self, other: &Self) -> bool {
+        self.providerID == other.providerID
+            && self.id == other.id
+            && self.effort() == other.effort()
+    }
+}
+
+fn deserialize_model_variant<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let variant = Option::<String>::deserialize(deserializer)?;
+    Ok(variant.filter(|variant| variant != DEFAULT_VARIANT))
 }
 
 /// POST /api/session body (fields optional unless noted).
@@ -121,6 +158,17 @@ pub struct ModelInfo {
     /// usage mapping reports as `size`; Release 0.8.4).
     #[serde(default)]
     pub limit: Option<ModelLimit>,
+    /// Named model presets (`low` / `medium` / `high` / `max` / `none` / …).
+    /// opencode models reasoning effort as a variant of the model; an absent
+    /// variant means the provider default.
+    #[serde(default)]
+    pub variants: Vec<ModelVariant>,
+}
+
+/// One entry of a model's `variants[]` catalog array.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelVariant {
+    pub id: String,
 }
 
 /// One model-catalog `limit` object (Release 0.8.4).
@@ -1424,6 +1472,30 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_ref_normalizes_the_default_variant_sentinel() {
+        let model: ModelRef = serde_json::from_value(serde_json::json!({
+            "id": "glm-5.3",
+            "providerID": "opencode-go",
+            "variant": "default"
+        }))
+        .expect("model ref parses");
+        assert_eq!(model.variant, None, "\"default\" means provider default");
+
+        let explicit: ModelRef = serde_json::from_value(serde_json::json!({
+            "id": "glm-5.3",
+            "providerID": "opencode-go",
+            "variant": "high"
+        }))
+        .expect("model ref parses");
+        assert_eq!(explicit.variant.as_deref(), Some("high"));
+
+        // Clearing the variant serializes as an omitted field, matching the
+        // model-switch wire the bridge sends.
+        let value = serde_json::to_value(&model).expect("serialize");
+        assert!(value.get("variant").is_none());
+    }
 
     /// The full successful tool turn capture must decode end-to-end: every
     /// frame parses as an envelope, every ACP-relevant kind decodes.

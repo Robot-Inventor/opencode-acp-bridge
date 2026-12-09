@@ -515,7 +515,7 @@ Self-heal: a `step.started.agent` differing from the tracked value (e.g. the
 server config changed the default agent) updates the tracked mode and emits
 `current_mode_update` once.
 
-## Config options (model + agent pickers, Release 0.3.0, wire-verified)
+## Config options (model + agent + reasoning-effort pickers, Release 0.3.0, wire-verified)
 
 Zed renders the model picker ONLY via ACP `configOptions`, and config options
 are UI-mutually-exclusive with the modes dropdown, so the bridge exposes BOTH
@@ -546,36 +546,56 @@ pickers as session config options (`session/set_config_option`):
    value would render "Unknown" in Zed. There is no server API to unset a
    model, so once the model is concrete the Default option is no longer
    listed.
-5. **Current values for load/resume**: `GET /api/session/{id}` — its `agent`
+5. **Reasoning-effort option**: id `"reasoning_effort"`, name
+   `"Reasoning effort"`, category `thought_level`, ungrouped select built
+   STRICTLY from the CURRENT model's `variants[]` (`low` / `medium` / `high` /
+   `max` / `none` / `thinking` / …; catalog order is kept). A model with no
+   variants and no selected variant omits the option. The synthetic
+   `"__default__"` / `Default` entry clears the variant (provider default), so
+   it is always listed first. The wire spells the provider default as the
+   literal `"default"` (captured `step.started` and message fixtures);
+   `ModelRef` deserialization normalizes both forms to `None`. A current
+   variant missing from the catalog is still listed so the picker never shows
+   an unknown value.
+6. **Current values for load/resume**: `GET /api/session/{id}` — its `agent`
    and `model` fields are authoritative (includes post-switch state).
    Fallbacks when absent/failed: agent = last assistant message's agent, then
    the derived default; model = last assistant message's `model`, then
    `__default__` (with Default listed).
-6. **`session/set_config_option` dispatch**:
+7. **`session/set_config_option` dispatch**:
    - `config_id "model"` + `"<provider>/<model>"` → catalog lookup (the value
      is a verbatim echo of what was pushed) → `POST /api/session/{id}/model`
-     body `{model: {id, providerID}}` → 204 → tracked model updated →
-     response + push carry the full state. `"__default__"` → no-op success
-     (echoes the current state; NO set-model call). Value not in the catalog
-     (e.g. a stale Zed-persisted default like `codebuddy/gpt-6-sol`) or a
-     failed switch → invalid-params error followed by a current-state push —
-     the client self-corrects.
+     body `{model: {id, providerID, variant?}}` → 204 → tracked model
+     updated → response + push carry the full state. `"__default__"` → no-op
+     success (echoes the current state; NO set-model call). Value not in the
+     catalog (e.g. a stale Zed-persisted default like
+     `codebuddy/gpt-6-sol`) or a failed switch → invalid-params error followed
+     by a current-state push — the client self-corrects. The selected effort
+     variant is preserved when the target model offers the same id, else it
+     resets to the provider default.
+   - `config_id "reasoning_effort"`: `"__default__"` sends the same model with
+     no `variant`; any other value must be one of the current model's catalog
+     variants (or its already-tracked catalog-dropped variant) and is sent as
+     `variant`. Failure or an unsupported value follows the same
+     invalid-params + current-state-push path.
    - `config_id "agent"` → the exact `session/set_mode` wire (set_agent +
      tracked mode + remote-echo suppression), kept alongside `set_mode` for
      protocol compat.
    - unknown config id → invalid-params error.
-7. **Push triggers** — `config_option_update` with the FULL state (both
+8. **Push triggers** — `config_option_update` with the FULL state (all
    options, current values) fires on: catalog reload (`model.updated` /
    `provider.updated`, both `{}`, catalogs re-fetched), a remote
    `session.model.selected {sessionID, model}` / `session.agent.selected`
-   switch, and `step.started` self-heals (the event carries `model` and
-   `agent` every step; a tracked-value mismatch updates + pushes). Echo
-   suppression: the bridge tracks the value BEFORE responding to
-   set_config_option/set_mode, so the server's own-switch echo diffs to zero.
-8. **Degrade**: agents fetch failed → agent option omitted; models fetch
-   failed → model option omitted; both failed or capability absent → no
-   `config_options` field at all. A config option is NEVER emitted with an
-   empty/blank current value that is not a listed option value.
+   switch (including a variant-only change on the same model), and
+   `step.started` self-heals (the event carries `model` and `agent` every
+   step; a tracked-value mismatch updates + pushes). Echo suppression: the
+   bridge tracks the value BEFORE responding to set_config_option/set_mode, so
+   the server's own-switch echo diffs to zero.
+9. **Degrade**: agents fetch failed → agent option omitted; models fetch
+   failed → model + reasoning-effort options omitted; both failed or
+   capability absent → no `config_options` field at all. A config option is
+   NEVER emitted with an empty/blank current value that is not a listed
+   option value.
 
 ## Session lifecycle close + fork (Release 0.4.0, wire-verified 2.0.21)
 

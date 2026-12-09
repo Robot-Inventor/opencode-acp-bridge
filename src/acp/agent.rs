@@ -349,6 +349,10 @@ struct SessionEntry {
     /// `step.started` models. `config_option_update` pushes fire only on an
     /// ACTUAL change — which suppresses the own-switch SSE echo.
     model: Mutex<Option<dto::ModelRef>>,
+    /// Serializes model/effort switches: the handler reads the tracked model,
+    /// awaits `set_model`, then writes the tracked value back. Concurrent
+    /// switches would otherwise leave the server and the picker disagreeing.
+    switch_lock: tokio::sync::Mutex<()>,
     /// Release 0.5.0: a LOCAL turn (`session/prompt`) is in flight. Set by
     /// the turn loop around its full lifecycle (including the cancel drain);
     /// the background remote-turn listener drops this session's events while
@@ -878,6 +882,7 @@ impl AgentService {
                 // turn, and config documents have no default-model field.
                 // UNKNOWN is surfaced as the synthetic "__default__" option.
                 model: Mutex::new(None),
+                switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
@@ -896,8 +901,9 @@ impl AgentService {
             // instead of an unmatched "Unknown" current mode.
             None => acp::NewSessionResponse::new(session_id.clone()),
         };
-        // Release 0.3.0: config options = agent picker + model picker. Only
-        // when the client declared the capability; per-option degrade: one
+        // Release 0.3.0: config options = agent, model, and reasoning-effort
+        // pickers. Only when the client declared the capability; per-option
+        // degrade: one
         // catalog fetch failed → that option is omitted. The model's current
         // value is UNKNOWN here → "__default__" plus the synthetic Default
         // option (an unmatched current value would render "Unknown" in Zed;
@@ -1029,6 +1035,7 @@ impl AgentService {
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
+                switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
@@ -1046,7 +1053,7 @@ impl AgentService {
                 modes,
             ))
         };
-        // Release 0.3.0: config options (agent + model pickers), capability
+        // Release 0.3.0: config options (agent, model, effort pickers), capability
         // gated and per-option degraded exactly like newSession.
         if self.config_options_supported.load(Ordering::SeqCst) {
             let options = build_config_options(
@@ -1114,17 +1121,24 @@ impl AgentService {
         Ok(())
     }
 
-    /// Release 0.3.0 `session/set_config_option`: the model/agent pickers.
+    /// Release 0.3.0 `session/set_config_option`: the model/agent/effort
+    /// pickers.
     ///
     /// `config_id "model"` — value `"<provider>/<model>"` (split on the
     /// FIRST `/`): looked up in the model catalog, switched via the existing
     /// `POST /api/session/{id}/model` wire, then the tracked model is updated
     /// and the full config-options state goes into the response AND a
-    /// `config_option_update` push. `"__default__"` is a no-op success (there
-    /// is no server API to unset a model) that echoes the current state. A
-    /// value not in the catalog (e.g. a stale Zed-persisted default like
-    /// `codebuddy/gpt-6-sol`) or a failed switch is an invalid-value error
-    /// followed by a current-state push — the client self-corrects.
+    /// `config_option_update` push. A selected effort variant is preserved
+    /// when the target model offers it. `"__default__"` is a no-op success
+    /// (there is no server API to unset a model) that echoes the current
+    /// state. A value not in the catalog (e.g. a stale Zed-persisted default
+    /// like `codebuddy/gpt-6-sol`) or a failed switch is an invalid-value
+    /// error followed by a current-state push — the client self-corrects.
+    ///
+    /// `config_id "reasoning_effort"` — value = a variant id from the CURRENT
+    /// model's catalog (or `"__default__"` to clear it): the same model is
+    /// re-sent with `ModelRef.variant` set, then the tracked model and the
+    /// config options update like a model switch.
     ///
     /// `config_id "agent"` — value = agent id: the EXACT `set_mode` path
     /// (`set_agent` + tracked mode + remote-echo suppression), with the
@@ -1196,10 +1210,23 @@ impl AgentService {
                             )
                             .await;
                     };
+                    // Preserve the selected effort when the new model offers
+                    // the same variant; otherwise fall back to the provider
+                    // default (no variant). Serialize with other switches so
+                    // the tracked value follows the last server write.
+                    let switch_guard = entry.switch_lock.lock().await;
+                    let current_variant = entry
+                        .model
+                        .lock()
+                        .expect("model lock")
+                        .as_ref()
+                        .and_then(|m| m.effort().map(str::to_string));
+                    let variant = current_variant
+                        .filter(|v| model.variants.iter().any(|candidate| candidate.id == *v));
                     let model_ref = dto::ModelRef {
                         id: model.id.clone(),
                         providerID: model.providerID.clone(),
-                        variant: None,
+                        variant,
                     };
                     if let Err(e) = self.backend.set_model(&req.session_id.0, &model_ref).await {
                         tracing::error!(error = %e, session = %req.session_id, model = %value, "set_model failed");
@@ -1217,12 +1244,78 @@ impl AgentService {
                     // (`session.model.selected`) then diffs to zero against
                     // the tracked model and stays suppressed.
                     *entry.model.lock().expect("model lock") = Some(model_ref);
+                    drop(switch_guard);
                     tracing::info!(session = %req.session_id, model = %value, "set_config_option(model) -> opencode");
                     let fresh = self.current_config_options(&entry).await;
                     responder.respond(acp::SetSessionConfigOptionResponse::new(fresh))?;
                     self.push_config_options(&req.session_id, &entry, &cx).await;
                 }
             },
+            "reasoning_effort" => {
+                let switch_guard = entry.switch_lock.lock().await;
+                let Some(current) = entry.model.lock().expect("model lock").clone() else {
+                    return self
+                        .reject_config_value(
+                            &req,
+                            responder,
+                            &entry,
+                            &cx,
+                            "cannot set reasoning effort before the session model is known".into(),
+                        )
+                        .await;
+                };
+                // "__default__" clears the variant (provider default). Any
+                // other value must be one of the current model's variants.
+                let variant =
+                    (value != "__default__" && value != dto::DEFAULT_VARIANT).then(|| value.to_string());
+                if let Some(variant) = &variant {
+                    let models = self.backend.list_models().await.unwrap_or_default();
+                    let supported = models
+                        .iter()
+                        .find(|m| m.providerID == current.providerID && m.id == current.id)
+                        .is_some_and(|m| m.variants.iter().any(|v| v.id == *variant));
+                    // A catalog-dropped current variant stays selectable (the
+                    // option lists it), so re-selecting it is a valid no-op.
+                    let is_current = current.effort() == Some(variant.as_str());
+                    if !supported && !is_current {
+                        return self
+                            .reject_config_value(
+                                &req,
+                                responder,
+                                &entry,
+                                &cx,
+                                format!(
+                                    "unknown reasoning effort {variant:?} for {}/{}",
+                                    current.providerID, current.id
+                                ),
+                            )
+                            .await;
+                    }
+                }
+                let model_ref = dto::ModelRef {
+                    id: current.id,
+                    providerID: current.providerID,
+                    variant,
+                };
+                if let Err(e) = self.backend.set_model(&req.session_id.0, &model_ref).await {
+                    tracing::error!(error = %e, session = %req.session_id, effort = value, "set_model(effort) failed");
+                    return self
+                        .reject_config_value(
+                            &req,
+                            responder,
+                            &entry,
+                            &cx,
+                            format!("reasoning effort switch failed: {e}"),
+                        )
+                        .await;
+                }
+                *entry.model.lock().expect("model lock") = Some(model_ref);
+                drop(switch_guard);
+                tracing::info!(session = %req.session_id, effort = value, "set_config_option(reasoning_effort) -> opencode");
+                let fresh = self.current_config_options(&entry).await;
+                responder.respond(acp::SetSessionConfigOptionResponse::new(fresh))?;
+                self.push_config_options(&req.session_id, &entry, &cx).await;
+            }
             "agent" => {
                 if value.is_empty() {
                     return self
@@ -1392,6 +1485,7 @@ impl AgentService {
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
+                switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
@@ -1504,6 +1598,7 @@ impl AgentService {
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
+                switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
@@ -1521,7 +1616,7 @@ impl AgentService {
                 modes,
             ))
         };
-        // Release 0.3.0: config options (agent + model pickers), capability
+        // Release 0.3.0: config options (agent, model, effort pickers), capability
         // gated and per-option degraded exactly like newSession.
         if self.config_options_supported.load(Ordering::SeqCst) {
             let options = build_config_options(
@@ -2118,8 +2213,7 @@ impl AgentService {
                         let mut tracked = entry.model.lock().expect("model lock");
                         if tracked
                             .as_ref()
-                            .map(|m| (m.providerID.as_str(), m.id.as_str()))
-                            != Some((model.providerID.as_str(), model.id.as_str()))
+                            .is_none_or(|tracked| !tracked.same_selection(model))
                         {
                             *tracked = Some(model.clone());
                             true
@@ -2145,7 +2239,7 @@ impl AgentService {
                     }
                 }
                 if any_changed {
-                    // Full config-options push (both options, current
+                    // Full config-options push (all options, current
                     // values) so the model/agent pickers stay honest.
                     self.push_config_options(&req.session_id, &entry, &cx).await;
                 }
@@ -3200,7 +3294,7 @@ impl AgentService {
     }
 
     /// Release 0.3.0: fetch the catalogs (agents for the session's cwd +
-    /// the model catalog) and build the full config-options state — BOTH
+    /// the model catalog) and build the full config-options state — all
     /// options with their current values. Capability-gated; per-option
     /// degrade: a catalog that failed to fetch or came back empty omits its
     /// option (never a blank/unmatched current value).
@@ -3244,8 +3338,8 @@ impl AgentService {
         )
     }
 
-    /// Release 0.3.0: push `config_option_update` (the FULL state — agent +
-    /// model options with current values) after any tracked-value change:
+    /// Release 0.3.0: push `config_option_update` (the FULL state — all
+    /// options with current values) after any tracked-value change:
     /// catalog reloads (`model.updated` / `provider.updated` — both carry
     /// `{}`; the catalogs are re-fetched), `session.model.selected` remote
     /// switches, `step.started` self-heals and set_mode / set_config_option.
@@ -4154,8 +4248,7 @@ impl AgentService {
                 let mut tracked = entry.model.lock().expect("model lock");
                 if tracked
                     .as_ref()
-                    .map(|m| (m.providerID.as_str(), m.id.as_str()))
-                    != Some((model.providerID.as_str(), model.id.as_str()))
+                    .is_none_or(|tracked| !tracked.same_selection(model))
                 {
                     *tracked = Some(model.clone());
                     true
@@ -4181,7 +4274,7 @@ impl AgentService {
             }
         }
         if any_changed {
-            // Full config-options push (both options, current values) so
+            // Full config-options push (all options, current values) so
             // the model/agent pickers stay honest.
             self.push_config_options(session_id, entry, cx).await;
         }
@@ -4434,13 +4527,16 @@ fn last_assistant_model(records: &[dto::MessageRecord]) -> Option<dto::ModelRef>
 
 /// Release 0.3.0: build the ACP `config_options` payload — the agent picker
 /// (category Mode, ungrouped, the same visible-agent filter as
-/// [`to_session_modes`], current = the tracked agent id) and the model
+/// [`to_session_modes`], current = the tracked agent id), the model
 /// picker (category Model, grouped by provider, value scheme
-/// `<provider>/<model>`, current = the tracked model).
+/// `<provider>/<model>`, current = the tracked model), and the current
+/// model's reasoning-effort picker (category ThoughtLevel, its catalog
+/// variants plus a synthetic Default).
 ///
 /// Degrade contract (mirrors the modes payload): an empty agents catalog —
 /// fetch failure or no pickable agents — omits the agent option; an empty
-/// models catalog omits the model option; neither present → empty vec
+/// models catalog omits the model and reasoning-effort options; neither
+/// present → empty vec
 /// (callers omit the field). A config option is NEVER emitted with a
 /// blank/unmatched current value: the agent option additionally requires the
 /// current agent to be among the listed values.
@@ -4456,7 +4552,7 @@ fn build_config_options(
     current_agent: Option<&str>,
     current_model: Option<&dto::ModelRef>,
 ) -> Vec<acp::SessionConfigOption> {
-    let mut options = Vec::with_capacity(2);
+    let mut options = Vec::with_capacity(3);
 
     // ---- agent option (category Mode) ----
     let visible: Vec<&dto::AgentInfo> = agents
@@ -4531,7 +4627,63 @@ fn build_config_options(
         );
     }
 
+    // ---- reasoning effort option (category ThoughtLevel) ----
+    // Derived strictly from the CURRENT model's variants: a different model
+    // may offer a different set. An unset variant means the provider default,
+    // surfaced as the synthetic `__default__` value. A current variant that
+    // has dropped out of the catalog is kept so the picker never shows an
+    // unknown value.
+    let current_model_info = current_model.and_then(|current| {
+        models
+            .iter()
+            .find(|m| m.providerID == current.providerID && m.id == current.id)
+    });
+    if let Some(model) = current_model_info {
+        let current_variant = current_model.and_then(|m| m.effort());
+        let has_variants = !model.variants.is_empty();
+        if has_variants || current_variant.is_some() {
+            let mut values = vec![acp::SessionConfigSelectOption::new("__default__", "Default")];
+            if let Some(variant) = current_variant
+                && !model.variants.iter().any(|v| v.id == variant)
+            {
+                values.push(acp::SessionConfigSelectOption::new(
+                    variant.to_string(),
+                    effort_label(variant),
+                ));
+            }
+            for variant in model
+                .variants
+                .iter()
+                .filter(|variant| variant.id != dto::DEFAULT_VARIANT)
+            {
+                values.push(acp::SessionConfigSelectOption::new(
+                    variant.id.clone(),
+                    effort_label(&variant.id),
+                ));
+            }
+            let current = current_variant.unwrap_or("__default__");
+            options.push(
+                acp::SessionConfigOption::select(
+                    "reasoning_effort",
+                    "Reasoning effort",
+                    current.to_string(),
+                    acp::SessionConfigSelectOptions::Ungrouped(values),
+                )
+                .category(acp::SessionConfigOptionCategory::ThoughtLevel),
+            );
+        }
+    }
+
     options
+}
+
+/// Human-readable label for a variant id (`low` → `Low`, `xhigh` → `Xhigh`).
+fn effort_label(id: &str) -> String {
+    let mut chars = id.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => id.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -8685,8 +8837,8 @@ mod tests {
             let sid = ns.session_id.clone();
 
             // Catalog reload signal (wire shape: `{}`) arrives mid-turn; the
-            // catalogs are re-fetched and the FULL state (agent + model
-            // options with real current values) is pushed.
+            // catalogs are re-fetched and the FULL state (all options with
+            // real current values) is pushed.
             backend.push(dto::SessionEvent::ModelUpdated(dto::ModelOrProviderUpdated {}));
             backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
@@ -9140,7 +9292,9 @@ mod tests {
             info.model = Some(dto::ModelRef {
                 id: "GLM-5.3-astra".into(),
                 providerID: "astra".into(),
-                variant: Some("default".into()),
+                // The wire's `"default"` sentinel is normalized to `None` by
+                // `ModelRef` deserialization; this mock bypasses the wire.
+                variant: None,
             });
             info
         });
@@ -9411,6 +9565,11 @@ mod tests {
                 limit: Some(dto::ModelLimit {
                     context: Some(500_000),
                 }),
+                variants: vec![
+                    dto::ModelVariant { id: "low".into() },
+                    dto::ModelVariant { id: "medium".into() },
+                    dto::ModelVariant { id: "high".into() },
+                ],
             },
             dto::ModelInfo {
                 id: "deepseek_v4_flash_code".into(),
@@ -9418,6 +9577,7 @@ mod tests {
                 providerID: "astra".into(),
                 name: None,
                 limit: None,
+                variants: Vec::new(),
             },
             dto::ModelInfo {
                 id: "gpt-6".into(),
@@ -9425,6 +9585,18 @@ mod tests {
                 providerID: "openai".into(),
                 name: Some("GPT-6".into()),
                 limit: None,
+                variants: vec![
+                    dto::ModelVariant { id: "low".into() },
+                    dto::ModelVariant { id: "high".into() },
+                ],
+            },
+            dto::ModelInfo {
+                id: "gpt-6-medium".into(),
+                modelID: None,
+                providerID: "openai".into(),
+                name: Some("GPT-6 Medium".into()),
+                limit: None,
+                variants: vec![dto::ModelVariant { id: "medium".into() }],
             },
         ]
     }
@@ -9456,6 +9628,13 @@ mod tests {
         match &select.options {
             acp::SessionConfigSelectOptions::Grouped(g) => g,
             _ => panic!("expected grouped options"),
+        }
+    }
+
+    fn ungrouped(select: &acp::SessionConfigSelect) -> &[acp::SessionConfigSelectOption] {
+        match &select.options {
+            acp::SessionConfigSelectOptions::Ungrouped(o) => o,
+            _ => panic!("expected ungrouped options"),
         }
     }
 
@@ -9939,7 +10118,7 @@ mod tests {
                     ),
                 ]
             );
-            assert_eq!(groups[1].options.len(), 1);
+            assert_eq!(groups[1].options.len(), 2);
             assert_eq!(groups[1].options[0].value.0.as_ref(), "openai/gpt-6");
             assert_eq!(groups[1].options[0].name, "GPT-6");
             Ok(())
@@ -10054,10 +10233,312 @@ mod tests {
         assert_eq!(calls[0].1.id, "GLM-5.3-astra");
         assert_eq!(calls[0].1.providerID, "astra");
         assert!(calls[0].1.variant.is_none());
-        // The handler pushes the full state (both options).
+        // The handler pushes the full state (all options).
         let notifications = collected.lock().expect("collected lock");
         let pushes = config_option_pushes(&notifications);
         assert_eq!(pushes.len(), 1, "one config_option_update after the switch");
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_option_is_model_specific_and_switches_variant() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("orchestrator", "primary", false, None),
+            wire_agent("build", "primary", false, None),
+        ]);
+        backend.set_models(catalog_models());
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
+            let _ = cx.send_request(init_with_config_options()).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
+            let sid = ns.session_id.clone();
+            // The session model is unknown before its first turn → no effort
+            // option, because no variant list can be derived yet.
+            assert!(
+                ns.config_options
+                    .expect("config options present")
+                    .iter()
+                    .all(|option| option.id.0.as_ref() != "reasoning_effort"),
+                "unknown model must not expose an effort option"
+            );
+            // The handler also rejects an effort switch while the model is
+            // still unknown.
+            let err = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "reasoning_effort",
+                    "high",
+                ))
+                .block_task()
+                .await
+                .expect_err("effort before the model is known must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+
+            // Selecting GLM surfaces exactly that model's variants.
+            let resp = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "astra/GLM-5.3-astra",
+                ))
+                .block_task()
+                .await?;
+            let effort = option_by_id(&resp.config_options, "reasoning_effort");
+            assert_eq!(
+                effort.category,
+                Some(acp::SessionConfigOptionCategory::ThoughtLevel)
+            );
+            assert_eq!(effort.name, "Reasoning effort");
+            let select = as_select(effort);
+            assert_eq!(select.current_value.0.as_ref(), "__default__");
+            let values: Vec<(&str, &str)> = ungrouped(select)
+                .iter()
+                .map(|o| (o.value.0.as_ref(), o.name.as_str()))
+                .collect();
+            assert_eq!(
+                values,
+                vec![
+                    ("__default__", "Default"),
+                    ("low", "Low"),
+                    ("medium", "Medium"),
+                    ("high", "High"),
+                ]
+            );
+
+            // Selecting an effort re-sends the SAME model with the variant.
+            let resp = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "reasoning_effort",
+                    "high",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                as_select(option_by_id(&resp.config_options, "reasoning_effort"))
+                    .current_value
+                    .0
+                    .as_ref(),
+                "high"
+            );
+
+            // A variant the current model does not offer is rejected.
+            let err = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "reasoning_effort",
+                    "max",
+                ))
+                .block_task()
+                .await
+                .expect_err("unsupported effort must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+
+            // Default clears the variant.
+            let resp = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "reasoning_effort",
+                    "__default__",
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(
+                as_select(option_by_id(&resp.config_options, "reasoning_effort"))
+                    .current_value
+                    .0
+                    .as_ref(),
+                "__default__"
+            );
+
+            // Re-select high, then switch models: a shared variant is kept...
+            let _ = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "reasoning_effort",
+                    "high",
+                ))
+                .block_task()
+                .await?;
+            let resp = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "openai/gpt-6",
+                ))
+                .block_task()
+                .await?;
+            let effort = option_by_id(&resp.config_options, "reasoning_effort");
+            assert_eq!(as_select(effort).current_value.0.as_ref(), "high");
+            let values: Vec<&str> = ungrouped(as_select(effort))
+                .iter()
+                .map(|o| o.value.0.as_ref())
+                .collect();
+            assert_eq!(values, vec!["__default__", "low", "high"]);
+
+            // A target model with a different non-empty variant set resets
+            // the effort to the provider default.
+            let resp = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "openai/gpt-6-medium",
+                ))
+                .block_task()
+                .await?;
+            let effort = option_by_id(&resp.config_options, "reasoning_effort");
+            assert_eq!(as_select(effort).current_value.0.as_ref(), "__default__");
+            let values: Vec<&str> = ungrouped(as_select(effort))
+                .iter()
+                .map(|o| o.value.0.as_ref())
+                .collect();
+            assert_eq!(values, vec!["__default__", "medium"]);
+
+            // ...and a model with no variants drops the option entirely.
+            let resp = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    sid,
+                    "model",
+                    "astra/deepseek_v4_flash_code",
+                ))
+                .block_task()
+                .await?;
+            assert!(
+                resp.config_options
+                    .iter()
+                    .all(|option| option.id.0.as_ref() != "reasoning_effort"),
+                "a model without variants offers no effort option"
+            );
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+
+        let calls = backend.recorded_set_model_calls();
+        assert_eq!(calls.len(), 7, "model + effort switches each hit the wire");
+        assert_eq!((calls[0].1.id.as_str(), calls[0].1.variant.as_deref()), ("GLM-5.3-astra", None));
+        assert_eq!((calls[1].1.id.as_str(), calls[1].1.variant.as_deref()), ("GLM-5.3-astra", Some("high")));
+        assert_eq!((calls[2].1.id.as_str(), calls[2].1.variant.as_deref()), ("GLM-5.3-astra", None));
+        assert_eq!((calls[3].1.id.as_str(), calls[3].1.variant.as_deref()), ("GLM-5.3-astra", Some("high")));
+        assert_eq!((calls[4].1.id.as_str(), calls[4].1.variant.as_deref()), ("gpt-6", Some("high")));
+        assert_eq!((calls[5].1.id.as_str(), calls[5].1.variant.as_deref()), ("gpt-6-medium", None));
+        assert_eq!((calls[6].1.id.as_str(), calls[6].1.variant.as_deref()), ("deepseek_v4_flash_code", None));
+
+        let notifications = collected.lock().expect("collected lock");
+        assert!(
+            config_option_pushes(&notifications)
+                .iter()
+                .any(|push| push
+                    .config_options
+                    .iter()
+                    .any(|option| option.id.0.as_ref() == "reasoning_effort")),
+            "effort changes push the full config-options state"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_remote_effort_switch_updates_the_config_option() {
+        let backend = MockBackend::new();
+        backend.set_models(catalog_models());
+        backend.set_agents(vec![wire_agent("build", "build", false, None)]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            let _ = cx.send_request(init_with_config_options()).block_task().await?;
+            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
+
+            // A remote client selects the model with an effort variant.
+            backend.remote_push(dto::SessionEvent::ModelSelected(dto::SessionModelSelected {
+                sessionID: "ses_mock_1".into(),
+                model: dto::ModelRef {
+                    id: "GLM-5.3-astra".into(),
+                    providerID: "astra".into(),
+                    variant: Some("high".into()),
+                },
+            }));
+            wait_for(&collected, |n| {
+                config_option_pushes(n).iter().any(|push| {
+                    push.config_options
+                        .iter()
+                        .find(|option| option.id.0.as_ref() == "reasoning_effort")
+                        .is_some_and(|option| as_select(option).current_value.0.as_ref() == "high")
+                })
+            })
+            .await;
+
+            // Changing ONLY the variant (same provider/model) must also update
+            // the tracked model and push the option.
+            backend.remote_push(dto::SessionEvent::ModelSelected(dto::SessionModelSelected {
+                sessionID: "ses_mock_1".into(),
+                model: dto::ModelRef {
+                    id: "GLM-5.3-astra".into(),
+                    providerID: "astra".into(),
+                    variant: None,
+                },
+            }));
+            wait_for(&collected, |n| {
+                config_option_pushes(n).iter().any(|push| {
+                    push.config_options
+                        .iter()
+                        .find(|option| option.id.0.as_ref() == "reasoning_effort")
+                        .is_some_and(|option| as_select(option).current_value.0.as_ref() == "__default__")
+                })
+            })
+            .await;
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+
+        let notifications = collected.lock().expect("collected lock");
+        let pushes = config_option_pushes(&notifications);
+        assert_eq!(
+            pushes.len(),
+            2,
+            "model selection + variant-only change each push once"
+        );
+    }
+
+    #[test]
+    fn build_config_options_keeps_a_current_variant_missing_from_the_catalog() {
+        let models = catalog_models();
+        let current = dto::ModelRef {
+            id: "GLM-5.3-astra".into(),
+            providerID: "astra".into(),
+            variant: Some("max".into()),
+        };
+        let options = build_config_options(&[], &models, None, Some(&current));
+        let select = as_select(option_by_id(&options, "reasoning_effort"));
+        assert_eq!(select.current_value.0.as_ref(), "max");
+        let values: Vec<(&str, &str)> = ungrouped(select)
+            .iter()
+            .map(|o| (o.value.0.as_ref(), o.name.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("__default__", "Default"),
+                ("max", "Max"),
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+            ],
+            "the current variant is listed even when the catalog dropped it"
+        );
+
+        let no_variants = dto::ModelRef {
+            id: "deepseek_v4_flash_code".into(),
+            providerID: "astra".into(),
+            variant: None,
+        };
+        let options = build_config_options(&[], &models, None, Some(&no_variants));
+        assert!(
+            options
+                .iter()
+                .all(|option| option.id.0.as_ref() != "reasoning_effort"),
+            "a model without variants and no selected variant offers no effort option"
+        );
     }
 
     #[tokio::test]

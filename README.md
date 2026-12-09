@@ -172,8 +172,9 @@ All of these are off by default:
   `requestPermission`, including asks originating from subagent child
   sessions.
 - **Modes & pickers** — opencode agents (build/plan/…) as ACP modes, session
-  model and agent as ACP config options (Zed's pickers), all switchable live,
-  with remote switches and catalog reloads pushed back.
+  model, agent, and the selected model's reasoning-effort variants as ACP
+  config options (Zed's pickers), all switchable live, with remote switches
+  and catalog reloads pushed back.
 - **Slash commands** — available commands are pushed to the editor as they
   become available; submitting one is routed client-side: `/compact` triggers
   compaction, catalog commands go through the server's command endpoint,
