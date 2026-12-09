@@ -1260,6 +1260,8 @@ pub enum SessionEvent {
     /// Cancellation path (official `session.execution.interrupted`); mapped
     /// to stopReason cancelled.
     ExecutionInterrupted(SessionRef),
+    /// A background shell, subagent, or media job changed state.
+    JobUpdated(JobUpdated),
     // permissions
     PermissionAsked(PermissionAsked),
     /// Server echo of a reply the bridge itself sent — ignored, decoded only.
@@ -1338,6 +1340,24 @@ pub enum SessionEvent {
     FormCancelled(FormCancelled),
 }
 
+/// Payload of `experimental.job.updated`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobUpdated {
+    pub info: JobInfo,
+}
+
+/// The subset of a background job needed to gate turn completion. The wire
+/// has a discriminated union (`shell`, `subagent`, `image`, `video`,
+/// `codemode`); keeping the common fields loose tolerates every kind.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobInfo {
+    pub id: String,
+    pub sessionID: String,
+    pub status: String,
+    #[serde(default)]
+    pub childSessionID: Option<String>,
+}
+
 /// Parse a known kind's payload. A failure here means dialect drift in an
 /// event the bridge believes it understands — warn instead of dropping
 /// silently (Release 0.8.8: the silent path hid the core `metadata.files[]`
@@ -1363,6 +1383,7 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
         "session.execution.interrupted" => {
             parse(kind, data).map(SessionEvent::ExecutionInterrupted)
         }
+        "experimental.job.updated" => parse(kind, data).map(SessionEvent::JobUpdated),
         "permission.asked" => parse(kind, data).map(SessionEvent::PermissionAsked),
         "permission.replied" => parse(kind, data).map(SessionEvent::PermissionReplied),
         "session.step.started" => parse(kind, data).map(SessionEvent::StepStarted),
@@ -1444,6 +1465,31 @@ mod tests {
     /// Release 0.8.5: the synthetic form capture decodes end-to-end — the
     /// `form.created` frame carries the full discriminated field union, the
     /// reply/cancel frames decode (and are ignored by the mapping layer).
+    #[test]
+    fn decode_completion_and_background_job_events() {
+        let updated = decode_event(
+            "experimental.job.updated",
+            &serde_json::json!({
+                "info": {
+                    "kind": "subagent",
+                    "id": "job_1",
+                    "sessionID": "ses_root",
+                    "status": "running",
+                    "time": {"started": 1},
+                    "childSessionID": "ses_child",
+                    "agent": "reviewer",
+                    "description": "review"
+                }
+            }),
+        )
+        .expect("job update decodes");
+        let SessionEvent::JobUpdated(updated) = updated else {
+            panic!("wrong event type")
+        };
+        assert_eq!(updated.info.id, "job_1");
+        assert_eq!(updated.info.childSessionID.as_deref(), Some("ses_child"));
+    }
+
     #[test]
     fn decode_form_created_capture() {
         let raw = include_str!("../tests/fixtures/form-created.sse.jsonl");

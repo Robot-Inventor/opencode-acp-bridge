@@ -1,5 +1,7 @@
 # opencode-acp-bridge
 
+> This project was forked from [gaojunran/opencode-acp-bridge](https://github.com/gaojunran/opencode-acp-bridge)
+
 A Rust [ACP](https://agentclientprotocol.com) agent that connects Zed (or any
 ACP v1 client) to one **shared** opencode server over its HTTP API — instead
 of letting each editor window spawn its own private `opencode serve`.
@@ -14,7 +16,7 @@ of letting each editor window spawn its own private `opencode serve`.
 - **Built for Zed's thread UI** — native diff cards with "Go to File",
   subagent cards with embedded transcripts, permission previews, form cards,
   tool-kind icons, and a context-usage ring
-- **Wire-faithful** — the opencode 2.0.21/2.0.22 HTTP/SSE contract is
+- **Wire-faithful** — the opencode 2.4.5 HTTP/SSE contract is
   captured in [`docs/opencode-api.md`](docs/opencode-api.md) and drives the
   mapping layer
 
@@ -23,12 +25,12 @@ of letting each editor window spawn its own private `opencode serve`.
 With [mise](https://mise.jdx.dev):
 
 ```sh
-mise use -g github:gaojunran/opencode-acp-bridge
+mise use -g github:Robot-Inventor/opencode-acp-bridge
 ```
 
 Prebuilt binaries for Linux (gnu/musl, x64/arm64), macOS (x64/arm64), and
 Windows are attached to each
-[release](https://github.com/gaojunran/opencode-acp-bridge/releases) (plus
+[release](https://github.com/Robot-Inventor/opencode-acp-bridge/releases) (plus
 `SHA256SUMS`); mise puts the binary on its PATH shim
 (`~/.local/share/mise/shims/opencode-acp-bridge` by default).
 

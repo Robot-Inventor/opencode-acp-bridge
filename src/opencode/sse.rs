@@ -186,6 +186,7 @@ mod tests {
             ExecutionSucceeded(_) => "session.execution.succeeded",
             ExecutionFailed(_) => "session.execution.failed",
             ExecutionInterrupted(_) => "session.execution.interrupted",
+            JobUpdated(_) => "experimental.job.updated",
             PermissionAsked(_) => "permission.asked",
             PermissionReplied(_) => "permission.replied",
             ToolFailed(_) => "session.tool.failed",

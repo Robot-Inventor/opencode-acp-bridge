@@ -239,6 +239,70 @@ impl OpenCodeBackend for HttpBackend {
         })
     }
 
+    fn pending_jobs(
+        &self,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<crate::dto::JobInfo>, anyhow::Error>> {
+        let session_id = session_id.to_string();
+        Box::pin(async move { Ok(self.client.pending_jobs(&session_id).await?) })
+    }
+
+    fn active_sessions(&self) -> BoxFuture<'_, Result<std::collections::HashSet<String>, anyhow::Error>> {
+        Box::pin(async move { Ok(self.client.active_sessions().await?) })
+    }
+
+    fn inbox_empty(
+        &self,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            Ok(self.client.session_inbox(&session_id).await?.is_empty())
+        })
+    }
+
+    fn cancel_session_inbox(
+        &self,
+        session_id: &str,
+        local_inbox_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let session_id = session_id.to_string();
+        let local_inbox_id = local_inbox_id.map(str::to_string);
+        Box::pin(async move {
+            if let Some(local) = local_inbox_id {
+                let _ = self.client.cancel_inbox(&session_id, &local).await;
+            }
+            loop {
+                let items = match self.client.session_inbox(&session_id).await {
+                    Ok(items) => items,
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let inbox_ids: std::collections::HashSet<String> = items
+                    .into_iter()
+                    .filter_map(|item| item.get("id")?.as_str().map(str::to_string))
+                    .collect();
+                if inbox_ids.is_empty() {
+                    return Ok(());
+                }
+                for inbox_id in inbox_ids {
+                    let _ = self.client.cancel_inbox(&session_id, &inbox_id).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let job_id = job_id.to_string();
+        Box::pin(async move {
+            self.client.cancel_job(&job_id).await?;
+            Ok(())
+        })
+    }
+
     fn shell_output(
         &self,
         shell_id: &str,

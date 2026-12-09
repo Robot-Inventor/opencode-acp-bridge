@@ -17,7 +17,7 @@
 //! [`OpenCodeBackend::interrupt`] and answers `StopReason::Cancelled`
 //! (ACP v1 requirement for `session/cancel`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,6 +147,39 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         cursor: Option<u64>,
         limit: Option<u64>,
     ) -> BoxFuture<'_, Result<crate::opencode::api::ShellOutput, anyhow::Error>>;
+
+    /// Background jobs still running for this session and all descendants.
+    fn pending_jobs(
+        &self,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<dto::JobInfo>, anyhow::Error>> {
+        let _ = session_id;
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn active_sessions(&self) -> BoxFuture<'_, Result<HashSet<String>, anyhow::Error>> {
+        Box::pin(async { Ok(HashSet::new()) })
+    }
+
+    fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+        let _ = session_id;
+        Box::pin(async { Ok(true) })
+    }
+
+    fn cancel_session_inbox(
+        &self,
+        session_id: &str,
+        local_inbox_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let _ = (session_id, local_inbox_id);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Cancel one background job.
+    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let _ = job_id;
+        Box::pin(async { Ok(()) })
+    }
 
     /// Wave 4 catalog fetch: the model list backing `config_option_update`
     /// pushes on catalog reload. Default: unavailable — the live bridge
@@ -286,6 +319,8 @@ pub struct AgentService {
 struct SessionEntry {
     /// Set by `session/cancel`; polled by the turn loop between events.
     cancel: AtomicBool,
+    background_cancel_done: AtomicBool,
+    active_jobs: Mutex<HashSet<String>>,
     /// The working directory of the ACP session (`newSession.cwd` /
     /// `loadSession.cwd`), used as the tool-call location on permission
     /// prompts (mirrors the official adapter's `cwd` for shell tools).
@@ -350,6 +385,22 @@ struct SessionEntry {
 /// the local turn's full lifecycle (including the cancel drain and every
 /// early-return path) keeps the background listener from projecting the
 /// turn's events a second time.
+struct CompletionProbe {
+    active: Result<HashSet<String>, anyhow::Error>,
+    jobs: Result<Vec<dto::JobInfo>, anyhow::Error>,
+    inbox_empty: Result<bool, anyhow::Error>,
+}
+
+impl CompletionProbe {
+    fn is_quiet(&self, relevant_sessions: &HashSet<String>) -> bool {
+        matches!(
+            (&self.active, &self.jobs, &self.inbox_empty),
+            (Ok(active), Ok(jobs), Ok(true))
+                if jobs.is_empty() && active.is_disjoint(relevant_sessions)
+        )
+    }
+}
+
 struct InTurnGuard(Arc<SessionEntry>);
 
 impl InTurnGuard {
@@ -634,6 +685,16 @@ impl AgentService {
                 {
                     let svc = Arc::clone(&self);
                     async move |req: acp::PromptRequest, responder, cx| {
+                        if let Some(entry) = svc
+                            .sessions
+                            .lock()
+                            .expect("sessions lock")
+                            .get(&req.session_id)
+                            .cloned()
+                        {
+                            entry.cancel.store(false, Ordering::Release);
+                            entry.background_cancel_done.store(true, Ordering::Release);
+                        }
                         // Spawn the turn: the dispatch loop must stay free to
                         // process `session/cancel` while the turn streams.
                         let svc = Arc::clone(&svc);
@@ -806,6 +867,8 @@ impl AgentService {
             session_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                background_cancel_done: AtomicBool::new(true),
+                active_jobs: Mutex::new(HashSet::new()),
                 cwd: cwd.clone(),
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
@@ -960,6 +1023,8 @@ impl AgentService {
             req.session_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                background_cancel_done: AtomicBool::new(true),
+                active_jobs: Mutex::new(HashSet::new()),
                 cwd: req.cwd.to_string_lossy().to_string(),
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
@@ -1261,9 +1326,9 @@ impl AgentService {
         // does not strand it — the drained turn still answers its prompt
         // with Cancelled).
         entry.cancel.store(true, Ordering::Release);
-        if let Err(e) = self.backend.interrupt(&req.session_id.0).await {
-            tracing::warn!(error = %e, session = %req.session_id, "close: interrupt call failed");
-        }
+        entry.background_cancel_done.store(false, Ordering::Release);
+        self.cancel_session_work(&req.session_id.0, &entry).await;
+        entry.background_cancel_done.store(true, Ordering::Release);
         tracing::info!(session = %req.session_id, "ACP session/close -> unregistered (opencode session kept)");
         responder.respond(acp::CloseSessionResponse::new())
     }
@@ -1321,6 +1386,8 @@ impl AgentService {
             new_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                background_cancel_done: AtomicBool::new(true),
+                active_jobs: Mutex::new(HashSet::new()),
                 cwd: cwd.clone(),
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
@@ -1431,6 +1498,8 @@ impl AgentService {
             req.session_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                background_cancel_done: AtomicBool::new(true),
+                active_jobs: Mutex::new(HashSet::new()),
                 cwd: req.cwd.to_string_lossy().to_string(),
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
@@ -1495,7 +1564,6 @@ impl AgentService {
         // cancel that predates this prompt request belongs to a turn that
         // already ended, and leaving it set made every later prompt on the
         // session answer Cancelled locally without ever reaching the backend.
-        entry.cancel.store(false, Ordering::Release);
         // Release 0.5.0: mark the local turn in flight for the background
         // remote-turn listener — its per-session events are dropped while
         // this is set (the per-turn loop's own subscription delivers them).
@@ -1540,6 +1608,7 @@ impl AgentService {
                                 tracing::warn!(uri = ?other, "dropping image prompt block: unsupported uri scheme");
                             }
                         }
+                        continue;
                     }
                 }
                 acp::ContentBlock::ResourceLink(link) => {
@@ -1684,6 +1753,25 @@ impl AgentService {
         if let Some(id) = inbox_id.filter(|id| !id.is_empty()) {
             *entry.local_inbox_id.lock().expect("inbox lock") = Some(id);
         }
+        if entry.cancel.load(Ordering::Acquire) {
+            let inbox_id = entry
+                .local_inbox_id
+                .lock()
+                .expect("inbox lock")
+                .clone();
+            let _ = tokio::join!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    self.backend
+                        .cancel_session_inbox(&req.session_id.0, inbox_id.as_deref()),
+                ),
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    self.backend.interrupt(&req.session_id.0),
+                ),
+            );
+            return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
+        }
 
         // Release 0.8.5: terminal pollers must never outlive the turn —
         // the drop guard stops them on EVERY exit path (drain, cancel,
@@ -1710,6 +1798,10 @@ impl AgentService {
         let mut draining = false;
         let mut drain_deadline = std::time::Instant::now();
         let parent_sid: &str = req.session_id.0.as_ref();
+        let mut parent_finished = false;
+        let mut job_poll_deadline: Option<std::time::Instant> = None;
+        let mut empty_job_checks = 0u8;
+        let mut descendant_sessions = HashSet::new();
         loop {
             // Next event. Drain mode bounds the wait so a silent server
             // cannot hang the cancel forever.
@@ -1723,13 +1815,120 @@ impl AgentService {
                     Ok(Some(event)) => event,
                     _ => break,
                 }
+            } else if let Some(deadline) = job_poll_deadline {
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .max(std::time::Duration::from_millis(1));
+                match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if entry.cancel.load(Ordering::Acquire) {
+                            draining = true;
+                            drain_deadline = std::time::Instant::now() + self.drain_window;
+                            continue;
+                        }
+                        let mut relevant_sessions = descendant_sessions.clone();
+                        relevant_sessions.insert(parent_sid.to_string());
+                        tokio::select! {
+                            biased;
+                            maybe_event = stream.next() => {
+                                if let Some(event) = maybe_event {
+                                    event
+                                } else {
+                                    break;
+                                }
+                            }
+                            probe = self.completion_probe(parent_sid) => {
+                                let Some(probe) = probe else {
+                                    tracing::warn!(session = %req.session_id, "completion probe timed out");
+                                    empty_job_checks = 0;
+                                    job_poll_deadline = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_millis(500),
+                                    );
+                                    continue;
+                                };
+                                if let Ok(jobs) = &probe.jobs {
+                                    let mut observed = entry.active_jobs.lock().expect("jobs lock");
+                                    observed.extend(jobs.iter().map(|job| job.id.clone()));
+                                }
+                                if let Err(e) = &probe.active {
+                                    tracing::warn!(error = %e, "failed to inspect active sessions");
+                                }
+                                if let Err(e) = &probe.jobs {
+                                    tracing::warn!(error = %e, "failed to inspect descendant jobs");
+                                }
+                                if let Err(e) = &probe.inbox_empty {
+                                    tracing::warn!(error = %e, "failed to inspect session inbox");
+                                }
+                                if entry.cancel.load(Ordering::Acquire) {
+                                    draining = true;
+                                    drain_deadline =
+                                        std::time::Instant::now() + self.drain_window;
+                                    continue;
+                                }
+                                if probe.is_quiet(&relevant_sessions) {
+                                    if empty_job_checks == 0 {
+                                        empty_job_checks = 1;
+                                        job_poll_deadline = Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_millis(500),
+                                        );
+                                        continue;
+                                    }
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_millis(10),
+                                        stream.next(),
+                                    ).await {
+                                        Ok(Some(event)) => {
+                                            job_poll_deadline =
+                                                Some(std::time::Instant::now());
+                                            event
+                                        }
+                                        _ => {
+                                            entry.active_jobs.lock().expect("jobs lock").clear();
+                                            tracing::info!(session = %req.session_id, "turn ended (end_turn)");
+                                            return responder.respond(
+                                                self.stop_response(acp::StopReason::EndTurn, &state),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    empty_job_checks = 0;
+                                    job_poll_deadline = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_millis(500),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
-                match stream.next().await {
-                    Some(event) => event,
-                    None => break,
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    stream.next(),
+                )
+                .await
+                {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if entry.cancel.load(Ordering::Acquire) {
+                            draining = true;
+                            drain_deadline = std::time::Instant::now() + self.drain_window;
+                        }
+                        continue;
+                    }
                 }
             };
             let event_sid = updates::event_session_id(&event).map(str::to_string);
+            if !draining && entry.cancel.load(Ordering::Acquire) {
+                draining = true;
+                drain_deadline = std::time::Instant::now() + self.drain_window;
+            }
 
             // ---------- session filter ----------
             // `session.created` owns its own handling: children of THIS
@@ -1738,11 +1937,20 @@ impl AgentService {
             // announced BEFORE any child traffic. Nothing else maps from
             // this event.
             if let dto::SessionEvent::SessionCreated(created) = &event {
-                if created
-                    .sessionID
-                    .as_deref()
-                    .is_some_and(|_child_id| created.parentID.as_deref() == Some(parent_sid))
-                {
+                let mut child_started = false;
+                if let (Some(child_id), Some(parent_id)) = (
+                    created.sessionID.as_deref(),
+                    created.parentID.as_deref(),
+                ) {
+                    if parent_id == parent_sid || descendant_sessions.contains(parent_id) {
+                        child_started = descendant_sessions.insert(child_id.to_string());
+                    }
+                }
+                if child_started {
+                    empty_job_checks = 0;
+                    job_poll_deadline = Some(std::time::Instant::now());
+                }
+                if created.parentID.as_deref() == Some(parent_sid) {
                     let outcome = {
                         let mut tracker = entry.subagents.lock().expect("subagents lock");
                         updates::track_event(&mut tracker, &event, parent_sid)
@@ -1774,8 +1982,50 @@ impl AgentService {
                         .expect("subagents lock")
                         .is_child(sid)
             });
-            if matches!(event_sid.as_deref(), Some(sid) if sid != parent_sid && !is_child_event)
+            let is_known_descendant = event_sid
+                .as_deref()
+                .is_some_and(|sid| descendant_sessions.contains(sid));
+            let is_nested_request = is_known_descendant
+                && matches!(
+                    &event,
+                    dto::SessionEvent::PermissionAsked(_) | dto::SessionEvent::FormCreated(_)
+                );
+            let is_relevant_job = matches!(
+                &event,
+                dto::SessionEvent::JobUpdated(job)
+                    if job.info.sessionID == parent_sid
+                        || descendant_sessions.contains(&job.info.sessionID)
+            );
+            if matches!(
+                event_sid.as_deref(),
+                Some(sid) if sid != parent_sid
+                    && !is_child_event
+                    && !is_known_descendant
+                    && !is_relevant_job
+            )
             {
+                continue;
+            }
+
+            if event_sid.as_deref() == Some(parent_sid)
+                || is_child_event
+                || is_known_descendant
+                || is_relevant_job
+            {
+                empty_job_checks = 0;
+            }
+
+            if let dto::SessionEvent::JobUpdated(j) = &event {
+                let mut active = entry.active_jobs.lock().expect("jobs lock");
+                if j.info.status == "running" {
+                    active.insert(j.info.id.clone());
+                } else {
+                    active.remove(&j.info.id);
+                }
+                continue;
+            }
+
+            if is_known_descendant && !is_child_event && !is_nested_request {
                 continue;
             }
 
@@ -1941,15 +2191,34 @@ impl AgentService {
                         let tracker = entry.subagents.lock().expect("subagents lock");
                         tracker.is_child(&asked.sessionID).then(|| asked.sessionID.clone())
                     };
-                    self.forward_permission(
-                        asked,
-                        child.as_deref(),
-                        &req.session_id,
-                        &mut state,
-                        &entry.cwd,
-                        &cx,
-                    )
-                    .await;
+                    if is_known_descendant && child.is_none() {
+                        if let Err(e) = self
+                            .backend
+                            .permission_reply(
+                                &asked.sessionID,
+                                &asked.id,
+                                dto::PermissionReply::Reject,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                session = %asked.sessionID,
+                                request = %asked.id,
+                                "nested permission reject failed"
+                            );
+                        }
+                    } else {
+                        self.forward_permission(
+                            asked,
+                            child.as_deref(),
+                            &req.session_id,
+                            &mut state,
+                            &entry.cwd,
+                            &cx,
+                        )
+                        .await;
+                    }
                 }
                 continue;
             }
@@ -1976,7 +2245,7 @@ impl AgentService {
                     // everything else (no capability, unrepresentable,
                     // draining, child session) cancels so the asker never
                     // hangs.
-                    Some(schema) if !draining && !is_child_event => {
+                    Some(schema) if !draining && !is_child_event && !is_known_descendant => {
                         self.forward_form(created, &req.session_id, schema, &mut state, &cx)
                             .await;
                     }
@@ -2073,23 +2342,33 @@ impl AgentService {
                 continue;
             }
 
+            match &event {
+                dto::SessionEvent::ExecutionStarted(s) if s.sessionID == parent_sid => {
+                    parent_finished = false;
+                    job_poll_deadline = None;
+                    empty_job_checks = 0;
+                }
+                dto::SessionEvent::ExecutionSucceeded(s) if s.sessionID == parent_sid => {
+                    parent_finished = true;
+                }
+                _ => {}
+            }
+
             // ---------- turn end ----------
             // While draining, the first parent terminal event ends the drain
             // — the cancel already won, the response is Cancelled either way.
             if draining && updates::stop_update(&event).is_some() {
+                self.wait_for_background_cancel(&entry).await;
                 self.abandon_open_tools(&req, &state, &cx)?;
                 return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
             }
             match updates::stop_update(&event) {
-                Some(updates::TurnEnd::EndTurn) => {
-                    tracing::info!(session = %req.session_id, "turn ended (end_turn)");
-                    return responder
-                        .respond(self.stop_response(acp::StopReason::EndTurn, &state));
-                }
+                Some(updates::TurnEnd::EndTurn) => {}
                 Some(updates::TurnEnd::Cancelled) => {
                     // `session.execution.interrupted` (official cancellation
                     // path) or an `aborted`-kind failure.
                     tracing::info!(session = %req.session_id, "turn cancelled (interrupted)");
+                    self.wait_for_background_cancel(&entry).await;
                     self.abandon_open_tools(&req, &state, &cx)?;
                     return responder
                         .respond(self.stop_response(acp::StopReason::Cancelled, &state));
@@ -2196,12 +2475,16 @@ impl AgentService {
                     }
                 }
             }
+            if parent_finished && job_poll_deadline.is_none() {
+                job_poll_deadline = Some(std::time::Instant::now());
+            }
         }
 
         // Stream ended without a terminal event: connection lost, the
         // backend did not emit execution.succeeded/failed — or the cancel
         // drain window elapsed. Both end cancelled when draining.
         if draining {
+            self.wait_for_background_cancel(&entry).await;
             self.abandon_open_tools(&req, &state, &cx)?;
             return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
         }
@@ -2984,6 +3267,221 @@ impl AgentService {
         let _ = cx.send_notification(acp::SessionNotification::new(session_id.clone(), update));
     }
 
+    async fn completion_probe(&self, session_id: &str) -> Option<CompletionProbe> {
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let (active, jobs, inbox_empty) = tokio::join!(
+                self.backend.active_sessions(),
+                self.backend.pending_jobs(session_id),
+                self.backend.inbox_empty(session_id),
+            );
+            CompletionProbe {
+                active,
+                jobs,
+                inbox_empty,
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn cancel_job_set(
+        &self,
+        session_id: &str,
+        job_ids: impl IntoIterator<Item = String>,
+        cancelled: &mut HashSet<String>,
+        deadline: std::time::Instant,
+    ) -> bool {
+        for job_id in job_ids {
+            if cancelled.contains(&job_id) {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            match tokio::time::timeout(
+                remaining,
+                self.backend.cancel_job(&job_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    cancelled.insert(job_id);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        error = %e,
+                        session = %session_id,
+                        job = %job_id,
+                        "background job cancel failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        session = %session_id,
+                        job = %job_id,
+                        "background job cancel timed out"
+                    );
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    async fn cancel_descendant_jobs(
+        &self,
+        session_id: &str,
+        active_jobs: &Mutex<HashSet<String>>,
+    ) {
+        let deadline = std::time::Instant::now() + self.drain_window;
+        let empty_grace_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut cancelled = HashSet::new();
+        let mut saw_job = false;
+        'cancel: loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(
+                remaining,
+                self.backend.pending_jobs(session_id),
+            )
+            .await
+            {
+                Ok(Ok(jobs)) if jobs.is_empty() => {
+                    if saw_job || std::time::Instant::now() >= empty_grace_deadline {
+                        active_jobs
+                            .lock()
+                            .expect("jobs lock")
+                            .retain(|id| !cancelled.contains(id));
+                        break;
+                    }
+                }
+                Ok(Ok(jobs)) => {
+                    saw_job = true;
+                    if self
+                        .cancel_job_set(
+                            session_id,
+                            jobs.into_iter().map(|job| job.id),
+                            &mut cancelled,
+                            deadline,
+                        )
+                        .await
+                    {
+                        break 'cancel;
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        error = %e,
+                        session = %session_id,
+                        "background job lookup during cancel failed"
+                    );
+                    let observed: Vec<String> = active_jobs
+                        .lock()
+                        .expect("jobs lock")
+                        .iter()
+                        .cloned()
+                        .collect();
+                    if self
+                        .cancel_job_set(
+                            session_id,
+                            observed,
+                            &mut cancelled,
+                            deadline,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        session = %session_id,
+                        "background job lookup timed out during cancel"
+                    );
+                    let observed: Vec<String> = active_jobs
+                        .lock()
+                        .expect("jobs lock")
+                        .iter()
+                        .cloned()
+                        .collect();
+                    let _ = self
+                        .cancel_job_set(
+                            session_id,
+                            observed,
+                            &mut cancelled,
+                            deadline,
+                        )
+                        .await;
+                    break;
+                }
+            }
+            active_jobs
+                .lock()
+                .expect("jobs lock")
+                .retain(|id| !cancelled.contains(id));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_for_background_cancel(&self, entry: &SessionEntry) {
+        let deadline = std::time::Instant::now() + self.drain_window;
+        while !entry.background_cancel_done.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn cancel_session_work(&self, session_id: &str, entry: &SessionEntry) {
+        let inbox_id = entry
+            .local_inbox_id
+            .lock()
+            .expect("inbox lock")
+            .clone();
+        let inbox = async {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                self.backend
+                    .cancel_session_inbox(session_id, inbox_id.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, session = %session_id, "inbox cancel failed");
+                }
+                Err(_) => {
+                    tracing::warn!(session = %session_id, "inbox cancel timed out");
+                }
+            }
+        };
+        let interrupt = async {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                self.backend.interrupt(session_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, session = %session_id, "interrupt call failed");
+                }
+                Err(_) => {
+                    tracing::warn!(session = %session_id, "interrupt timed out");
+                }
+            }
+        };
+        tokio::join!(
+            inbox,
+            interrupt,
+            self.cancel_descendant_jobs(session_id, &entry.active_jobs)
+        );
+    }
+
     async fn cancel(
         &self,
         session_id: acp::SessionId,
@@ -2994,14 +3492,10 @@ impl AgentService {
             return Ok(());
         };
         entry.cancel.store(true, Ordering::Release);
+        entry.background_cancel_done.store(false, Ordering::Release);
         tracing::info!(session = %session_id, "session/cancel received");
-        // Interrupt opencode right away: the turn loop may be blocked on the
-        // event stream and never notice the flag on its own (opencode emits a
-        // terminal event after the interrupt, which the loop then turns into
-        // the Cancelled response). Best-effort; failures are logged.
-        if let Err(e) = self.backend.interrupt(&session_id.0).await {
-            tracing::warn!(error = %e, session = %session_id, "interrupt call failed");
-        }
+        self.cancel_session_work(&session_id.0, &entry).await;
+        entry.background_cancel_done.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -4043,6 +4537,7 @@ fn build_config_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::schema::v1::{
         CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
@@ -4050,6 +4545,10 @@ mod tests {
         SessionConfigOptionsCapabilities, SessionNotification, TextContent,
     };
     use tokio::sync::{broadcast, oneshot};
+
+    fn test_cwd() -> String {
+        std::env::temp_dir().to_string_lossy().to_string()
+    }
 
     // ---------------- mock backend ----------------
 
@@ -4121,6 +4620,8 @@ mod tests {
         get_session_calls: Mutex<Vec<String>>,
         /// Release 0.3.1: every (session_id, text, files) passed to `prompt`.
         prompt_bodies: Mutex<Vec<(String, String, Vec<dto::PromptFile>)>>,
+        prompt_inbox: Mutex<Option<String>>,
+        cancelled_inboxes: Mutex<Vec<(String, String)>>,
         /// Release 0.8.5: every (session_id, name, text, files) passed to
         /// `command` (the slash-command route).
         command_calls: Mutex<Vec<CommandCallRecord>>,
@@ -4151,6 +4652,15 @@ mod tests {
         /// EVERY call instead of taking them (the load path fetches the
         /// parent's records AND each child's history).
         repeat_messages: AtomicBool,
+        running_jobs: Mutex<Vec<dto::JobInfo>>,
+        running_job_sequence: Mutex<VecDeque<Vec<dto::JobInfo>>>,
+        job_failures: std::sync::atomic::AtomicUsize,
+        active_sessions: Mutex<HashSet<String>>,
+        inbox_pending: Mutex<HashSet<String>>,
+        inbox_items: Mutex<Vec<String>>,
+        session_active_failures: std::sync::atomic::AtomicUsize,
+        job_list_calls: Mutex<Vec<String>>,
+        cancelled_jobs: Mutex<Vec<String>>,
     }
 
     impl MockBackend {
@@ -4180,6 +4690,8 @@ mod tests {
                 agents_fail: AtomicBool::new(false),
                 set_agent_calls: Mutex::new(Vec::new()),
                 prompt_bodies: Mutex::new(Vec::new()),
+                prompt_inbox: Mutex::new(None),
+                cancelled_inboxes: Mutex::new(Vec::new()),
                 command_calls: Mutex::new(Vec::new()),
                 compact_calls: Mutex::new(Vec::new()),
                 shell_pages: Mutex::new(HashMap::new()),
@@ -4194,6 +4706,15 @@ mod tests {
                 children_out: Mutex::new(None),
                 child_list_calls: Mutex::new(Vec::new()),
                 repeat_messages: AtomicBool::new(false),
+                running_jobs: Mutex::new(Vec::new()),
+                running_job_sequence: Mutex::new(VecDeque::new()),
+                job_failures: std::sync::atomic::AtomicUsize::new(0),
+                active_sessions: Mutex::new(HashSet::new()),
+                inbox_pending: Mutex::new(HashSet::new()),
+                inbox_items: Mutex::new(Vec::new()),
+                session_active_failures: std::sync::atomic::AtomicUsize::new(0),
+                job_list_calls: Mutex::new(Vec::new()),
+                cancelled_jobs: Mutex::new(Vec::new()),
             })
         }
 
@@ -4273,6 +4794,21 @@ mod tests {
 
         fn recorded_prompt_bodies(&self) -> Vec<(String, String, Vec<dto::PromptFile>)> {
             self.prompt_bodies.lock().expect("prompt lock").clone()
+        }
+
+        fn set_prompt_inbox(&self, inbox_id: &str) {
+            *self.prompt_inbox.lock().expect("inbox lock") = Some(inbox_id.to_string());
+        }
+
+        fn set_inbox_items(&self, items: Vec<&str>) {
+            *self.inbox_items.lock().expect("inbox lock") = items
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        }
+
+        fn recorded_cancelled_inboxes(&self) -> Vec<(String, String)> {
+            self.cancelled_inboxes.lock().expect("inbox lock").clone()
         }
 
         /// Release 0.8.5: recorded (session_id, name, text, files) of
@@ -4386,6 +4922,26 @@ mod tests {
         fn fail_fork(&self) {
             self.fork_fail.store(true, Ordering::SeqCst);
         }
+
+        fn set_running_jobs(&self, jobs: Vec<dto::JobInfo>) {
+            *self.running_jobs.lock().expect("jobs lock") = jobs;
+        }
+
+        fn set_running_job_sequence(&self, jobs: Vec<Vec<dto::JobInfo>>) {
+            *self.running_job_sequence.lock().expect("jobs lock") = jobs.into();
+        }
+
+        fn fail_jobs(&self, count: usize) {
+            self.job_failures.store(count, Ordering::SeqCst);
+        }
+
+        fn recorded_job_list_calls(&self) -> Vec<String> {
+            self.job_list_calls.lock().expect("jobs lock").clone()
+        }
+
+        fn recorded_cancelled_jobs(&self) -> Vec<String> {
+            self.cancelled_jobs.lock().expect("jobs lock").clone()
+        }
     }
 
     impl OpenCodeBackend for MockBackend {
@@ -4403,7 +4959,8 @@ mod tests {
                 .lock()
                 .expect("prompt lock")
                 .push((session_id.to_string(), text.to_string(), files.to_vec()));
-            Box::pin(async { Ok(None) })
+            let inbox = self.prompt_inbox.lock().expect("inbox lock").clone();
+            Box::pin(async move { Ok(inbox) })
         }
 
         fn command(
@@ -4431,6 +4988,82 @@ mod tests {
                 .expect("compact lock")
                 .push(session_id.to_string());
             Box::pin(async { Ok(None) })
+        }
+
+        fn pending_jobs(
+            &self,
+            session_id: &str,
+        ) -> BoxFuture<'_, Result<Vec<dto::JobInfo>, anyhow::Error>> {
+            self.job_list_calls
+                .lock()
+                .expect("jobs lock")
+                .push(session_id.to_string());
+            if self
+                .job_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Box::pin(async { Err(anyhow::anyhow!("job lookup failed")) });
+            }
+            let jobs = self
+                .running_job_sequence
+                .lock()
+                .expect("jobs lock")
+                .pop_front()
+                .unwrap_or_else(|| self.running_jobs.lock().expect("jobs lock").clone());
+            Box::pin(async move { Ok(jobs) })
+        }
+
+        fn active_sessions(&self) -> BoxFuture<'_, Result<HashSet<String>, anyhow::Error>> {
+            if self
+                .session_active_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Box::pin(async { Err(anyhow::anyhow!("session active lookup failed")) });
+            }
+            let active = self
+                .active_sessions
+                .lock()
+                .expect("active lock")
+                .clone();
+            Box::pin(async move { Ok(active) })
+        }
+
+        fn inbox_empty(
+            &self,
+            session_id: &str,
+        ) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+            let pending = self
+                .inbox_pending
+                .lock()
+                .expect("inbox lock")
+                .contains(session_id);
+            Box::pin(async move { Ok(!pending) })
+        }
+
+        fn cancel_session_inbox(
+            &self,
+            session_id: &str,
+            local_inbox_id: Option<&str>,
+        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+            let mut items = self.inbox_items.lock().expect("inbox lock").clone();
+            if let Some(local) = local_inbox_id {
+                items.push(local.to_string());
+            }
+            let mut cancelled = self.cancelled_inboxes.lock().expect("inbox lock");
+            for inbox_id in items {
+                cancelled.push((session_id.to_string(), inbox_id));
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+            self.cancelled_jobs
+                .lock()
+                .expect("jobs lock")
+                .push(job_id.to_string());
+            Box::pin(async { Ok(()) })
         }
 
         fn shell_output(
@@ -4832,6 +5465,394 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_waits_for_descendant_jobs_across_resume_cycles() {
+        let backend = MockBackend::new();
+        backend.set_running_jobs(vec![job("ses_mock_1", "job_review", "running")]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("review this"))],
+                    ));
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        let _ = tx.send(pending.block_task().await);
+                    });
+
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_job_list_calls().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert!(!backend.recorded_job_list_calls().is_empty());
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                            .await
+                            .is_err(),
+                        "the prompt must stay open while a descendant job runs"
+                    );
+
+                    backend.set_running_jobs(Vec::new());
+                    backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
+                        info: job("ses_child", "job_review", "completed"),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+
+                    let response = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        rx.recv(),
+                    )
+                    .await
+                    .expect("the resumed turn did not finish")
+                    .expect("prompt result channel closed")
+                    .expect("prompt failed");
+                    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+                    assert!(backend.recorded_job_list_calls().len() >= 2);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn completed_job_finishes_idle_turn_without_parent_resume() {
+        let backend = MockBackend::new();
+        backend.set_running_jobs(vec![job("ses_mock_1", "job_review", "running")]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new("review this"))],
+                    ));
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        let _ = tx.send(pending.block_task().await);
+                    });
+
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_job_list_calls().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert!(!backend.recorded_job_list_calls().is_empty());
+
+                    backend.set_running_jobs(Vec::new());
+                    backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
+                        info: job("ses_mock_1", "job_review", "completed"),
+                    }));
+                    backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
+                        base: dto::OrdinalRef {
+                            sessionID: "ses_mock_1".into(),
+                            assistantMessageID: "msg_tail".into(),
+                            ordinal: Some(0),
+                        },
+                        delta: "tail".into(),
+                    }));
+
+                    let response = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        rx.recv(),
+                    )
+                    .await
+                    .expect("the completed job did not finish the turn")
+                    .expect("prompt result channel closed")
+                    .expect("prompt failed");
+                    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn active_root_and_pending_inbox_block_completion() {
+        let backend = MockBackend::new();
+        backend
+            .active_sessions
+            .lock()
+            .expect("active lock")
+            .insert("ses_mock_1".into());
+        backend
+            .inbox_pending
+            .lock()
+            .expect("inbox lock")
+            .insert("ses_mock_1".into());
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new("quiescence"))],
+                    ));
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        let _ = tx.send(pending.block_task().await);
+                    });
+
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_job_list_calls().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                            .await
+                            .is_err(),
+                        "active root must block completion"
+                    );
+
+                    backend
+                        .active_sessions
+                        .lock()
+                        .expect("active lock")
+                        .remove("ses_mock_1");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_job_list_calls().len() < 2
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                            .await
+                            .is_err(),
+                        "pending inbox must block completion"
+                    );
+
+                    backend
+                        .inbox_pending
+                        .lock()
+                        .expect("inbox lock")
+                        .remove("ses_mock_1");
+                    let response = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        rx.recv(),
+                    )
+                    .await
+                    .expect("quiescent turn did not finish")
+                    .expect("prompt result channel closed")
+                    .expect("prompt failed");
+                    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn unrelated_session_traffic_does_not_block_completion() {
+        let backend = MockBackend::new();
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let feeder = tokio::spawn({
+                        let backend = Arc::clone(&backend);
+                        async move {
+                            for _ in 0..30 {
+                                backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
+                                    base: dto::OrdinalRef {
+                                        sessionID: "ses_other".into(),
+                                        assistantMessageID: "msg_other".into(),
+                                        ordinal: Some(0),
+                                    },
+                                    delta: "foreign".into(),
+                                }));
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                        }
+                    });
+                    let response = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        cx.send_request(PromptRequest::new(
+                            sid,
+                            vec![ContentBlock::Text(TextContent::new("quiet"))],
+                        ))
+                        .block_task(),
+                    )
+                    .await
+                    .expect("foreign traffic blocked completion")
+                    .expect("prompt failed");
+                    feeder.abort();
+                    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn transient_job_lookup_failure_keeps_turn_open() {
+        let backend = MockBackend::new();
+        backend.fail_jobs(4);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let response = cx
+                        .send_request(PromptRequest::new(
+                            sid,
+                            vec![ContentBlock::Text(TextContent::new("retry jobs"))],
+                        ))
+                        .block_task()
+                        .await?;
+                    assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+                    assert!(backend.recorded_job_list_calls().len() >= 3);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
     async fn load_session_replays_history_before_responding() {
         let backend = MockBackend::new();
         // Reuse the persisted fixture: user msg + assistant tool turn.
@@ -5099,6 +6120,266 @@ mod tests {
         let stops = stops.lock().expect("stops lock").clone();
         assert_eq!(stops[0], acp::StopReason::Cancelled);
         assert_eq!(stops[1], acp::StopReason::EndTurn);
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_running_descendant_jobs() {
+        let backend = MockBackend::new();
+        backend.set_running_job_sequence(vec![
+            Vec::new(),
+            vec![job("ses_mock_1", "job_review", "running")],
+            Vec::new(),
+        ]);
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let interrupt_seen = backend.install_interrupt_seen();
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("cancel this"))],
+                    ));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_prompt_bodies().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert!(!backend.recorded_prompt_bodies().is_empty());
+
+                    cx.send_notification(CancelNotification::new(sid))?;
+                    tokio::time::timeout(std::time::Duration::from_secs(3), interrupt_seen)
+                        .await
+                        .expect("interrupt was not called")
+                        .expect("interrupt signal dropped");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_cancelled_jobs().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_review"]);
+
+                    backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let response = pending.block_task().await?;
+                    assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn cancel_uses_observed_jobs_when_lookup_fails() {
+        let backend = MockBackend::new();
+        backend.fail_jobs(100);
+        let svc = Arc::new(
+            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
+                .with_drain_window(std::time::Duration::from_millis(500)),
+        );
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+                    backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
+                        info: job("ses_other", "job_foreign", "running"),
+                    }));
+                    backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
+                        info: job("ses_mock_1", "job_observed", "running"),
+                    }));
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("cancel observed job"))],
+                    ));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_prompt_bodies().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    cx.send_notification(CancelNotification::new(sid))?;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_cancelled_jobs().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_observed"]);
+                    backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let response = pending.block_task().await?;
+                    assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_job_poll_returns_cancelled() {
+        let backend = MockBackend::new();
+        backend.set_running_jobs(vec![job("ses_mock_1", "job_poll", "running")]);
+        let svc = Arc::new(
+            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
+                .with_drain_window(std::time::Duration::from_millis(200)),
+        );
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("cancel poll"))],
+                    ));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_job_list_calls().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert!(!backend.recorded_job_list_calls().is_empty());
+                    cx.send_notification(CancelNotification::new(sid))?;
+                    backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let response = pending.block_task().await?;
+                    assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn cancel_removes_undelivered_prompt() {
+        let backend = MockBackend::new();
+        backend.set_prompt_inbox("inbox_pending");
+        backend.set_inbox_items(vec!["inbox_extra"]);
+        let svc = Arc::new(
+            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
+                .with_drain_window(std::time::Duration::from_millis(200)),
+        );
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { let _ = svc.serve(agent_side).await; }
+        });
+
+        let outcome: Result<(), AcpError> = Client.builder()
+            .name("acp-test-client")
+            .connect_with(client_side, {
+                let backend = Arc::clone(&backend);
+                async move |cx| {
+                    let _ = cx
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let ns = cx
+                        .send_request(NewSessionRequest::new(test_cwd()))
+                        .block_task()
+                        .await?;
+                    let sid = ns.session_id.clone();
+                    let pending = cx.send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("queued"))],
+                    ));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_prompt_bodies().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    cx.send_notification(CancelNotification::new(sid))?;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while backend.recorded_cancelled_inboxes().is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    let cancelled = backend.recorded_cancelled_inboxes();
+                    assert_eq!(cancelled.len(), 2);
+                    assert!(cancelled.contains(&("ses_mock_1".into(), "inbox_pending".into())));
+                    assert!(cancelled.contains(&("ses_mock_1".into(), "inbox_extra".into())));
+                    backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }));
+                    let response = pending.block_task().await?;
+                    assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
+                    Ok(())
+                }
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5691,6 +6972,15 @@ mod tests {
             snapshot: None,
             files: files.map(|f| f.into_iter().map(str::to_string).collect()),
         })
+    }
+
+    fn job(session: &str, id: &str, status: &str) -> dto::JobInfo {
+        dto::JobInfo {
+            id: id.into(),
+            sessionID: session.into(),
+            status: status.into(),
+            childSessionID: Some("ses_child".into()),
+        }
     }
 
     #[tokio::test]
@@ -7689,6 +8979,10 @@ mod tests {
     #[tokio::test]
     async fn close_cancels_inflight_turn_and_unregisters() {
         let backend = MockBackend::new();
+        backend.set_running_job_sequence(vec![
+            vec![job("ses_mock_1", "job_close", "running")],
+            Vec::new(),
+        ]);
         let interrupt_seen = backend.install_interrupt_seen();
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_backend, _collected, cx| async move {
@@ -7697,7 +8991,7 @@ mod tests {
                 .block_task()
                 .await?;
             let ns = cx
-                .send_request(NewSessionRequest::new("/tmp"))
+                .send_request(NewSessionRequest::new(test_cwd()))
                 .block_task()
                 .await?;
             let sid = ns.session_id.clone();
@@ -7730,6 +9024,7 @@ mod tests {
             backend.interrupted.load(Ordering::SeqCst),
             "interrupt call observed"
         );
+        assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_close"]);
     }
 
     #[tokio::test]

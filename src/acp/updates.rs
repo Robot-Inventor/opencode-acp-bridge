@@ -1559,7 +1559,9 @@ fn error_value(err: &dto::StructuredError) -> serde_json::Value {
 /// helper therefore decides *what* to deliver for a turn-completion event.
 #[derive(Debug)]
 pub enum TurnEnd {
-    /// `session.execution.succeeded` → respond `StopReason::EndTurn`.
+    /// `session.execution.succeeded` finishes one foreground run. The agent
+    /// layer waits for root idle plus zero descendant jobs before responding
+    /// `StopReason::EndTurn`.
     EndTurn,
     /// `session.execution.interrupted` → respond `StopReason::Cancelled`.
     Cancelled,
@@ -1603,7 +1605,7 @@ pub fn step_failed_outcome(event: &dto::SessionEvent) -> Option<TurnEnd> {
     }
 }
 
-/// Map a turn-completion event to the agent-layer stop outcome.
+/// Map a foreground execution outcome to the agent-layer stop signal.
 pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
     match event {
         dto::SessionEvent::ExecutionSucceeded(_) => Some(TurnEnd::EndTurn),
@@ -1621,6 +1623,7 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         dto::SessionEvent::ExecutionSucceeded(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionInterrupted(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionFailed(f) => Some(&f.session.sessionID),
+        dto::SessionEvent::JobUpdated(j) => Some(&j.info.sessionID),
         dto::SessionEvent::PermissionAsked(p) => Some(&p.sessionID),
         dto::SessionEvent::PermissionReplied(p) => Some(&p.sessionID),
         dto::SessionEvent::StepStarted(s) => Some(&s.session.sessionID),

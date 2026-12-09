@@ -1,4 +1,4 @@
-//! REST client for the opencode 2.0.21 `/api/*` surface.
+//! REST client for the opencode 2.4.5 `/api/*` surface.
 //!
 //! Contract: `docs/opencode-api.md` (verified wire dialect) +
 //! `tests/fixtures/openapi-2021.json` (authoritative schemas), both validated
@@ -31,7 +31,7 @@
 #![allow(dead_code)]
 
 use crate::dto::{
-    AgentInfo, Cursor, Envelope, FormReplyRequest, InboxUserMessage, MessageRecord,
+    AgentInfo, Cursor, Envelope, FormReplyRequest, InboxUserMessage, JobInfo, MessageRecord,
     MessagesEnvelope, ModelInfo, ModelRef, PermissionReplyRequest, PromptRequest, ProviderInfo,
     SessionCreateRequest, SessionInfo,
 };
@@ -40,6 +40,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -302,6 +303,67 @@ impl OpencodeClient {
         url.query_pairs_mut().append_pair("parentID", parent_id);
         self.send_json::<Vec<SessionInfo>>(Method::GET, url, None).await
             .map(|env| env.data)
+    }
+
+    /// `GET /api/experimental/job?sessionID=&descendants=true&status=running`
+    /// returns every background shell, subagent, or media job still owned by
+    /// the session tree.
+    fn pending_jobs_url(&self, session_id: &str) -> Url {
+        let mut url = self.endpoint_url("/experimental/job");
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("sessionID", session_id);
+            q.append_pair("descendants", "true");
+            q.append_pair("status", "running");
+        }
+        url
+    }
+
+    pub async fn pending_jobs(&self, session_id: &str) -> Result<Vec<JobInfo>, ApiError> {
+        self.send_json::<Vec<JobInfo>>(Method::GET, self.pending_jobs_url(session_id), None)
+            .await
+            .map(|env| env.data)
+    }
+
+    pub async fn active_sessions(&self) -> Result<HashSet<String>, ApiError> {
+        let url = self.endpoint_url("/session/active");
+        self.send_json::<serde_json::Map<String, Value>>(Method::GET, url, None)
+            .await
+            .map(|env| env.data.into_iter().map(|(session_id, _)| session_id).collect())
+    }
+
+    pub async fn session_inbox(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
+        let url = self.endpoint_url(&format!(
+            "/session/{}/inbox",
+            encode_segment(session_id)
+        ));
+        Ok(self.send_json::<Vec<Value>>(Method::GET, url, None).await?.data)
+    }
+
+    fn cancel_inbox_url(&self, session_id: &str, inbox_id: &str) -> Url {
+        self.endpoint_url(&format!(
+            "/session/{}/inbox/{}",
+            encode_segment(session_id),
+            encode_segment(inbox_id)
+        ))
+    }
+
+    pub async fn cancel_inbox(&self, session_id: &str, inbox_id: &str) -> Result<(), ApiError> {
+        self.send_unit(
+            Method::DELETE,
+            self.cancel_inbox_url(session_id, inbox_id),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /api/experimental/job/{id}/cancel` (204).
+    pub async fn cancel_job(&self, job_id: &str) -> Result<(), ApiError> {
+        let url = self.endpoint_url(&format!(
+            "/experimental/job/{}/cancel",
+            encode_segment(job_id)
+        ));
+        self.send_unit(Method::POST, url, None).await
     }
 
     /// `PATCH /api/session/{id}` — updates title (204, no body returned).
@@ -735,6 +797,36 @@ mod tests {
         // existing base path is preserved
         let c3 = OpencodeClient::new("http://127.0.0.1:44041/proxy", "x").expect("valid");
         assert_eq!(c3.endpoint_url("/session").as_str(), "http://127.0.0.1:44041/proxy/api/session");
+    }
+
+    #[test]
+    fn completion_endpoint_urls_are_exact() {
+        let c = client();
+        assert_eq!(
+            c.pending_jobs_url("ses_root").as_str(),
+            "http://127.0.0.1:44041/api/experimental/job?sessionID=ses_root&descendants=true&status=running"
+        );
+        assert_eq!(
+            c.endpoint_url("/session/active").as_str(),
+            "http://127.0.0.1:44041/api/session/active"
+        );
+        assert_eq!(
+            c.cancel_inbox_url("ses_root", "msg_1").as_str(),
+            "http://127.0.0.1:44041/api/session/ses_root/inbox/msg_1"
+        );
+        assert_eq!(
+            c.endpoint_url("/experimental/job/job_1/cancel").as_str(),
+            "http://127.0.0.1:44041/api/experimental/job/job_1/cancel"
+        );
+    }
+
+    #[test]
+    fn deserializes_unconsumed_job_fixture() {
+        let raw = include_str!("../../tests/fixtures/jobs-2.4.5.json");
+        let env: Envelope<Vec<JobInfo>> = serde_json::from_str(raw).expect("fixture parses");
+        assert_eq!(env.data.len(), 1);
+        assert_eq!(env.data[0].status, "completed");
+        assert_eq!(env.data[0].childSessionID.as_deref(), Some("ses_child"));
     }
 
     #[test]

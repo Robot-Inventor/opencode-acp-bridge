@@ -1,0 +1,14 @@
+{
+  "data": [
+    {
+      "kind": "subagent",
+      "id": "job_1",
+      "sessionID": "ses_root",
+      "status": "completed",
+      "time": {"started": 1, "completed": 2},
+      "childSessionID": "ses_child",
+      "agent": "reviewer",
+      "description": "review"
+    }
+  ]
+}

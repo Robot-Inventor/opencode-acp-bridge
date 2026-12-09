@@ -1,6 +1,6 @@
-# opencode 2.0.21 HTTP API — verified wire contract
+# opencode 2.4.5 HTTP API — verified wire contract
 
-**Target dialect: opencode v2.0.21** (production server `127.0.0.1:44041`, binary
+**Target dialect: opencode v2.4.5** (production server `127.0.0.1:44041`, binary
 `~/.opencode/bin/opencode`). Every non-obvious claim below was verified empirically on
 2026-10-02 against a scratch 2.0.21 server, including one real model turn with a file
 write. Raw evidence: `tests/fixtures/` + `/tmp/opencode/` on this machine.
@@ -103,13 +103,31 @@ session.tool.progress       {sessionID, assistantMessageID, id, metadata}  (may 
 session.tool.success        {sessionID, assistantMessageID, id, content: [ToolContent…], metadata: ToolMetadata, executed}
 session.step.ended          {sessionID, assistantMessageID, finish, rawFinish, cost, tokens, snapshot, files}
   … second step: step.started → text.started → text.delta → text.ended → step.streamed → step.ended
-session.execution.succeeded {sessionID}        ← turn-completion gate (maps to ACP end_turn)
+session.execution.succeeded {sessionID}        -> foreground run finished (not the ACP turn end)
 ```
 
 Failure path: `session.execution.failed {sessionID, error: {type, message}}` replaces
 `execution.succeeded`. One `step` == one assistant message (`assistantMessageID`).
 `ordinal` = part index inside that assistant message. Tool id is `call_*` (ACP
 toolCallID).
+
+### ACP turn completion gate (2.4.5)
+
+`session.execution.succeeded` is not the ACP turn completion boundary. A
+stopped parent session can resume after a subagent or background shell, then
+start another turn. After execution success the bridge polls
+`GET /api/session/active` and the root inbox, then queries
+`GET /api/experimental/job?sessionID=<root>&descendants=true`. The endpoint
+returns active and unconsumed jobs, so an empty list is the completion signal.
+It answers the ACP `session/prompt` with `end_turn` only after two consecutive
+quiescent probes. Repeated stop, resume, and stop cycles stay in the same
+prompt.
+
+`experimental.job.updated` carries `Job.Info` records for background shells,
+subagents, images, videos, and code mode. Job status is `running`,
+`completed`, `error`, or `cancelled`. Cancelling an ACP turn interrupts the
+root, cancels an undelivered local inbox item, and cancels tracked jobs owned
+by its session tree.
 
 ### Other verified events
 
@@ -363,8 +381,8 @@ Before this a single unmappable record aborted the whole response, so
 1. `POST …/prompt` returns immediately with the inbox user message — do NOT block on it.
 2. Stream `/api/event`; forward text/reasoning deltas and tool lifecycle as ACP
    session updates.
-3. `session.execution.succeeded` → ACP `stop` (reason end_turn).
-   `session.execution.failed` → ACP `stop` (reason error, include error message).
+3. session.execution.succeeded records one foreground run; keep the ACP prompt open until root idle and descendant jobs are empty.
+   session.execution.failed returns the ACP error immediately.
 4. `POST …/interrupt` maps to ACP `session/cancel` → stop reason cancelled.
 
 ### ACP prompt block → prompt body mapping (Release 0.3.1, official-adapter semantics)
