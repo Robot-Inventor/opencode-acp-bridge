@@ -135,6 +135,13 @@ enum State {
 pub async fn event_stream(
     client: OpencodeClient,
 ) -> Result<Pin<Box<dyn Stream<Item = SessionEvent> + Send>>, ApiError> {
+    event_stream_with(client.clone(), move || client.clone()).await
+}
+
+pub(crate) async fn event_stream_with(
+    client: OpencodeClient,
+    current_client: impl Fn() -> OpencodeClient + Send + 'static,
+) -> Result<Pin<Box<dyn Stream<Item = SessionEvent> + Send>>, ApiError> {
     let inner = open_event_stream(&client).await?;
     info!("connected to opencode event stream");
     // unfold produces Option<SessionEvent>; None fills "no event this step"
@@ -144,7 +151,7 @@ pub async fn event_stream(
             // The closure is `FnMut` (invoked per step) and cannot move the
             // captured client into each future — clone per invocation
             // (Arc-cheap; only the reconnect arm even uses it).
-            let client = client.clone();
+            let client = current_client();
             async move {
                 let (next_state, item) = match state {
                     State::Connect { attempt } => {

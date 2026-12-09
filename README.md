@@ -42,9 +42,8 @@ cargo build --release
 
 ## Configure Zed
 
-Run your shared server once — `opencode serve` writes its address and password
-to `~/.config/opencode/service.json`, and the bridge reads that by default, so
-no secrets go into the Zed config:
+The bridge connects to the shared OpenCode server and starts it when needed.
+The default setup does not require credentials in the Zed config:
 
 ```jsonc
 {
@@ -87,15 +86,32 @@ To pin a specific server instead, pass the URL and password explicitly:
 | `OPENCODE_URL` env | the given URL (fallback when no service file exists) | same env vars |
 
 A present-but-broken service file is surfaced as-is (never masked by the env
-fallback); a stale registration — the server restarted with a new port —
-prints a hint to restart the server or use `--attach`. The server is probed at
-startup (`GET /api/config`) and failures are classified — unreachable,
+fallback). The server is probed
+at `initialize` (`GET /api/config`) and failures are classified — unreachable,
 credentials rejected, HTTP status — with the connection source named in the
 message.
 
+### Automatic server start
+
+When the probe finds the server unreachable and the connection comes from the
+service file (or nothing is configured at all), the bridge starts the shared
+daemon itself — `opencode serve --service`, the same command opencode's own
+SDK uses — and adopts the connection from its registration file
+(`$XDG_STATE_HOME/opencode/service.json`, defaulting to
+`~/.local/state/opencode/service.json`). The daemon outlives the bridge, so later
+windows find it already running; concurrent starts settle through
+opencode's single-writer lease. The wait is capped at 30 s. An `--attach` or
+`OPENCODE_URL` target is never started (the bridge must not silently replace
+an explicitly named server), and neither are credentials-rejected or
+broken-config setups — a running daemon cannot fix those. Every connection
+or start failure reaches the ACP client as an initialize error; mid-session
+connect failures (server died between turns) restart the daemon and retry
+the failed call once, gated on `is_connect` so a prompt is never delivered
+twice. A retried prompt subscribes to events again before sending.
+
 Logs go to stderr (Zed collects them in its per-agent debug log; level from
-`RUST_LOG`, default `info`). Exit codes: `0` normal, `1` connection failure,
-`2` usage error.
+`RUST_LOG`, default `info`). Exit codes: `0` normal, `1` ACP transport failure,
+`2` usage error. OpenCode connection failures surface as ACP errors.
 
 ## Options
 

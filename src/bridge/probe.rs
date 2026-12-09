@@ -28,7 +28,7 @@ pub enum ProbeError {
 /// stale-service-file vs dead-network distinction is unit-testable.
 pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
     match err {
-        ApiError::Transport { .. } => ProbeError::Unreachable {
+        ApiError::Transport { source, .. } if source.is_connect() => ProbeError::Unreachable {
             url: url.into(),
             detail: err.to_string(),
         },

@@ -111,6 +111,22 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         Box::pin(async { Err(anyhow::anyhow!("event_stream_global not available on this backend")) })
     }
 
+    /// Bring the connection up before first use: resolve → probe → (when the
+    /// connection source allows it) start the opencode server. `Err` means
+    /// there is NO usable server; callers surface the classified reason to
+    /// the ACP client. Default: already ready (in-memory mocks).
+    fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn recover_turn(&self, _error: &anyhow::Error) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn turn_backend(&self) -> Option<Arc<dyn OpenCodeBackend>> {
+        None
+    }
+
     /// Answer an opencode permission prompt (Wave 3). Called once the ACP
     /// client has decided on a `session/request_permission`; the decision is
     /// forwarded verbatim to the server's reply endpoint.
@@ -630,7 +646,7 @@ impl AgentService {
                 {
                     let svc = Arc::clone(&self);
                     async move |req: acp::InitializeRequest, responder, _cx| {
-                        svc.initialize(req, responder)
+                        svc.initialize(req, responder).await
                     }
                 },
                 on_receive_request!(),
@@ -793,7 +809,7 @@ impl AgentService {
     // handlers
     // ============================================================
 
-    fn initialize(
+    async fn initialize(
         &self,
         req: acp::InitializeRequest,
         responder: Responder<acp::InitializeResponse>,
@@ -865,11 +881,20 @@ impl AgentService {
             "opencode-acp-bridge",
             concat!("opencode ", env!("CARGO_PKG_VERSION")),
         );
-        responder.respond(
-            acp::InitializeResponse::new(req.protocol_version)
-                .agent_capabilities(caps)
-                .agent_info(info),
-        )
+        // The connection (resolve / probe / daemon auto-start) is established
+        // here — the first client-visible moment — so a failed startup
+        // surfaces as an initialize error instead of a silent process exit.
+        if let Err(e) = self.backend.ensure_ready().await {
+            tracing::error!(error = %e, "connection setup failed");
+            return responder.respond_with_error(AcpError::new(
+                agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                e.to_string(),
+            ));
+        }
+        let response = acp::InitializeResponse::new(req.protocol_version)
+            .agent_capabilities(caps)
+            .agent_info(info);
+        responder.respond(response)
     }
 
     async fn new_session(
@@ -1896,12 +1921,32 @@ impl AgentService {
         // post-then-subscribe sequence connects. The loop would then wait
         // forever and the ACP `session/prompt` response never arrives. A
         // subscribe failure also leaves no orphaned turn server-side.
-        let mut stream = match backend.event_stream(&req.session_id.0).await {
+        let mut turn_backend = backend.turn_backend().unwrap_or_else(|| Arc::clone(&backend));
+        let mut recovered = false;
+        let mut subscription = turn_backend.event_stream(&req.session_id.0).await;
+        if let Err(error) = &subscription {
+            match backend.recover_turn(error).await {
+                Ok(true) => {
+                    recovered = true;
+                    turn_backend = backend.turn_backend().unwrap_or_else(|| Arc::clone(&backend));
+                    subscription = turn_backend.event_stream(&req.session_id.0).await;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return responder.respond_with_error(AcpError::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        format!("failed to subscribe to events: {error}; {e}"),
+                    ));
+                }
+            }
+        }
+        let mut stream = match subscription {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(error = %e, "backend event_stream failed");
-                return responder.respond_with_internal_error(format!(
-                    "failed to subscribe to events: {e}"
+                return responder.respond_with_error(AcpError::new(
+                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                    format!("failed to subscribe to events: {e}"),
                 ));
             }
         };
@@ -1940,7 +1985,7 @@ impl AgentService {
             }
             _ => (None, None),
         };
-        let inbox_id = if slash.as_ref().is_some_and(|(n, _)| n == "compact") {
+        let submit = async |backend: &dyn OpenCodeBackend| if slash.as_ref().is_some_and(|(n, _)| n == "compact") {
             backend.compact(&req.session_id.0).await
         } else if let Some(name) = &command_name {
             let (_, args) = slash.as_ref().expect("command implies slash");
@@ -1957,7 +2002,37 @@ impl AgentService {
         } else {
             backend.prompt(&req.session_id.0, &text, &files, &[]).await
         };
-        let inbox_id = match inbox_id {
+        if entry.cancel.load(Ordering::Acquire) {
+            return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
+        }
+        let mut submitted = submit(turn_backend.as_ref()).await;
+        if let Err(error) = &submitted && !recovered {
+            match backend.recover_turn(error).await {
+                Ok(true) => {
+                    turn_backend = backend.turn_backend().unwrap_or_else(|| Arc::clone(&backend));
+                    stream = match turn_backend.event_stream(&req.session_id.0).await {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            return responder.respond_with_internal_error(format!(
+                                "failed to subscribe to events after reconnecting: {e}"
+                            ));
+                        }
+                    };
+                    if entry.cancel.load(Ordering::Acquire) {
+                        return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
+                    }
+                    submitted = submit(turn_backend.as_ref()).await;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return responder.respond_with_error(AcpError::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        format!("prompt failed: {error}; {e}"),
+                    ));
+                }
+            }
+        }
+        let inbox_id = match submitted {
             Ok(id) => id,
             Err(e) => {
                 tracing::error!(error = %e, "backend prompt failed");
@@ -5226,6 +5301,9 @@ mod tests {
         fork_out: Mutex<Option<dto::SessionInfo>>,
         /// Release 0.4.0: session ids passed to `fork_session`.
         forked: Mutex<Vec<String>>,
+        /// Connection-setup failure (the `ensure_ready` override): `Some`
+        /// makes initialize report a failed startup as its error response.
+        ensure_ready_error: Mutex<Option<String>>,
         /// Release 0.4.0: force `fork_session` to fail (proves the error path).
         fork_fail: AtomicBool,
         /// Release 0.6.0: canned child-session list for `list_children`.
@@ -5301,7 +5379,18 @@ mod tests {
                 session_active_failures: std::sync::atomic::AtomicUsize::new(0),
                 job_list_calls: Mutex::new(Vec::new()),
                 cancelled_jobs: Mutex::new(Vec::new()),
+                ensure_ready_error: Mutex::new(None),
             })
+        }
+
+        /// Make `ensure_ready` fail with this message (initialize then
+        /// responds with a connection-setup error).
+        fn set_ensure_ready_error(&self, message: &str) {
+            *self.ensure_ready_error.lock().expect("ensure_ready lock") = Some(message.to_string());
+        }
+
+        fn ensure_ready_error(&self) -> Option<String> {
+            self.ensure_ready_error.lock().expect("ensure_ready lock").clone()
         }
 
         fn push(&self, event: dto::SessionEvent) {
@@ -5556,6 +5645,16 @@ mod tests {
     }
 
     impl OpenCodeBackend for MockBackend {
+        fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+            let error = self.ensure_ready_error();
+            Box::pin(async move {
+                match error {
+                    Some(message) => Err(anyhow::anyhow!(message)),
+                    None => Ok(()),
+                }
+            })
+        }
+
         fn create_session(&self, _cwd: &str) -> BoxFuture<'_, Result<String, anyhow::Error>> {
             Box::pin(async { Ok("ses_mock_1".to_string()) })
         }
@@ -9767,6 +9866,33 @@ mod tests {
             assert!(caps.session_capabilities.fork.is_some(), "session/fork advertised");
             // Not advertised: additionalDirectories.
             assert!(caps.session_capabilities.additional_directories.is_none());
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn initialize_reports_a_failed_connection_setup_as_an_error() {
+        let backend = MockBackend::new();
+        backend.set_ensure_ready_error(
+            "cannot reach the opencode server at http://127.0.0.1:47779: connection refused; \
+             tried starting one (`opencode serve --service`) but: the `opencode` executable \
+             was not found on PATH",
+        );
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |_backend, _c, cx| async move {
+            let err = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await
+                .expect_err("a failed connection setup must fail initialize");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            let message = err.message;
+            assert!(
+                message.contains("tried starting one"),
+                "the start attempt is part of the report: {message}"
+            );
             Ok(())
         })
         .await;

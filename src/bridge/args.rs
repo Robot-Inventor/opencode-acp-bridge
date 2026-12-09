@@ -41,8 +41,13 @@ OPTIONS:
 
 Without --attach, the connection is read from ~/.config/opencode/service.json;
 if that file does not exist, the OPENCODE_URL env var is used instead (password
-from the same env vars as above). If nothing is configured, the program exits
-with instructions for all three connection modes.";
+from the same env vars as above).
+
+When the server is not running and the connection comes from the service file
+(or nothing is configured), the bridge starts it (`opencode serve --service`,
+the shared background daemon) and waits up to 30 s for it to register. An
+--attach or OPENCODE_URL target is never started. A connection or start
+failure is reported to the client as an initialize error instead of exiting.";
 
 /// The three connection modes, shown when nothing is configured.
 pub const CONNECTION_EXAMPLES: &str = "\

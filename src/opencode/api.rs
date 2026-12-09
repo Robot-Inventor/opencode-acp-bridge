@@ -142,6 +142,8 @@ fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
 #[derive(Debug, Clone)]
 pub struct OpencodeClient {
     http: Client,
+    /// The server root as given to [`Self::new`] (never with `/api`).
+    base_url: String,
     /// `{root}/api` — where every endpoint is mounted.
     api_base: String,
     /// Basic-auth password (the server's `OPENCODE_PASSWORD`).
@@ -159,11 +161,23 @@ impl OpencodeClient {
         Ok(Self {
             http: Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest ClientBuilder::build only fails on malformed TLS config"),
+            base_url: base,
             api_base,
             password: password.into(),
         })
+    }
+
+    /// The server root this client talks to (as passed to [`Self::new`]).
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The basic-auth password this client authenticates with.
+    pub fn password(&self) -> &str {
+        &self.password
     }
 
     /// Build the URL for a path under `/api` (path segments must already be

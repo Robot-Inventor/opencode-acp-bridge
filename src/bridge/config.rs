@@ -27,7 +27,7 @@ pub const SERVICE_FILE_STALE_HINT: &str =
      if the file looks stale, restart the server (or pass --attach <url> explicitly)";
 
 /// Fully resolved connection parameters.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConnectionConfig {
     /// Server root, e.g. `http://127.0.0.1:44041` (never with `/api`).
     pub base_url: String,
@@ -167,7 +167,7 @@ fn resolve_from_env(env: &dyn EnvLike) -> Result<ConnectionConfig, ConfigError> 
 struct ServiceFile {
     port: u16,
     password: String,
-    #[serde(default)]
+    #[serde(default, alias = "host")]
     hostname: Option<String>,
 }
 
