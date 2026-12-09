@@ -388,7 +388,10 @@ Before this a single unmappable record aborted the whole response, so
 ### ACP prompt block → prompt body mapping (Release 0.3.1, official-adapter semantics)
 
 The prompt body is `{text, files, agents, skills, metadata}`; `files[]` entries
-are `{type: "file", url, filename, mime}`. Mapping per ACP `ContentBlock` (a
+are `{type: "file", url, filename, name, mime}` — `name` is the openapi
+`PromptInput.FileAttachment` display-name key (the server echoes it into the
+inbox payload and the persisted record; `filename` is official-adapter parity
+and is ignored by the server). Mapping per ACP `ContentBlock` (a
 block that cannot be mapped is DROPPED with a `warn` — it never kills the
 turn; only a prompt that ends up with BOTH empty text and no files is
 rejected):
@@ -407,7 +410,14 @@ rejected):
 | `Audio` and any future variant | dropped (no official mapping either) |
 
 `filename` derives from the uri basename (query/fragment stripped, `file://`
-scheme removed); `data:` uris have no basename → the fallback name.
+scheme removed); `data:` uris have no basename → the fallback name. The
+attachment echo in inbox payloads / persisted records is `{data(base64),
+mime, source:{type,uri|inline}, name?}` — `name` is optional on the wire
+(openapi `Prompt.FileAttachment`: required are only `data`/`mime`/`source`):
+the 2.4.6 server omits it for inline `data:` entries, and a server that
+derives the name from a `file://` path echoes it. The bridge DTO therefore
+treats `name` as optional and falls back to the uri basename when
+projecting chip labels.
 
 Since v0.8.7 `initialize` advertises `promptCapabilities {embeddedContext,
 image}` (official-adapter parity). Zed then sends a mention as a `Resource`

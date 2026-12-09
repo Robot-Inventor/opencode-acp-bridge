@@ -231,15 +231,23 @@ pub struct PromptFile {
     /// schemes, both HTTP 200).
     pub uri: String,
     pub filename: String,
+    /// The display name under the openapi `PromptInput.FileAttachment` key
+    /// (`name` — the schema key; `filename` is adapter parity and is ignored
+    /// by the server). The server echoes it into the inbox payload and the
+    /// persisted record; WITHOUT it the echo of an inline `data:` entry
+    /// carries no `name` at all (2.4.6 live-probed 2026-12-10).
+    pub name: String,
     pub mime: String,
 }
 
 impl PromptFile {
     pub fn new(uri: impl Into<String>, filename: impl Into<String>, mime: impl Into<String>) -> Self {
+        let filename = filename.into();
         Self {
             kind: "file",
             uri: uri.into(),
-            filename: filename.into(),
+            name: filename.clone(),
+            filename,
             mime: mime.into(),
         }
     }
@@ -554,9 +562,10 @@ pub struct MessageRecord {
     pub kind: String,
     pub id: String,
     /// User-message attachments (`files[]` — a.k.a. the @-mention / chip
-    /// entries). Same wire shape as `InboxPayload.files` (live-verified
-    /// 2026-10-03 on 2.0.21): `{data(base64), mime, source:{type,uri},
-    /// name}`. Only the LINK fields are decoded — `data` is deliberately
+    /// entries). Same wire shape as `InboxPayload.files`: `{data(base64),
+    /// mime, source:{type,uri}, name?}` — `name` is optional on the wire and
+    /// absent for inline `data:` entries (2.4.6 live-probed 2026-12-10).
+    /// Only the LINK fields are decoded — `data` is deliberately
     /// NOT declared so serde skips the base64 payload (the transient bytes
     /// stay inside the JSON parse only, never in a decoded struct).
     /// Release 0.7.2: replayed user records restore the attachments.
@@ -588,8 +597,14 @@ pub struct MessageRecord {
 /// on `session.inbox.enqueued` payloads — identical wire shape).
 #[derive(Debug, Clone, Deserialize)]
 pub struct AttachmentFile {
-    /// Display name (the chip label, e.g. `notes.txt`).
-    pub name: String,
+    /// Display name (the chip label, e.g. `notes.txt`). OPTIONAL on the wire
+    /// (openapi `Prompt.FileAttachment` requires only `data`/`mime`/`source`):
+    /// the 2.4.6 server omits it for inline `data:` entries (live-probed
+    /// 2026-12-10) — a required `name` made the whole `POST …/prompt` decode
+    /// fail AFTER the turn was already enqueued (`missing field \`name``),
+    /// surfacing an internal error although the model had received the image.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub mime: Option<String>,
     #[serde(default)]

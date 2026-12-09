@@ -4682,7 +4682,7 @@ fn last_assistant_agent(records: &[dto::MessageRecord]) -> Option<String> {
 /// after the last `/`. `None` for `data:` content or scheme-less uris
 /// (callers fall back to their default name: "image"/"file"). Mirrors the
 /// official adapter's `basename(new URL(url).pathname)`.
-fn basename_of(uri: Option<&str>) -> Option<String> {
+pub(crate) fn basename_of(uri: Option<&str>) -> Option<String> {
     let uri = uri?;
     if uri.starts_with("data:") {
         return None;
@@ -13116,7 +13116,7 @@ mod tests {
                         text: Some("read the attached file".into()),
                         files: Some(vec![
                             dto::AttachmentFile {
-                                name: "notes.txt".into(),
+                                name: Some("notes.txt".into()),
                                 mime: Some("text/plain".into()),
                                 source: Some(dto::AttachmentSource {
                                     kind: Some("uri".into()),
@@ -13125,7 +13125,7 @@ mod tests {
                             },
                             // Degenerate: no source at all → no link chunk.
                             dto::AttachmentFile {
-                                name: "broken.md".into(),
+                                name: Some("broken.md".into()),
                                 mime: None,
                                 source: None,
                             },

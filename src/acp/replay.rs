@@ -11,6 +11,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 
+use crate::acp::agent::basename_of;
 use crate::dto::{AttachmentFile, MessageRecord, Part, ToolState};
 
 use super::updates::{single_diff_location, tool_result_blocks};
@@ -132,7 +133,15 @@ pub(crate) fn user_file_link(
     if uri.is_empty() {
         return None;
     }
-    let mut link = ResourceLink::new(file.name.clone(), uri.to_string());
+    // The chip label: the echo's `name` when present, else the uri basename —
+    // the 2.4.6 server omits `name` for entries it names itself (and inline
+    // `data:` entries carry none, but those have no uri and never get here).
+    let name = file
+        .name
+        .clone()
+        .or_else(|| basename_of(Some(uri)))
+        .unwrap_or_else(|| "file".to_string());
+    let mut link = ResourceLink::new(name, uri.to_string());
     if let Some(mime) = &file.mime {
         link = link.mime_type(Some(mime.clone()));
     }
@@ -751,7 +760,7 @@ mod tests {
 
     fn link_file(name: &str, uri: Option<&str>, mime: Option<&str>) -> AttachmentFile {
         AttachmentFile {
-            name: name.into(),
+            name: Some(name.into()),
             mime: mime.map(str::to_string),
             source: uri.map(|u| AttachmentSource {
                 kind: Some("uri".into()),
@@ -895,7 +904,7 @@ mod tests {
         let rec: MessageRecord = serde_json::from_str(raw).expect("decode");
         let files = rec.files.as_ref().expect("files decoded");
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "notes.txt");
+        assert_eq!(files[0].name.as_deref(), Some("notes.txt"));
         assert_eq!(files[0].mime.as_deref(), Some("text/plain"));
         assert_eq!(
             files[0].source.as_ref().and_then(|s| s.uri.as_deref()),
@@ -909,6 +918,46 @@ mod tests {
         let SessionUpdate::UserMessageChunk(c) = &updates[1] else { panic!() };
         assert!(matches!(&c.content, ContentBlock::ResourceLink(_)));
         assert_eq!(c.message_id.as_ref().map(|m| m.0.as_ref()), Some("msg_att"));
+    }
+
+    /// The echo may omit `name` entirely (openapi `Prompt.FileAttachment`:
+    /// optional; the 2.4.6 server omits it for inline entries and names
+    /// `file://` echoes itself). The chip label then falls back to the uri
+    /// basename, and to the generic "file" when the uri has no basename.
+    #[test]
+    fn attachment_without_name_falls_back_to_uri_basename() {
+        let named_by_server = AttachmentFile {
+            name: None,
+            mime: Some("text/plain".into()),
+            source: Some(AttachmentSource {
+                kind: Some("uri".into()),
+                uri: Some("file:///tmp/notes.txt".into()),
+            }),
+        };
+        let Some(SessionUpdate::UserMessageChunk(c)) = user_file_link(&named_by_server, "msg_1")
+        else {
+            panic!("uri-backed file must project a link chunk");
+        };
+        let ContentBlock::ResourceLink(link) = &c.content else {
+            panic!("content is a resource link");
+        };
+        assert_eq!(link.name, "notes.txt");
+
+        let baseless = AttachmentFile {
+            name: None,
+            mime: None,
+            source: Some(AttachmentSource {
+                kind: Some("uri".into()),
+                uri: Some("data:image/png;base64,aGVsbG8=".into()),
+            }),
+        };
+        let Some(SessionUpdate::UserMessageChunk(c)) = user_file_link(&baseless, "msg_1") else {
+            panic!("uri-backed file must project a link chunk");
+        };
+        let ContentBlock::ResourceLink(link) = &c.content else {
+            panic!("content is a resource link");
+        };
+        assert_eq!(link.name, "file");
     }
 
     /// Unmatched calls carry no meta; an EMPTY child list replays the parent

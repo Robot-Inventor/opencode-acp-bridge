@@ -772,6 +772,7 @@ pub struct SessionAgentRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dto::PromptFile;
     use reqwest::header::AUTHORIZATION;
 
     fn client() -> OpencodeClient {
@@ -970,6 +971,57 @@ mod tests {
         let records = decode_records(values);
         let ids: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["msg_ok_1", "msg_ok_2"]);
+    }
+
+    /// The live 2.4.6 `POST …/prompt` echo for an inline (pasted-image)
+    /// attachment: the files entry carries NO `name` — the wire schema marks
+    /// it optional, so the inbox response must decode (before this, the
+    /// required `name` aborted the whole prompt with "missing field `name`"
+    /// AFTER the turn was already enqueued).
+    #[test]
+    fn prompt_echo_without_attachment_name_decodes() {
+        let raw = serde_json::json!({
+            "data": {
+                "id": "msg_probe",
+                "sessionID": "ses_probe",
+                "time": {"created": 0},
+                "type": "user",
+                "payload": {
+                    "text": "probe",
+                    "files": [{
+                        "data": "aGVsbG8=",
+                        "mime": "image/png",
+                        "source": {"type": "inline"}
+                    }]
+                },
+                "delivery": "steer"
+            }
+        });
+        let env: Envelope<InboxUserMessage> = serde_json::from_value(raw).expect("echo decodes");
+        let inbox = env.data;
+        assert_eq!(inbox.id, "msg_probe");
+        let files = inbox
+            .payload
+            .and_then(|p| p.files)
+            .expect("echo carries files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, None);
+        assert_eq!(files[0].mime.as_deref(), Some("image/png"));
+    }
+
+    /// The prompt's `files[]` request entry carries the display name under
+    /// the schema key `name` (openapi `PromptInput.FileAttachment`): the
+    /// server echoes it into the inbox payload — without it the echo of an
+    /// inline `data:` entry has no name at all.
+    #[test]
+    fn prompt_request_entry_serializes_the_schema_name_key() {
+        let entry = PromptFile::new("data:image/png;base64,aGVsbG8=", "image.png", "image/png");
+        let json = serde_json::to_value(&entry).expect("serializes");
+        assert_eq!(json["type"], "file");
+        assert_eq!(json["uri"], "data:image/png;base64,aGVsbG8=");
+        assert_eq!(json["filename"], "image.png");
+        assert_eq!(json["name"], "image.png");
+        assert_eq!(json["mime"], "image/png");
     }
 
     // ------------------------------------------------------------
