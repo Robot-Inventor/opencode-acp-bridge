@@ -18,14 +18,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
-    ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallStatus,
+use agent_client_protocol::v1::schema::{
+    ClientCapabilities, ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest,
+    PromptRequest, SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent,
+    ToolCallStatus,
 };
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
-    Agent, Client, ConnectionTo, Error as AcpError, Responder, on_receive_notification,
-    on_receive_request,
+    Agent, Client, Error as AcpError, on_receive_notification, on_receive_request,
 };
 use opencode_acp_bridge::acp::agent::{AgentService, OpenCodeBackend};
 use opencode_acp_bridge::bridge::backend::HttpBackend;
@@ -95,8 +96,7 @@ async fn lane_c_duplex_e2e() {
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<usize, AcpError> = Client
-        .builder()
+    let outcome: Result<usize, AcpError> = Client.v1()
         .name("bridge-it-lane-c")
         .on_receive_notification(
             {
@@ -275,8 +275,7 @@ async fn wave6a_session_management_e2e() {
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .builder()
+    let outcome: Result<(), AcpError> = Client.v1()
         .name("bridge-it-wave6a")
         .on_receive_notification(
             {
@@ -465,8 +464,7 @@ async fn wave6b_modes_e2e() {
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .builder()
+    let outcome: Result<(), AcpError> = Client.v1()
         .name("bridge-it-wave6b")
         .on_receive_notification(
             {
@@ -711,8 +709,7 @@ async fn wave3_permission_loop_e2e() {
     let seen_asks = Arc::new(Mutex::new(Vec::new()));
     let sid_seen = Arc::new(Mutex::new(String::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .builder()
+    let outcome: Result<(), AcpError> = Client.v1()
         .name("bridge-it-wave3")
         .on_receive_request(
             {
@@ -908,8 +905,7 @@ async fn wave4_child_projection_e2e() {
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
     let sid_seen = Arc::new(Mutex::new(String::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .builder()
+    let outcome: Result<(), AcpError> = Client.v1()
         .name("bridge-it-wave4")
         // A child bash ask (fixture rule bash=ask) must not hang the turn:
         // auto-allow once. The ask→reply routing to the child sessionID is
@@ -943,7 +939,13 @@ async fn wave4_child_projection_e2e() {
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
                 let _init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(
+                                ClientCapabilities::new()
+                                    .subagents(acp::SubagentCapabilities::new()),
+                            ),
+                    )
                     .block_task()
                     .await?;
                 let ns = cx
@@ -1029,6 +1031,18 @@ async fn wave4_child_projection_e2e() {
         child_sid.starts_with("ses_"),
         "the meta carries a real child session id: {child_sid}"
     );
+    // Release 0.9.0: the parent also announces the child SESSION — the
+    // `subagent_update` Zed needs to create the thread behind the card.
+    let child_announce_idx = parent_updates
+        .iter()
+        .position(|n| {
+            matches!(
+                &n.update,
+                SessionUpdate::SubagentUpdate(u)
+                    if u.session_id.0.as_ref() == child_sid.as_str()
+            )
+        })
+        .expect("the child-session announce on the parent stream");
 
     // 2. Child events are addressed to the CHILD session (Zed routes them
     //    into the embedded subagent transcript) and use PLAIN tool ids.
@@ -1084,6 +1098,10 @@ async fn wave4_child_projection_e2e() {
     assert!(
         announce_idx < first_child_idx,
         "announce precedes any child traffic"
+    );
+    assert!(
+        child_announce_idx < first_child_idx,
+        "child-session announce precedes any child traffic"
     );
 
     eprintln!(
@@ -1149,8 +1167,7 @@ async fn run_image_read_turn(
          Then reply DONE with a one-sentence description of the image."
     );
 
-    let outcome: Result<(), AcpError> = Client
-        .builder()
+    let outcome: Result<(), AcpError> = Client.v1()
         .name("bridge-it-wave5")
         .on_receive_request(
             async move |req: acp::RequestPermissionRequest,
@@ -1401,8 +1418,7 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .builder()
+    let outcome: Result<(), AcpError> = Client.v1()
         .name("bridge-it-wave5_5")
         .on_receive_request(
             async move |req: acp::RequestPermissionRequest,

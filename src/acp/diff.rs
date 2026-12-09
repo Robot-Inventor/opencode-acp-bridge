@@ -29,7 +29,7 @@
 
 use std::path::PathBuf;
 
-use agent_client_protocol::schema::v1::{Diff, ToolCallContent};
+use agent_client_protocol::v1::schema::{Diff, ToolCallContent};
 use tracing::warn;
 
 use crate::dto::ToolMetadata;

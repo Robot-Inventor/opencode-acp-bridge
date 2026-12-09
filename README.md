@@ -162,12 +162,15 @@ All of these are off by default:
   `edit`/`write`/`apply_patch` → edit, `read` → read, `grep`/`glob` →
   search, `webfetch` → fetch, `task`/`subagent` → think), so Zed picks the
   right icon and layout per tool.
-- **Native subagent cards** — the parent's task call declares
-  `_meta.subagent_session_info` so Zed renders its own subagent card: child
-  events stream into the embedded transcript, tool boundaries aggregate onto
-  the task card, continuations re-slice, background children outliving the
-  parent turn stay visible, and the card is titled with the dispatch
-  description.
+- **Native subagent cards** — the parent announces the child with ACP v1
+  `subagent_update` (title, running/idle state) and its task call declares
+  `_meta.subagent_session_info`, so Zed creates the subagent thread behind
+  the card: clicking it opens the embedded transcript, child events stream
+  into it, tool boundaries aggregate onto the task card, continuations
+  re-slice, background children outliving the parent turn stay visible, and
+  the card is titled with the dispatch description. `session/load` replays
+  the child's history too. The announcement is capability-gated on the
+  client's `subagents` opt-in.
 - **Permissions routed to the editor** — asks surface as ACP
   `requestPermission`, including asks originating from subagent child
   sessions.
@@ -198,7 +201,7 @@ behavior verified against a real server:
 | Process model ([#40696](https://github.com/anomalyco/opencode/issues/40696), PR [#52075](https://github.com/anomalyco/opencode/pull/52075)) | private `opencode serve` per window — ~255 MB + ~8 s each, sessions invisible across windows | one shared server — ~10–20 MB bridge process, ms-scale startup, sessions shared |
 | Diff blocks for file edits ([#52636](https://github.com/anomalyco/opencode/issues/52636)) | only from the `edit` tool's inputs; `write` / `apply_patch` / plugin tools produce none | result-metadata driven, covers every edit path incl. plugin tools |
 | Subagent permission asks ([#48232](https://github.com/anomalyco/opencode/issues/48232)) | replies hang — they never reach the child session that asked | routed to the asking session (the client request targets the CHILD session in native subagent mode), round-trip verified |
-| Subagent (child) sessions | namespaced tool projections into the parent stream (`${child.id}:` cards, official #48232 fallback) | Zed's native subagent cards — `_meta.subagent_session_info` pairing, child-session streaming, embedded transcript slices |
+| Subagent (child) sessions | namespaced tool projections into the parent stream (`${child.id}:` cards, official #48232 fallback) | Zed's native subagent cards — v1 `subagent_update` announcement + `_meta.subagent_session_info` pairing, child-session streaming/replay, embedded transcript slices |
 | Session & mode surface | `session/list` / `resume` / `delete` / `fork`, `set_mode`, command pushes (present in source) | full parity, plus `current_mode_update` on remote switches and `session/close` (bridge-local; official has no close surface) |
 
 Not mappable on either side: todo/plan outlines

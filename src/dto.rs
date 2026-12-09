@@ -670,6 +670,19 @@ pub enum ToolState {
     },
 }
 
+impl ToolState {
+    /// Parsed input of a call that has one (every state except a streaming
+    /// raw-JSON input).
+    pub fn input(&self) -> Option<&Value> {
+        match self {
+            Self::Streaming { .. } => None,
+            Self::Running { input, .. }
+            | Self::Completed { input, .. }
+            | Self::Error { input, .. } => Some(input),
+        }
+    }
+}
+
 /// Tool result content block. `"type":"text"` is the only kind observed;
 /// others fall into `Unknown`.
 #[derive(Debug, Clone, Deserialize)]

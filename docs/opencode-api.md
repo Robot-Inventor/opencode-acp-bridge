@@ -789,20 +789,31 @@ The tracker lives on the parent's `SessionEntry` (shared, mutex-serialized):
 
 ### Live child streaming
 
-Child events map through the SAME `MappingState` machinery but are addressed
-to the CHILD's session id with PLAIN tool ids (no `${child}:` namespace):
-inbox user item → `user_message_chunk`; text/reasoning deltas → chunks (per
-assistant message id); tool events → declaration-before-update; usage →
-`usage_update`. `permission.asked` from a child is forwarded as an ACP
-request addressed to the CHILD session (Zed loaded it via the card), plain
-ids/titles, reply routed to the ask's own session id.
+A spawner call is announced in two layers, both on the PARENT session and
+both BEFORE any child traffic: (1) ACP v1 `subagent_update` naming the child
+session, its title and running/idle state — the update Zed uses to create the
+child thread behind the card; it is sent only when the client advertised
+`clientCapabilities.subagents`; (2) `tool_call_update` carrying
+`_meta.subagent_session_info` with the open slice, which turns the parent's
+task call into the card. A client without the `subagents` capability gets
+only (2), the legacy behavior.
+
+Child events then map through the SAME `MappingState` machinery but are
+addressed to the CHILD's session id with PLAIN tool ids (no `${child}:`
+namespace): inbox user item → `user_message_chunk`; text/reasoning deltas →
+chunks (per assistant message id); tool events → declaration-before-update;
+usage → `usage_update`. `permission.asked` from a child is forwarded as an
+ACP request addressed to the CHILD session (Zed loaded it via the card),
+plain ids/titles, reply routed to the ask's own session id.
 
 Transcript slice indices (Zed's `message_start_index` / `message_end_index`):
 entries = 1 per user message, 1 per distinct assistant message id, 1 per
 distinct tool call id, counted persistently across turns. The announce opens
 the slice at the current count (0 fresh / accumulated for a continuation);
-the spawner's terminal `tool_call_update` closes it (`message_end_index` =
-the count then, inclusive) and carries the final output as content. Tool
+the spawner's terminal `tool_call_update` closes it with
+`message_end_index = entry_count.saturating_sub(1)` (Zed's inclusive
+last-entry convention) and carries the final output as content. The spawner's
+terminal event also sends an idle `subagent_update` (end_turn / error). Tool
 boundaries (`input.started` name, `called` name+first-string-arg) aggregate
 as title-prefixed content lines on the parent card, kept to the trailing 6,
 throttled at call boundaries only.
@@ -815,7 +826,9 @@ turn → drop (the turn loop owns the child); otherwise → project to the
 child's own id (live child streaming after Zed loaded the child; background
 subagents outliving the parent turn stay visible — the exact v0.5.0 gap) +
 drive the parent's task card while the spawner call is still declared. Remote
-(TUI) turns announce/pair/close exactly like local ones.
+(TUI) turns announce/pair/close exactly like local ones, including the
+capability-gated `subagent_update` announcement and the idle state on the
+spawner's terminal.
 
 ### User-message attachments (`@`-files, Release 0.7.2)
 
@@ -835,18 +848,28 @@ Files without a usable uri are skipped.
 
 ### Replay (`session/load` of a parent)
 
-The parent's replay keeps parent content only (task call + its result — the
-child thread is NOT inlined). The replayed spawner declaration + terminal
-update carry `_meta.subagent_session_info` so Zed's view-creation scan
-discovers and loads the children: children discovered via
-`GET /api/session?parentID=<parent>`, ordered by creation time and zipped
-with the parent's spawner calls in chronological order — ONLY when the counts
-match (ambiguous pairings — e.g. prior-turn continuations with n children ≠ m
-calls — attach nothing rather than a wrong meta). `message_end_index` = the
-child's total entry count from its own history (Zed caps the embedded
-display to the trailing 8). Loading a CHILD id uses the existing generic
-load path (child history replays as child-id notifications — correct by
-construction).
+The parent's replay keeps parent content in the parent stream (task call +
+its result); child content is NOT inlined. Children are discovered via
+`GET /api/session?parentID=<parent>` and ordered by creation time.
+
+Pairing: a spawner call whose persisted input carries `sessionID` is a
+continuation and pairs directly with that existing child (an unresolvable
+target is skipped, not counted as a creating call). The non-continuation
+(creating) calls pair, in chronological order, with the NEWEST children in
+creation order when continuation evidence proves older creating calls were
+dropped by compaction; all children when the counts already match. A count
+mismatch without continuation evidence stays ambiguous and attaches no meta
+rather than a wrong one. Every paired call's replayed declaration and
+terminal update carries `_meta.subagent_session_info`.
+
+When the client advertised `subagents`, each paired child is announced with
+`subagent_update` on the parent BEFORE any child traffic, and the child's
+history is replayed as child-id notifications after the parent transcript.
+Each child history is fetched once on load and serves both
+`message_end_index` (= `entry_count.saturating_sub(1)`, Zed's inclusive
+last-entry convention) and the replay. A child-history fetch failure leaves
+the announced child empty rather than failing the load. Loading a CHILD id
+uses the existing generic load path.
 
 ## Turn-scoped staging (--zed-git-add, Release 0.8.0)
 

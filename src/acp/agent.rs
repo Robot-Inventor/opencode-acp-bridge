@@ -23,9 +23,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::v1 as acp;
-use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Error as AcpError,
-    Responder, on_receive_notification, on_receive_request};
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error as AcpError,
+    on_receive_notification, on_receive_request};
 use futures_util::{Stream, StreamExt};
 
 use crate::dto;
@@ -314,6 +315,22 @@ pub struct AgentService {
     /// `elicitation/create`; without it every form is cancelled (the asker
     /// would otherwise hang forever — opencode forms have no TTL).
     form_elicitation_supported: AtomicBool,
+    /// Release 0.9.0: whether the client declared the ACP v1 `subagents`
+    /// capability (`clientCapabilities.subagents` non-null) in its initialize
+    /// request. Gates `subagent_update` announcements — clients without it
+    /// keep the legacy `_meta.subagent_session_info` card only.
+    subagent_supported: AtomicBool,
+}
+
+/// Release 0.9.0: one child session discovered for `session/load` — its
+/// history is fetched once and reused for the slice count and the replay.
+struct DiscoveredChild {
+    session_id: String,
+    title: String,
+    records: Vec<dto::MessageRecord>,
+    /// One meta per paired spawner call (continuations map several calls to
+    /// the same child).
+    metas: Vec<replay::ReplayChildMeta>,
 }
 
 struct SessionEntry {
@@ -370,7 +387,8 @@ struct SessionEntry {
     /// Release 0.6.0: the subagent tracker of this (parent) session — pairs
     /// the session's spawner tool calls (`task`/`subagent`) with their child
     /// sessions and holds the persistent per-child state (entry counts,
-    /// card lines, pending buffers). Shared between the turn loop and the
+    /// card lines, pending buffers). Entry counts feed the
+    /// `message_end_index = count - 1` slice. Shared between the turn loop and the
     /// background listener; serialized by the mutex.
     subagents: Mutex<updates::SubagentTracker>,
     /// Release 0.7.0: parent session id — present only when this session
@@ -432,6 +450,7 @@ impl AgentService {
             shell_terminal: false,
             config_options_supported: AtomicBool::new(false),
             form_elicitation_supported: AtomicBool::new(false),
+            subagent_supported: AtomicBool::new(false),
         }
     }
 
@@ -578,7 +597,7 @@ impl AgentService {
         self: Arc<Self>,
         transport: impl ConnectTo<Agent> + 'static,
     ) -> Result<(), AcpError> {
-        Agent.builder()
+        Agent.v1()
             .name("opencode")
             // ---------- initialize ----------
             .on_receive_request(
@@ -810,6 +829,12 @@ impl AgentService {
             form_elicitation_supported,
             "initialize: elicitation capability"
         );
+        // Release 0.9.0: the ACP v1 subagent-session opt-in. An agent MUST
+        // NOT send `subagent_update` unless the client advertised it.
+        let subagent_supported = req.client_capabilities.subagents.is_some();
+        self.subagent_supported
+            .store(subagent_supported, Ordering::SeqCst);
+        tracing::debug!(subagent_supported, "initialize: subagents capability");
         let info = acp::Implementation::new(
             "opencode-acp-bridge",
             concat!("opencode ", env!("CARGO_PKG_VERSION")),
@@ -1538,10 +1563,28 @@ impl AgentService {
         };
         // Release 0.6.0: discover the session's children (subagents) and
         // match them to the replayed spawner calls — the replayed task call
-        // declarations then carry `_meta.subagent_session_info` so Zed's
-        // view-creation scan loads the children. Best-effort: a failure or
-        // an ambiguous match degrades to parent-only replay.
-        let child_metas = self.discover_child_metas(&req.session_id.0, &records).await;
+        // declarations then carry `_meta.subagent_session_info`. Release
+        // 0.9.0 also announces each child session with `subagent_update` and
+        // replays its history, so the card can be opened. Best-effort: a
+        // failure or an ambiguous match degrades to parent-only replay.
+        let children = self.discover_children(&req.session_id.0, &records).await;
+        let child_metas: Vec<replay::ReplayChildMeta> = children
+            .iter()
+            .flat_map(|child| child.metas.iter().cloned())
+            .collect();
+        // Release 0.9.0: announce each child session before any of its
+        // traffic. Zed creates the child thread from `subagent_update`; the
+        // legacy task-card meta alone leaves it unopenable. Announces go on
+        // the PARENT stream; the child's own history follows below.
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            let cwd = req.cwd.to_string_lossy();
+            for child in &children {
+                cx.send_notification(acp::SessionNotification::new(
+                    req.session_id.clone(),
+                    updates::subagent_announce(&child.session_id, &child.title, &cwd, false),
+                ))?;
+            }
+        }
         for update in replay::replay_updates(
             &records,
             self.no_aft,
@@ -1553,6 +1596,28 @@ impl AgentService {
                 req.session_id.clone(),
                 update,
             ))?;
+        }
+        // Release 0.9.0: after the parent transcript (which declares the
+        // spawner cards), replay each child's own history addressed to the
+        // child session id. The records were fetched once during discovery;
+        // a failed fetch leaves the announced child empty rather than
+        // failing the load.
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            for child in &children {
+                let child_session = acp::SessionId::from(child.session_id.clone());
+                for update in replay::replay_updates(
+                    &child.records,
+                    self.no_aft,
+                    &[],
+                    self.show_synthetic,
+                    Some(req.cwd.to_string_lossy().as_ref()),
+                ) {
+                    cx.send_notification(acp::SessionNotification::new(
+                        child_session.clone(),
+                        update,
+                    ))?;
+                }
+            }
         }
         // Wave 6b: current mode = the last assistant message's agent
         // (wire fact: assistant messages carry `agent`); no assistant
@@ -2415,6 +2480,15 @@ impl AgentService {
                 .await?;
             }
             let completion_meta = tracker_outcome.complete;
+            if let Some((_, child_id, _)) = &completion_meta
+                && self.subagent_supported.load(Ordering::SeqCst)
+            {
+                let succeeded = matches!(&event, dto::SessionEvent::ToolSuccess(_));
+                cx.send_notification(acp::SessionNotification::new(
+                    req.session_id.clone(),
+                    updates::subagent_idle(child_id, succeeded),
+                ))?;
+            }
 
             // ---------- child events: native child-id addressing ----------
             // Child events project as `session/update` notifications
@@ -2554,7 +2628,7 @@ impl AgentService {
                         );
                     }
                     let updates = if completion_meta.is_some() {
-                        updates::to_updates_annotated(&event, &mut state, completion_meta.as_ref().map(|(_, m)| m))
+                        updates::to_updates_annotated(&event, &mut state, completion_meta.as_ref().map(|(_, _, m)| m))
                     } else {
                         updates::to_updates(&event, &mut state)
                     };
@@ -2592,8 +2666,10 @@ impl AgentService {
     /// task card (`tool_call_update` carrying `_meta.subagent_session_info`
     /// with the open slice) — BEFORE any child traffic — then flush the
     /// child's pending events in order (events buffered while the pairing
-    /// was unresolved). Never re-announced by the tracker when the values
-    /// are unchanged.
+    /// was unresolved). Release 0.9.0 additionally announces the CHILD
+    /// SESSION with `subagent_update` (capability-gated) so Zed creates the
+    /// thread behind the card. Never re-announced by the tracker when the
+    /// values are unchanged.
     async fn announce_subagent(
         self: &Arc<Self>,
         child_id: &str,
@@ -2631,6 +2707,22 @@ impl AgentService {
                     decl,
                 ))?;
             }
+        }
+        // Release 0.9.0: announce the CHILD SESSION itself on the parent
+        // stream before the task-card meta and before any child traffic.
+        // Zed creates its subagent thread from this update; the legacy card
+        // meta alone renders a card with no thread behind it, so the card
+        // cannot be opened.
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            let title = entry
+                .subagents
+                .lock()
+                .expect("subagents lock")
+                .child_display_title(child_id);
+            cx.send_notification(acp::SessionNotification::new(
+                req.session_id.clone(),
+                updates::subagent_announce(child_id, &title, &entry.cwd, true),
+            ))?;
         }
         let update = acp::ToolCallUpdate::new(
             call_id.to_string(),
@@ -3151,21 +3243,20 @@ impl AgentService {
     }
 
     /// Release 0.6.0: discover the CHILDREN of a loaded parent session and
-    /// match them to the parent's replayed spawner tool calls. Returns the
-    /// [`replay::ReplayChildMeta`] list (empty = no confident pairing).
+    /// match them to the parent's replayed spawner tool calls. Returns one
+    /// entry per child, with every call that addressed it (a continuation
+    /// call maps back to an existing child) and the child's history fetched
+    /// ONCE for both the slice count and the replay.
     ///
-    /// Pairing rule (confident-only): children sorted by creation time zip
-    /// with the parent's spawner calls in chronological order — exactly
-    /// when their counts match (the live path's FIFO pairing produces the
-    /// same order). Ambiguous cases (n children ≠ m spawner calls, e.g.
-    /// previous-turn continuations) pair nothing rather than attach a wrong
-    /// meta. Each child's `message_end_index` is its total transcript entry
-    /// count (Zed caps the embedded display to the trailing 8).
-    async fn discover_child_metas(
+    /// Pairing rule: a call whose persisted input carries `sessionID` is a
+    /// continuation — it pairs directly with that child. The remaining
+    /// spawner calls zip with the remaining children in creation order
+    /// (confident-only: unequal counts pair none of the remaining calls).
+    async fn discover_children(
         self: &Arc<Self>,
         parent_id: &str,
         records: &[dto::MessageRecord],
-    ) -> Vec<replay::ReplayChildMeta> {
+    ) -> Vec<DiscoveredChild> {
         let Ok(mut children) = self.backend.list_children(parent_id).await else {
             tracing::debug!(parent = %parent_id, "replay: children discovery unavailable/failed — parent-only replay");
             return Vec::new();
@@ -3174,26 +3265,34 @@ impl AgentService {
             return Vec::new();
         }
         // The parent's spawner calls in chronological order (records are
-        // newest-first).
-        let calls: Vec<String> = records
+        // newest-first), each with its continuation target, if any.
+        let calls: Vec<(String, Option<String>)> = records
             .iter()
             .rev()
             .filter(|r| r.kind == "assistant")
             .flat_map(|r| r.content.iter().flatten())
             .filter_map(|p| match p {
-                dto::Part::Tool { id, name, .. } if updates::is_spawner_name(name) => {
-                    Some(id.clone())
+                // Only an executed call can have created a child. A failed
+                // (Error) or streaming spawner must not consume a child slot
+                // in the pairing below.
+                dto::Part::Tool { id, name, state, .. }
+                    if updates::is_spawner_name(name)
+                        && matches!(
+                            state,
+                            dto::ToolState::Running { .. } | dto::ToolState::Completed { .. }
+                        ) =>
+                {
+                    let continuation = state
+                        .input()
+                        .and_then(|input| input.get("sessionID"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    Some((id.clone(), continuation))
                 }
                 _ => None,
             })
             .collect();
-        if calls.is_empty() || calls.len() != children.len() {
-            tracing::warn!(
-                parent = %parent_id,
-                children = children.len(),
-                calls = calls.len(),
-                "replay: ambiguous child pairing (counts differ) — no subagent meta attached"
-            );
+        if calls.is_empty() {
             return Vec::new();
         }
         // Children by creation time (the wire `time.created` epoch ms).
@@ -3204,33 +3303,98 @@ impl AgentService {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
         });
-        let mut metas = Vec::new();
-        for (call_id, child) in calls.into_iter().zip(children) {
-            // The child's total transcript entry count = its history
-            // (user messages + assistant messages + tool parts).
-            let entries = match self.backend.messages(&child.id).await {
-                Ok(child_records) => updates::count_entry_records(&child_records),
+        let by_id: HashMap<String, usize> = children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| (child.id.clone(), index))
+            .collect();
+        let mut pairs = Vec::new();
+        let mut fresh_calls = Vec::new();
+        for (call_id, continuation) in calls {
+            match continuation {
+                Some(id) => match by_id.get(&id).copied() {
+                    Some(index) => pairs.push((call_id, index)),
+                    // A continuation to an archived/deleted child is not a
+                    // creating call — skip it rather than shifting the
+                    // fresh-call/child pairing.
+                    None => tracing::warn!(
+                        parent = %parent_id,
+                        call = %call_id,
+                        child = %id,
+                        "replay: continuation child not in the child list — call skipped"
+                    ),
+                },
+                None => fresh_calls.push(call_id),
+            }
+        }
+        // Each child has exactly ONE creating call; continuation calls map
+        // to the same child in addition to it. Compaction can drop an older
+        // creating call while its continuation survives: with continuation
+        // evidence on hand, the surviving creating calls pair with the
+        // NEWEST children. Without it, a count mismatch stays ambiguous.
+        let dropped = children.len().saturating_sub(fresh_calls.len());
+        let proven_drop = pairs.iter().any(|(_, index)| *index < dropped);
+        let first_fresh = if fresh_calls.len() == children.len() {
+            0
+        } else if proven_drop && fresh_calls.len() < children.len() {
+            dropped
+        } else {
+            tracing::warn!(
+                parent = %parent_id,
+                fresh_calls = fresh_calls.len(),
+                children = children.len(),
+                "replay: ambiguous child pairing for non-continuation calls — no meta attached to them"
+            );
+            children.len()
+        };
+        pairs.extend(fresh_calls.into_iter().zip(first_fresh..children.len()));
+        let mut calls_by_child: Vec<Vec<String>> = vec![Vec::new(); children.len()];
+        for (call_id, index) in pairs {
+            calls_by_child[index].push(call_id);
+        }
+        let mut discovered = Vec::new();
+        for (index, child) in children.into_iter().enumerate() {
+            if calls_by_child[index].is_empty() {
+                continue;
+            }
+            let records = match self.backend.messages(&child.id).await {
+                Ok(records) => records,
                 Err(e) => {
                     tracing::warn!(
                         child = %child.id,
                         error = %e,
-                        "replay: child history fetch failed — pairing without entries"
+                        "replay: child history fetch failed — announcement without history"
                     );
-                    0
+                    Vec::new()
                 }
             };
-            metas.push(replay::ReplayChildMeta {
-                call_id,
+            let entries = updates::count_entry_records(&records);
+            let title = child
+                .title
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Subagent".to_string());
+            let metas = calls_by_child[index]
+                .iter()
+                .map(|call_id| replay::ReplayChildMeta {
+                    call_id: call_id.clone(),
+                    session_id: child.id.clone(),
+                    entries,
+                })
+                .collect();
+            discovered.push(DiscoveredChild {
                 session_id: child.id,
-                entries,
+                title,
+                records,
+                metas,
             });
         }
         tracing::info!(
             parent = %parent_id,
-            matched = metas.len(),
+            children = discovered.len(),
             "replay: child sessions paired with their task calls"
         );
-        metas
+        discovered
     }
 
     /// Wave 6a: initial `available_commands_update` push (full-replacement
@@ -3705,9 +3869,15 @@ impl AgentService {
                         updates::track_event(&mut tracker, event, parent_id)
                     };
                     if let Some((child_id, call_id, meta)) = outcome.announce {
-                        if self
-                            .background_announce(&parent_sid, &call_id, meta, projectors, cx)
-                        {
+                        if self.background_announce(
+                            &parent_sid,
+                            &parent_entry,
+                            &child_id,
+                            &call_id,
+                            meta,
+                            projectors,
+                            cx,
+                        ) {
                             let pending = {
                                 let mut tracker =
                                     parent_entry.subagents.lock().expect("subagents lock");
@@ -3813,9 +3983,15 @@ impl AgentService {
             updates::track_event(&mut tracker, event, session_id.0.as_ref())
         };
         if let Some((child_id, call_id, meta)) = tracker_outcome.announce {
-            if self
-                .background_announce(&session_id, &call_id, meta, projectors, cx)
-            {
+            if self.background_announce(
+                &session_id,
+                &entry,
+                &child_id,
+                &call_id,
+                meta,
+                projectors,
+                cx,
+            ) {
                 let pending = {
                     let mut tracker = entry.subagents.lock().expect("subagents lock");
                     tracker
@@ -3834,6 +4010,20 @@ impl AgentService {
             }
         }
         let completion_meta = tracker_outcome.complete;
+        if let Some((_, child_id, _)) = &completion_meta
+            && self.subagent_supported.load(Ordering::SeqCst)
+        {
+            let succeeded = matches!(event, dto::SessionEvent::ToolSuccess(_));
+            if cx
+                .send_notification(acp::SessionNotification::new(
+                    session_id.clone(),
+                    updates::subagent_idle(child_id, succeeded),
+                ))
+                .is_err()
+            {
+                return false;
+            }
+        }
 
         // The remote frontend's user message → `user_message_chunk` (the
         // ACP client authored its own prompt, but a REMOTE prompt's text is
@@ -3979,7 +4169,7 @@ impl AgentService {
             state.context_limit = *entry.context_limit.lock().expect("context_limit lock");
         }
         let updates = if completion_meta.is_some() {
-            updates::to_updates_annotated(event, state, completion_meta.as_ref().map(|(_, m)| m))
+            updates::to_updates_annotated(event, state, completion_meta.as_ref().map(|(_, _, m)| m))
         } else {
             updates::to_updates(event, state)
         };
@@ -4110,24 +4300,30 @@ impl AgentService {
     /// stream (background path). The task call is declared first when the
     /// pairing landed before the input stream ended (Release 0.7.1 —
     /// synthetic orderings; the real wire delivers the input first) so the
-    /// update never targets an unknown card. Returns `false` when the
-    /// client is gone.
+    /// update never targets an unknown card. Release 0.9.0 also announces
+    /// the child session (`subagent_update`) before the card meta. Returns
+    /// `false` when the client is gone.
     fn background_announce(
         &self,
         parent_sid: &acp::SessionId,
+        entry: &SessionEntry,
+        child_id: &str,
         call_id: &str,
         meta: serde_json::Map<String, serde_json::Value>,
         projectors: &mut HashMap<acp::SessionId, updates::MappingState>,
         cx: &ConnectionTo<Client>,
     ) -> bool {
-        let Some(state) = projectors.get_mut(parent_sid) else {
-            tracing::warn!(
-                session = %parent_sid,
-                call = %call_id,
-                "subagent announce skipped: parent session has no projector"
-            );
-            return true;
-        };
+        // The parent may not have a projector yet when the listener joins
+        // mid-turn. Create it here — returning early would flush child
+        // traffic without the announcement Zed needs to open the card.
+        let state = projectors
+            .entry(parent_sid.clone())
+            .or_insert_with(|| {
+                updates::MappingState::new()
+                    .with_no_aft(self.no_aft)
+                    .with_cwd(entry.cwd.clone())
+                    .with_shell_terminal(self.shell_terminal)
+            });
         // Release 0.7.1: with the spawner declaration deferred to
         // `tool.input.ended`, a pairing landing before the input stream ends
         // (created before ended/called — synthetic orderings; the real wire
@@ -4155,6 +4351,22 @@ impl AgentService {
                 {
                     return false;
                 }
+            }
+        }
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            let title = entry
+                .subagents
+                .lock()
+                .expect("subagents lock")
+                .child_display_title(child_id);
+            if cx
+                .send_notification(acp::SessionNotification::new(
+                    parent_sid.clone(),
+                    updates::subagent_announce(child_id, &title, &entry.cwd, true),
+                ))
+                .is_err()
+            {
+                return false;
             }
         }
         let update = acp::ToolCallUpdate::new(
@@ -4691,7 +4903,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use agent_client_protocol::schema::ProtocolVersion;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
         InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
         SessionConfigOptionsCapabilities, SessionNotification, TextContent,
@@ -5541,7 +5753,7 @@ mod tests {
         });
         let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_notification(
                 {
@@ -5643,7 +5855,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -5729,7 +5941,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -5819,7 +6031,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -5912,7 +6124,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -5981,7 +6193,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -6041,7 +6253,7 @@ mod tests {
         });
         let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_notification(
                 {
@@ -6117,7 +6329,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, async move |cx| {
                 let _ = cx
@@ -6218,8 +6430,7 @@ mod tests {
         let run = {
             let prompts = Arc::clone(&prompts);
             let stops = Arc::clone(&stops);
-            Client
-                .builder()
+            Client.v1()
                 .name("acp-test-client")
                 .connect_with(client_side, async move |cx| {
                     let _ = cx
@@ -6306,7 +6517,7 @@ mod tests {
         });
 
         let interrupt_seen = backend.install_interrupt_seen();
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -6374,7 +6585,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -6440,7 +6651,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -6501,7 +6712,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -6560,7 +6771,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, async move |cx| {
                 let _ = cx
@@ -6572,7 +6783,7 @@ mod tests {
                     .block_task()
                     .await
                     .expect_err("relative cwd must be rejected");
-                assert_eq!(resp.code, agent_client_protocol::ErrorCode::InvalidParams);
+                assert_eq!(resp.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
                 Ok(())
             })
             .await;
@@ -6631,7 +6842,7 @@ mod tests {
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let reply_seen = backend.install_permission_seen();
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -6781,7 +6992,7 @@ mod tests {
         ])));
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -6862,7 +7073,7 @@ mod tests {
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::new()));
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -6935,7 +7146,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -6978,7 +7189,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -7008,7 +7219,7 @@ mod tests {
                         .expect_err("provider.auth must fail the request");
                     assert_eq!(
                         resp.code,
-                        agent_client_protocol::ErrorCode::AuthRequired,
+                        agent_client_protocol::ErrorCode::AUTH_REQUIRED,
                         "official authRequired code -32000"
                     );
                     assert_eq!(
@@ -7034,7 +7245,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
@@ -7868,8 +8079,15 @@ mod tests {
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, _collected, cx| async move {
+            // Release 0.9.0: current Zed advertises the v1 subagent
+            // capability, so the bridge must announce the child session.
             let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new()
+                            .subagents(acp::SubagentCapabilities::new()),
+                    ),
+                )
                 .block_task()
                 .await?;
             let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
@@ -8019,6 +8237,45 @@ mod tests {
             .position(|n| n.session_id.0.as_ref() == "ses_child_1")
             .expect("child-addressed notifications exist");
         assert!(announce_idx < first_child_idx, "announce precedes any child traffic");
+        // 1b. Release 0.9.0: the CHILD SESSION announcement — the update Zed
+        //     needs to create the subagent thread behind the card. It must
+        //     precede both the card meta and any child traffic, else the card
+        //     renders without a thread and cannot be opened.
+        let child_announce_idx = notifications
+            .iter()
+            .position(|n| {
+                n.session_id.0.as_ref() == "ses_mock_1"
+                    && matches!(
+                        &n.update,
+                        acp::SessionUpdate::SubagentUpdate(u)
+                            if u.session_id.0.as_ref() == "ses_child_1"
+                    )
+            })
+            .expect("subagent_update announcement on the parent session");
+        assert!(
+            child_announce_idx < announce_idx,
+            "child-session announce precedes the task-card meta"
+        );
+        assert!(
+            child_announce_idx < first_child_idx,
+            "child-session announce precedes any child traffic"
+        );
+        let acp::SessionUpdate::SubagentUpdate(child_announce) =
+            &notifications[child_announce_idx].update
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            &child_announce.title,
+            agent_client_protocol::schema::MaybeUndefined::Value(title)
+                if title == "List the repo"
+        ));
+        assert!(matches!(
+            child_announce.state,
+            agent_client_protocol::schema::MaybeUndefined::Value(
+                acp::StateUpdate::Running(_)
+            )
+        ));
         let acp::SessionUpdate::ToolCallUpdate(announce) = &notifications[announce_idx].update
         else {
             unreachable!()
@@ -8100,12 +8357,31 @@ mod tests {
             .unwrap();
         assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
         assert_eq!(info["message_start_index"], serde_json::json!(0));
-        assert_eq!(info["message_end_index"], serde_json::json!(2));
+        assert_eq!(info["message_end_index"], serde_json::json!(1));
         // The final output rides the same update.
         assert!(matches!(
             &cu.fields.content,
             Some(c) if c.iter().any(|b| matches!(b, acp::ToolCallContent::Content(block) if matches!(&block.content, acp::ContentBlock::Text(t) if t.text == "found it")))
         ));
+        // Release 0.9.0: the child's idle snapshot rides a parent
+        // `subagent_update`, so the card settles on a completed indicator.
+        assert!(notifications.iter().any(|n| {
+            n.session_id.0.as_ref() == "ses_mock_1"
+                && matches!(
+                    &n.update,
+                    acp::SessionUpdate::SubagentUpdate(u)
+                        if u.session_id.0.as_ref() == "ses_child_1"
+                            && matches!(
+                                &u.state,
+                                agent_client_protocol::schema::MaybeUndefined::Value(
+                                    acp::StateUpdate::Idle(idle)
+                                ) if matches!(
+                                    idle.stop_reason,
+                                    Some(acp::IdleStopReason::EndTurn)
+                                )
+                            )
+                )
+        }));
     }
 
     /// Continuation: the spawner call's input carries `sessionID` — paired
@@ -8289,7 +8565,15 @@ mod tests {
         };
         let info = cu.meta.as_ref().unwrap()["subagent_session_info"].as_object().unwrap();
         assert_eq!(info["message_start_index"], serde_json::json!(2));
-        assert_eq!(info["message_end_index"], serde_json::json!(4));
+        assert_eq!(info["message_end_index"], serde_json::json!(3));
+        // Release 0.9.0: this client did NOT advertise `subagents`, so no
+        // `subagent_update` may be sent (ACP v1 requires the opt-in).
+        assert!(
+            notifications
+                .iter()
+                .all(|n| !matches!(&n.update, acp::SessionUpdate::SubagentUpdate(_))),
+            "subagent_update is capability-gated"
+        );
     }
 
     #[tokio::test]
@@ -8304,7 +8588,7 @@ mod tests {
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let reply_seen = backend.install_permission_seen();
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -8468,7 +8752,12 @@ mod tests {
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |_backend, _collected, cx| async move {
             let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new()
+                            .subagents(acp::SubagentCapabilities::new()),
+                    ),
+                )
                 .block_task()
                 .await?;
             let resp = cx
@@ -8487,8 +8776,8 @@ mod tests {
             "children discovered via the parentID-filtered list"
         );
         let notifications = collected.lock().expect("collected lock");
-        // The spawner declaration carries the meta (closed slice: 0..3 =
-        // user + assistant + tool = the child's entry count).
+        // The spawner declaration carries the meta (closed slice: 0..2 =
+        // user + assistant + tool, with end = count - 1).
         let n = notifications
             .iter()
             .find(|n| matches!(
@@ -8504,7 +8793,7 @@ mod tests {
             .unwrap();
         assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
         assert_eq!(info["message_start_index"], serde_json::json!(0));
-        assert_eq!(info["message_end_index"], serde_json::json!(3));
+        assert_eq!(info["message_end_index"], serde_json::json!(2));
         // The terminal update carries it too.
         let n = notifications
             .iter()
@@ -8519,11 +8808,239 @@ mod tests {
         let info = u.meta.as_ref().unwrap()["subagent_session_info"]
             .as_object()
             .unwrap();
-        assert_eq!(info["message_end_index"], serde_json::json!(3));
+        assert_eq!(info["message_end_index"], serde_json::json!(2));
+
+        // Release 0.9.0: the replayed child is announced on the parent
+        // stream (title from the child session record) BEFORE its own
+        // replayed transcript is addressed to the child session.
+        let child_announce_idx = notifications
+            .iter()
+            .position(|n| {
+                n.session_id.0.as_ref() == "ses_mock_1"
+                    && matches!(
+                        &n.update,
+                        acp::SessionUpdate::SubagentUpdate(u)
+                            if u.session_id.0.as_ref() == "ses_child_1"
+                                && matches!(
+                                    &u.title,
+                                    agent_client_protocol::schema::MaybeUndefined::Value(title)
+                                        if title == "Explore"
+                                )
+                    )
+            })
+            .expect("replayed child announced on the parent stream");
+        let acp::SessionUpdate::SubagentUpdate(replayed) =
+            &notifications[child_announce_idx].update
+        else {
+            unreachable!()
+        };
+        assert!(
+            matches!(
+                replayed.state,
+                agent_client_protocol::schema::MaybeUndefined::Undefined
+            ),
+            "history replay must not fabricate a current child state"
+        );
+        let first_child_idx = notifications
+            .iter()
+            .position(|n| n.session_id.0.as_ref() == "ses_child_1")
+            .expect("child transcript replayed under its own session id");
+        assert!(
+            child_announce_idx < first_child_idx,
+            "announcement precedes child traffic on replay"
+        );
+    }
+    /// pairing only).
+    /// Release 0.9.0: a continuation call carries `sessionID` in its
+    /// persisted input. On load it must pair with the EXISTING child instead
+    /// of making the call/child counts differ and dropping every meta.
+    #[tokio::test]
+    async fn load_replay_pairs_continuation_calls_to_existing_child() {
+        let backend = MockBackend::new();
+        let spawner = |call_id: &str, input: serde_json::Value| dto::MessageRecord {
+            kind: "assistant".into(),
+            id: format!("msg_{call_id}"),
+            files: None,
+            text: None,
+            agent: Some("orchestrator".into()),
+            model: None,
+            content: Some(vec![dto::Part::Tool {
+                id: call_id.into(),
+                name: "subagent".into(),
+                executed: Some(true),
+                state: dto::ToolState::Completed {
+                    input,
+                    content: None,
+                    metadata: None,
+                },
+                time: None,
+            }]),
+            finish: Some("tool-calls".into()),
+            rawFinish: None,
+            cost: None,
+            tokens: None,
+            time: None,
+        };
+        // Newest-first: a continuation to the OLDEST child, the surviving
+        // spawn for the NEWEST child (the middle child's creating call was
+        // compacted away), a failed spawn, a user msg.
+        backend.set_messages(vec![
+            spawner(
+                "call_task_2",
+                serde_json::json!({
+                    "agent": "explorer",
+                    "prompt": "continue",
+                    "sessionID": "ses_child_1"
+                }),
+            ),
+            spawner(
+                "call_task_1",
+                serde_json::json!({ "agent": "explorer", "description": "Worker" }),
+            ),
+            // A failed spawn must not consume a child slot.
+            dto::MessageRecord {
+                kind: "assistant".into(),
+                id: "msg_failed".into(),
+                files: None,
+                text: None,
+                agent: Some("orchestrator".into()),
+                model: None,
+                content: Some(vec![dto::Part::Tool {
+                    id: "call_task_failed".into(),
+                    name: "subagent".into(),
+                    executed: Some(true),
+                    state: dto::ToolState::Error {
+                        input: serde_json::json!({ "agent": "explorer" }),
+                        error: dto::StructuredError {
+                            kind: Some("tool.execution".into()),
+                            message: Some("spawn failed".into()),
+                        },
+                        content: None,
+                        metadata: None,
+                    },
+                    time: None,
+                }]),
+                finish: Some("tool-calls".into()),
+                rawFinish: None,
+                cost: None,
+                tokens: None,
+                time: None,
+            },
+            dto::MessageRecord {
+                kind: "user".into(),
+                id: "msg_u".into(),
+                files: None,
+                text: Some("use the subagent".into()),
+                agent: None,
+                model: None,
+                content: None,
+                finish: None,
+                rawFinish: None,
+                cost: None,
+                tokens: None,
+                time: None,
+            },
+        ]);
+        let child = |id: &str, title: &str, created: u64| dto::SessionInfo {
+            id: id.into(),
+            projectID: None,
+            title: Some(title.into()),
+            version: None,
+            subpath: None,
+            parentID: None,
+            location: None,
+            agent: Some("explorer".into()),
+            model: None,
+            summary: None,
+            cost: None,
+            tokens: None,
+            time: Some(serde_json::json!({ "created": created })),
+        };
+        backend.set_children(vec![
+            child("ses_child_1", "Explore", 1000),
+            child("ses_child_2", "Middle", 1500),
+            child("ses_child_3", "Worker", 2000),
+        ]);
+
+        let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
+        let (outcome, collected) =
+            run_client(svc, Arc::clone(&backend), move |_backend, _collected, cx| async move {
+                let _ = cx
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new()
+                                .subagents(acp::SubagentCapabilities::new()),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                cx.send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
+                    .block_task()
+                    .await?;
+                Ok(())
+            })
+            .await;
+        outcome.expect("client run ok");
+
+        let notifications = collected.lock().expect("collected lock");
+        for child_id in ["ses_child_1", "ses_child_3"] {
+            assert!(
+                notifications.iter().any(|n| matches!(
+                    &n.update,
+                    acp::SessionUpdate::SubagentUpdate(u)
+                        if n.session_id.0.as_ref() == "ses_mock_1"
+                            && u.session_id.0.as_ref() == child_id
+                )),
+                "{child_id} is announced on reload"
+            );
+        }
+        for (call_id, expected_child) in [
+            // The surviving spawn creates the NEWEST child; the continuation
+            // maps to the oldest child whose creating call was compacted
+            // away. "Oldest unclaimed" would wrongly pick child_2.
+            ("call_task_1", "ses_child_3"),
+            ("call_task_2", "ses_child_1"),
+        ] {
+            let call = notifications
+                .iter()
+                .find_map(|n| match &n.update {
+                    acp::SessionUpdate::ToolCall(call)
+                        if call.tool_call_id.0.as_ref() == call_id =>
+                    {
+                        Some(call)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{call_id} replayed"));
+            assert_eq!(
+                call.meta
+                    .as_ref()
+                    .and_then(|m| m.get("subagent_session_info"))
+                    .and_then(|m| m.get("session_id"))
+                    .and_then(|v| v.as_str()),
+                Some(expected_child),
+                "{call_id} carries the right child meta"
+            );
+        }
+        let failed = notifications
+            .iter()
+            .find_map(|n| match &n.update {
+                acp::SessionUpdate::ToolCall(call)
+                    if call.tool_call_id.0.as_ref() == "call_task_failed" =>
+                {
+                    Some(call)
+                }
+                _ => None,
+            })
+            .expect("failed spawner replayed");
+        assert!(
+            failed.meta.is_none(),
+            "a failed spawn never claims a child"
+        );
     }
 
     /// Ambiguous replay pairing (2 children vs 1 spawner call — e.g. a
-    /// previous-turn continuation): NO meta is attached anywhere (confident
+    /// partial transcript): unmatched fresh calls get NO meta (confident
     /// pairing only).
     #[tokio::test]
     async fn load_replay_skips_ambiguous_child_pairing() {
@@ -8608,7 +9125,7 @@ mod tests {
         });
         let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_notification(
                 {
@@ -8733,8 +9250,7 @@ mod tests {
             }
         });
 
-        let outcome: Result<(), AcpError> = Client
-            .builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_notification(
                 |_notif: SessionNotification, _cx| async move { Ok(()) },
@@ -8931,8 +9447,7 @@ mod tests {
             async move { let _ = svc.serve(agent_side).await; }
         });
         let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
-        let outcome: Result<(), AcpError> = Client
-            .builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_notification(
                 {
@@ -9136,7 +9651,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("deleted session must be unknown");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -9177,7 +9692,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("closed session must be unknown");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -9348,7 +9863,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("backend fork failure must surface");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InternalError);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
             Ok(())
         })
         .await;
@@ -9369,7 +9884,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("relative cwd must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -9727,7 +10242,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("unknown session must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             // Known session → empty response.
             let _ = cx
                 .send_request(acp::SetSessionModeRequest::new(sid, "build"))
@@ -10202,7 +10717,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("unknown session must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             // "astra/GLM-5.3-astra" → set_model wire; the response carries the
             // full state with the concrete current model and NO Default
             // option anymore (once concrete, Default is not listed).
@@ -10272,7 +10787,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("effort before the model is known must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
 
             // Selecting GLM surfaces exactly that model's variants.
             let resp = cx
@@ -10332,7 +10847,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("unsupported effort must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
 
             // Default clears the variant.
             let resp = cx
@@ -10581,7 +11096,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("value not in the catalog must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             // Malformed value (no '/') → same reject path.
             let err = cx
                 .send_request(acp::SetSessionConfigOptionRequest::new(
@@ -10592,7 +11107,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("malformed value must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             // Unknown config id → invalid_params.
             let err = cx
                 .send_request(acp::SetSessionConfigOptionRequest::new(
@@ -10603,7 +11118,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("unknown config id must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -10678,7 +11193,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("wire failure must surface as an error");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -11061,7 +11576,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("nothing mappable left → both-empty guard");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -11132,7 +11647,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("empty prompt must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             let err = cx
                 .send_request(PromptRequest::new(
                     sid,
@@ -11141,7 +11656,7 @@ mod tests {
                 .block_task()
                 .await
                 .expect_err("whitespace-only prompt must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
@@ -11422,8 +11937,7 @@ mod tests {
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let reply_seen = backend.install_form_reply_seen();
 
-        let outcome: Result<(), AcpError> = Client
-            .builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -11561,8 +12075,7 @@ mod tests {
             ElicitReply::HandlerError,
         ])));
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
-        let outcome: Result<(), AcpError> = Client
-            .builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -11650,8 +12163,7 @@ mod tests {
                 let _ = svc.serve(agent_side).await;
             }
         });
-        let outcome: Result<(), AcpError> = Client
-            .builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -11733,7 +12245,7 @@ mod tests {
             }
         });
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
-        let outcome: Result<(), AcpError> = Client.builder()
+        let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
             .on_receive_request(
                 {
@@ -12898,8 +13410,15 @@ mod tests {
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>));
         let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            // Release 0.9.0: exercise the background/remote path with the
+            // subagents capability enabled (the real Zed v1 client).
             let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new()
+                            .subagents(acp::SubagentCapabilities::new()),
+                    ),
+                )
                 .block_task()
                 .await?;
             let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
@@ -13006,11 +13525,47 @@ mod tests {
             })
             .expect("announce on the parent stream");
         assert!(decl_idx < announce_idx, "the card is declared before the announce");
+        // Release 0.9.0: the background path announces the child SESSION
+        // before the card meta and before any child traffic, then reports
+        // its idle state when the spawner completes.
+        let child_announce_idx = notifications
+            .iter()
+            .position(|n| {
+                n.session_id.0.as_ref() == "ses_mock_1"
+                    && matches!(
+                        &n.update,
+                        acp::SessionUpdate::SubagentUpdate(u)
+                            if u.session_id.0.as_ref() == "ses_child_1"
+                    )
+            })
+            .expect("background child announcement");
+        assert!(
+            child_announce_idx < announce_idx,
+            "background child announce precedes the card meta"
+        );
         let first_child_idx = notifications
             .iter()
             .position(|n| n.session_id.0.as_ref() == "ses_child_1")
             .expect("child-addressed notifications");
         assert!(announce_idx < first_child_idx, "announce precedes child traffic");
+        assert!(
+            child_announce_idx < first_child_idx,
+            "background child announce precedes child traffic"
+        );
+        assert!(notifications.iter().any(|n| {
+            n.session_id.0.as_ref() == "ses_mock_1"
+                && matches!(
+                    &n.update,
+                    acp::SessionUpdate::SubagentUpdate(u)
+                        if u.session_id.0.as_ref() == "ses_child_1"
+                            && matches!(
+                                &u.state,
+                                agent_client_protocol::schema::MaybeUndefined::Value(
+                                    acp::StateUpdate::Idle(idle)
+                                ) if idle.stop_reason == Some(acp::IdleStopReason::EndTurn)
+                            )
+                )
+        }));
         // Child content is addressed to the CHILD id with plain tool ids.
         assert!(notifications.iter().any(|n| {
             n.session_id.0.as_ref() == "ses_child_1"
@@ -13042,7 +13597,7 @@ mod tests {
             .as_object()
             .unwrap();
         assert_eq!(info["message_start_index"], serde_json::json!(0));
-        assert_eq!(info["message_end_index"], serde_json::json!(2));
+        assert_eq!(info["message_end_index"], serde_json::json!(1));
     }
 
     /// Release 0.6.0: a BACKGROUND subagent outliving the parent turn — the
@@ -13181,7 +13736,7 @@ mod tests {
             .unwrap();
         assert_eq!(info["message_start_index"], serde_json::json!(0));
         // call_c1 + text message + call_c2 = 3 entries.
-        assert_eq!(info["message_end_index"], serde_json::json!(3));
+        assert_eq!(info["message_end_index"], serde_json::json!(2));
     }
 
     /// The session-scoped projector is cleared at the turn's terminal

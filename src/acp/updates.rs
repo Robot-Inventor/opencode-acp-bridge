@@ -16,10 +16,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol::schema::v1::{
-    ContentBlock, ContentChunk, Cost, ImageContent, MessageId, SessionInfoUpdate, SessionUpdate,
-    Terminal, TerminalId, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, Cost, ErrorStopReason, IdleStateUpdate, IdleStopReason,
+    ImageContent, MessageId, RunningStateUpdate, SessionInfoUpdate, SessionUpdate, StateUpdate,
+    SubagentUpdate, Terminal, TerminalId, TextContent, ToolCall, ToolCallContent, ToolCallLocation,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use tokio::sync::oneshot;
 
@@ -527,13 +528,15 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
 // Release 0.6.0: native subagent sessions
 // ============================================================
 //
-// Zed's native subagent mechanism (verified against Zed main 2026-08-16 and
-// against the live 2.0.21 wire, capture in
-// tests/fixtures/subagent-native.sse.jsonl): the bridge attaches
+// Zed's native subagent mechanism (verified against Zed main and against the
+// live 2.0.21 wire, capture in tests/fixtures/subagent-native.sse.jsonl):
+// the bridge announces the child with ACP v1 `subagent_update` (the update
+// Zed creates the child thread from) and attaches
 // `_meta.subagent_session_info` {session_id, message_start_index,
 // message_end_index} to the PARENT's task tool call — Zed then renders the
 // card in a subagent mode and routes `session/update` notifications
 // addressed to the CHILD's own session id into the embedded transcript.
+// `subagent_update` is capability-gated on the client's `subagents` opt-in.
 //
 // Wire facts the pairing relies on (live capture):
 // - The spawner tool is named `subagent` (aliased) or `task` (stock); its
@@ -586,6 +589,42 @@ fn truncate_title(s: &str) -> String {
         out.push('…');
         out
     }
+}
+
+/// Release 0.9.0: the ACP v1 subagent-session announcement
+/// (`session/update` `subagent_update` on the PARENT session). Zed creates
+/// the child thread from this update and only then links the parent's task
+/// card to a real transcript — without it the card renders but cannot be
+/// opened. Must precede any update addressed to the child's session id.
+pub fn subagent_announce(
+    child_id: &str,
+    title: &str,
+    cwd: &str,
+    running: bool,
+) -> SessionUpdate {
+    let mut update = SubagentUpdate::new(child_id.to_string()).title(title.to_string());
+    if running {
+        update = update.state(StateUpdate::Running(RunningStateUpdate::new()));
+    }
+    if !cwd.is_empty() {
+        update = update.cwd(std::path::PathBuf::from(cwd));
+    }
+    SessionUpdate::SubagentUpdate(update)
+}
+
+/// Release 0.9.0: the child's work ended (spawner tool terminal) — report the
+/// idle snapshot on the parent's `subagent_update` so the card settles on a
+/// completed/failed indicator instead of spinning forever.
+pub fn subagent_idle(child_id: &str, succeeded: bool) -> SessionUpdate {
+    let stop_reason = if succeeded {
+        IdleStopReason::EndTurn
+    } else {
+        IdleStopReason::Error(ErrorStopReason::new())
+    };
+    SessionUpdate::SubagentUpdate(
+        SubagentUpdate::new(child_id.to_string())
+            .state(StateUpdate::Idle(IdleStateUpdate::new().stop_reason(stop_reason))),
+    )
 }
 
 /// The `_meta.subagent_session_info` object: `message_end_index` None → the
@@ -694,10 +733,15 @@ impl ChildTrack {
     }
 
     /// The closed-slice meta for the task call's terminal update: the
-    /// announced start, end = the current entry count (inclusive).
+    /// announced start, end = the LAST entry index (inclusive, matching
+    /// Zed's native `num_entries - 1` convention).
     pub fn meta_closed(&self) -> serde_json::Map<String, serde_json::Value> {
         let start = self.announced_start.unwrap_or(self.entries);
-        subagent_meta(&self.child_id, start, Some(self.entries))
+        subagent_meta(
+            &self.child_id,
+            start,
+            Some(self.entries.saturating_sub(1)),
+        )
     }
 
     /// Whether a meta with this start was already announced (spam guard).
@@ -771,6 +815,16 @@ impl SubagentTracker {
 
     pub fn child(&self, child_id: &str) -> Option<&ChildTrack> {
         self.children.get(child_id)
+    }
+
+    /// The child's display title for the `subagent_update` announcement —
+    /// the child's own title when known, else the spawner's dispatch
+    /// description, else the stable "Subagent" fallback.
+    pub fn child_display_title(&self, child_id: &str) -> String {
+        self.child(child_id)
+            .map(|t| t.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Subagent".to_string())
     }
 
     pub fn child_mut(&mut self, child_id: &str) -> Option<&mut ChildTrack> {
@@ -863,8 +917,9 @@ pub struct TrackerOutcome {
     /// (child_id, spawner call id, meta). Followed by the pending flush.
     pub announce: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
     /// The completion meta for the spawner call's terminal update:
-    /// (call id, meta) — attach to the mapped update.
-    pub complete: Option<(String, serde_json::Map<String, serde_json::Value>)>,
+    /// (call id, child session id, meta) — attach the meta to the mapped
+    /// update and report the child's idle state.
+    pub complete: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
 }
 
 fn input_session_id(input: &serde_json::Value) -> Option<&str> {
@@ -920,7 +975,9 @@ pub fn track_event(
             }
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text) {
                 if let Some(child) = input_session_id(&parsed) {
-                    return pair_announce(tracker, &t.base.id, child);
+                    let name = "subagent";
+                    let title = spawner_display_title(name, Some(&parsed));
+                    return pair_announce(tracker, &t.base.id, child, Some(&title));
                 }
             }
             TrackerOutcome::default()
@@ -930,7 +987,9 @@ pub fn track_event(
                 return TrackerOutcome::default();
             }
             if let Some(child) = input_session_id(&t.input) {
-                return pair_announce(tracker, &t.base.id, child);
+                let name = "subagent";
+                let title = spawner_display_title(name, Some(&t.input));
+                return pair_announce(tracker, &t.base.id, child, Some(&title));
             }
             TrackerOutcome::default()
         }
@@ -952,7 +1011,7 @@ pub fn track_event(
             if tracker.call_child(&p.base.id) == Some(child) {
                 return TrackerOutcome::default();
             }
-            pair_announce(tracker, &p.base.id, child)
+            pair_announce(tracker, &p.base.id, child, None)
         }
         dto::SessionEvent::ToolSuccess(t) => {
             terminal_call(tracker, &t.base.id)
@@ -976,7 +1035,7 @@ fn terminal_call(
                 .expect("paired child tracked")
                 .meta_closed();
             TrackerOutcome {
-                complete: Some((id.to_string(), meta)),
+                complete: Some((id.to_string(), child_id.to_string(), meta)),
                 ..TrackerOutcome::default()
             }
         }
@@ -992,8 +1051,14 @@ fn pair_announce(
     tracker: &mut SubagentTracker,
     call_id: &str,
     child: &str,
+    title_hint: Option<&str>,
 ) -> TrackerOutcome {
-    let title = tracker.child(child).map(|t| t.title.clone()).unwrap_or_default();
+    let title = tracker
+        .child(child)
+        .map(|t| t.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| title_hint.map(str::to_string))
+        .unwrap_or_default();
     match tracker.pair_direct(call_id, child, &title) {
         Some((child_id, call_id)) => {
             let meta = tracker.child(&child_id).expect("paired child tracked").meta_open();
@@ -2578,7 +2643,7 @@ mod tests {
 
     // ======================= Wave 4 =======================
 
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     fn tool_ref(session: &str, msg: &str, id: &str) -> dto::ToolRef {
         dto::ToolRef {
@@ -3940,8 +4005,8 @@ mod tests {
             Some(&serde_json::json!(2)),
             "the re-slice starts at the accumulated entry count"
         );
-        // The continuation call completes: end = entries INCLUDING the new
-        // turn's traffic.
+        // The continuation call completes: end = the LAST entry index
+        // INCLUDING the new turn's traffic.
         tracker.child_mut("ses_child").unwrap().record_tool("call_c2");
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
             base: tool_ref("ses_parent", "msg_p2", "call_task_2"),
@@ -3950,10 +4015,10 @@ mod tests {
             executed: None,
         });
         let out = track_event(&mut tracker, &success, "ses_parent");
-        let (_, meta) = out.complete.expect("completion meta");
+        let (_, _, meta) = out.complete.expect("completion meta");
         let info = subagent_info(&meta);
         assert_eq!(info.get("message_start_index"), Some(&serde_json::json!(2)));
-        assert_eq!(info.get("message_end_index"), Some(&serde_json::json!(3)));
+        assert_eq!(info.get("message_end_index"), Some(&serde_json::json!(2)));
     }
 
     /// The progress-metadata linkage (`metadata.sessionID` on the parent's
@@ -4070,7 +4135,7 @@ mod tests {
             if let Some((_, call_id, meta)) = out.announce {
                 announces.push((call_id, meta));
             }
-            if let Some((call_id, meta)) = out.complete {
+            if let Some((call_id, _, meta)) = out.complete {
                 completions.push((call_id, meta));
             }
             let sid = event_session_id(ev);
@@ -4109,7 +4174,11 @@ mod tests {
         assert!(child_updates > 0, "child events project");
         assert!(cards > 0, "card lines appear on child tool boundaries");
         let track = tracker.child(child).expect("child tracked");
-        assert_eq!(track.entries as u64, end, "end index = total child entries");
+        assert_eq!(
+            track.entries as u64,
+            end + 1,
+            "end index = the last child entry index"
+        );
     }
 
     /// The full 0.6.0 fixture through the PARENT mapping: the spawner cards

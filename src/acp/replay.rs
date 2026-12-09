@@ -6,7 +6,7 @@
 //! to chronological order. `kind=idle|model-switched` records carry no user
 //! content and are skipped.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, ResourceLink, SessionUpdate, TextContent, ToolCall,
     ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
@@ -28,16 +28,18 @@ pub struct ReplayChildMeta {
     pub call_id: String,
     /// The child session id.
     pub session_id: String,
-    /// Total transcript entries of the child (`message_end_index`).
+    /// Total transcript entries of the child; the closed slice's
+    /// `message_end_index` is `entries - 1` (Zed's inclusive convention).
     pub entries: usize,
 }
 
 /// Build the full ACP transcript for a session's persisted messages.
 /// `no_aft` — see [`MappingState::with_no_aft`]: replays drop File/image
 /// passthrough (diffs stay — dialect-neutral). `children` — the child
-/// metas for the parent's spawner calls (see [`ReplayChildMeta`]); the
-/// parent's own replay keeps PARENT content only — the child thread is
-/// NOT inlined (Zed loads the children itself, keyed by the meta).
+/// metas for the parent's spawner calls (see [`ReplayChildMeta`]); this
+/// function keeps PARENT content only — child history is NOT inlined here.
+/// `load_session` announces children (`subagent_update`) and replays their
+/// own transcripts separately.
 pub fn replay_updates(
     records: &[MessageRecord],
     no_aft: bool,
@@ -156,7 +158,7 @@ fn assistant_part(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone()))).message_id(
                 // Release 0.8.5: official `${messageId}:reasoning:${ordinal}`
                 // — the ordinal counts reasoning parts within the message.
-                agent_client_protocol::schema::v1::MessageId::new(format!(
+                agent_client_protocol::v1::schema::MessageId::new(format!(
                     "{message_id}:reasoning:{}",
                     reasoning_ordinal.unwrap_or(0)
                 )),
@@ -291,15 +293,16 @@ fn tool_part(
 }
 
 /// The `_meta.subagent_session_info` map for a replayed child: the open
-/// slice is closed — start 0, end = the child's total entry count (Zed caps
-/// the embedded transcript display to the trailing 8 anyway).
+/// slice is closed — start 0, end = the child's last entry index (inclusive,
+/// matching Zed's native `num_entries - 1` convention; Zed caps the embedded
+/// transcript display to the trailing 8 anyway).
 fn subagent_meta_of(child: &ReplayChildMeta) -> serde_json::Map<String, serde_json::Value> {
     let mut info = serde_json::Map::new();
     info.insert("session_id".into(), serde_json::Value::from(child.session_id.as_str()));
     info.insert("message_start_index".into(), serde_json::Value::from(0));
     info.insert(
         "message_end_index".into(),
-        serde_json::Value::from(child.entries),
+        serde_json::Value::from(child.entries.saturating_sub(1)),
     );
     let mut meta = serde_json::Map::new();
     meta.insert("subagent_session_info".into(), serde_json::Value::Object(info));
@@ -325,28 +328,12 @@ fn tool_update_meta(
     }
 }
 
-/// Small helper trait to read the input value of a tool state (all variants).
-trait HasInput {
-    fn input(&self) -> Option<&serde_json::Value>;
-}
-
-impl HasInput for ToolState {
-    fn input(&self) -> Option<&serde_json::Value> {
-        match self {
-            ToolState::Streaming { .. } => None,
-            ToolState::Running { input, .. }
-            | ToolState::Completed { input, .. }
-            | ToolState::Error { input, .. } => Some(input),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dto;
     use crate::dto::{AttachmentSource, MessagesEnvelope, StructuredError};
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::path::PathBuf;
 
     fn fixture_records() -> Vec<MessageRecord> {
@@ -749,7 +736,7 @@ mod tests {
             .unwrap();
         assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
         assert_eq!(info["message_start_index"], serde_json::json!(0));
-        assert_eq!(info["message_end_index"], serde_json::json!(5));
+        assert_eq!(info["message_end_index"], serde_json::json!(4));
         // Terminal update carries the same closed slice + the final output.
         let SessionUpdate::ToolCallUpdate(update) = &updates[1] else {
             panic!("terminal update expected")
@@ -759,7 +746,7 @@ mod tests {
             .as_object()
             .unwrap();
         assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
-        assert_eq!(info["message_end_index"], serde_json::json!(5));
+        assert_eq!(info["message_end_index"], serde_json::json!(4));
     }
 
     fn link_file(name: &str, uri: Option<&str>, mime: Option<&str>) -> AttachmentFile {
