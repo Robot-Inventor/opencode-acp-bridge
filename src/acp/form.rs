@@ -1,11 +1,3 @@
-//! Release 0.8.5: opencode form → ACP `elicitation/create` (form mode).
-//!
-//! Mirrors the official 2.0.22 adapter's `packages/cli/src/acp/elicitation.ts`
-//! — representability gates, the JSON-schema translation and the accepted-
-//! answer mapping. Pure functions over [`crate::dto`] types; the agent layer
-//! (`acp/agent.rs`) owns the I/O: capability checks, `elicitation/create`,
-//! `form/reply` and `form/cancel`.
-
 use std::collections::BTreeMap;
 
 use agent_client_protocol::v1::schema::{
@@ -17,9 +9,6 @@ use serde_json::{Map, Value};
 
 use crate::dto::{FormField, FormInfo, FormOption, FormStringField};
 
-/// The only form flows the bridge elicits — official `ElicitedKind`
-/// (`question` = the `forms.ask` tool; `websearch.provider`). Anything else
-/// is cancelled so the asker never hangs.
 const ELICITED_KINDS: &[&str] = &["question", "websearch.provider"];
 
 /// Credential-looking key/title patterns — official
@@ -45,10 +34,6 @@ fn looks_credential(haystack: &str) -> bool {
     .iter()
     .any(|pattern| haystack.contains(pattern))
 }
-
-// ---------------------------------------------------------------------------
-// Field accessors (the dto stays pure data)
-// ---------------------------------------------------------------------------
 
 impl FormField {
     fn key(&self) -> &str {
@@ -118,9 +103,6 @@ impl FormField {
         when.is_some_and(|w| !w.is_empty())
     }
 
-    /// The raw default as a JSON value (per-type type on the wire), used for
-    /// the representability check (default within options) and hidden-field
-    /// answering.
     fn default(&self) -> Option<Value> {
         match self {
             FormField::String(f) => f.default.clone().map(Value::String),
@@ -136,9 +118,6 @@ impl FormField {
     }
 }
 
-/// `q<N>_custom` — the free-text companion property of an optioned field
-/// (official `customKey`). Never collides with a real field: `representable`
-/// rejects forms whose field keys include it.
 fn custom_key(field: &FormField) -> String {
     format!("{}_custom", field.key())
 }
@@ -201,23 +180,6 @@ fn to_string_format(format: &str) -> Option<StringFormat> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Representability + schema translation (official `requestedSchema`)
-// ---------------------------------------------------------------------------
-
-/// The form-mode schema for a form, or `None` when the form must be cancelled
-/// instead: the client lacks form elicitation, the form is not from an
-/// allowed flow or has a credential-looking field, or ACP cannot represent it
-/// faithfully (external fields, `when` conditions, a hidden required field
-/// without a default, a default outside a field's options, or a free-text
-/// answer alongside options that must also satisfy `required` / item bounds).
-/// Hidden fields are not asked; they are answered with their default.
-///
-/// Field-level rules (official `representable`):
-/// - string/multiselect with options: default must be one of the option
-///   values; `custom` requires a non-required field, no `_custom` key clash,
-///   and (multiselect) no min/max item bounds.
-/// - number/integer/boolean are always representable.
 pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<ElicitationSchema> {
     if !form_elicitation {
         return None;
@@ -265,7 +227,6 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
     Some(schema)
 }
 
-/// Official `representable` — the per-field gate described above.
 fn representable(field: &FormField, keys: &[&str]) -> bool {
     if !matches!(field, FormField::String(_) | FormField::Multiselect(_)) {
         return true;
@@ -300,8 +261,6 @@ fn representable(field: &FormField, keys: &[&str]) -> bool {
     }
 }
 
-/// Official `properties` — one property per visible field, two for an
-/// optioned `custom` field (`<key>` select + `<key>_custom` free text).
 fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
     let title = field.title().map(str::to_string);
     let description = field.description().map(str::to_string);
@@ -437,9 +396,6 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
     }
 }
 
-/// A string property with `oneOf` options — official select translation
-/// ({type, title, description, oneOf, default} — `text()` constraints do
-/// NOT apply to selects, only to plain strings and `_custom` companions).
 fn select_schema(
     field: &FormField,
     title: Option<String>,
@@ -466,7 +422,6 @@ fn select_schema(
     prop
 }
 
-/// The `_custom` free-text companion — never required, never defaulted.
 fn other_property(
     field: &FormField,
     title: Option<String>,
@@ -478,8 +433,6 @@ fn other_property(
             title.unwrap_or_else(|| field.key().to_string())
         ))
         .description(description);
-    // Official `other()`: `text()` rides the companion but ONLY for a
-    // string field (a multiselect's free text is unbounded).
     if matches!(field, FormField::String(_)) {
         let (format, min_length, max_length, pattern) = string_text(field);
         if let Some(fmt) = format {
@@ -506,21 +459,6 @@ fn enum_option(option: &FormOption) -> EnumOption {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Answer mapping (official `answer` + `fieldAnswer`)
-// ---------------------------------------------------------------------------
-
-/// The reply answer for an ACCEPTED elicitation response — hidden fields
-/// answer with their default, absent keys are skipped.
-///
-/// Always `Some`: declined/cancelled/invalid responses are decided by the
-/// CALLER (the action match) and never reach this function.
-///
-/// Merging rules (official `fieldAnswer`):
-/// - hidden fields are not asked — they answer with their default;
-/// - `_custom` free text (non-blank) overrides a string select's value and
-///   appends to a multiselect's selection;
-/// - absent keys are skipped (nothing to answer with).
 pub fn answer(
     form: &FormInfo,
     content: &BTreeMap<String, ElicitationContentValue>,
@@ -547,9 +485,6 @@ fn content_to_value(value: &ElicitationContentValue) -> Value {
         ElicitationContentValue::StringArray(v) => {
             Value::Array(v.iter().map(|s| Value::String(s.clone())).collect())
         }
-        // The enum is #[non_exhaustive] — future content kinds are not
-        // answerable; the field is skipped (official decode rejects
-        // unknown value shapes too).
         _ => Value::Null,
     }
 }
@@ -575,7 +510,6 @@ fn field_answer(field: &FormField, content: &Map<String, Value>) -> Option<Value
         .map(str::trim)
         .filter(|s| !s.is_empty());
     match custom {
-        // The free-text answer wins over the selection (official).
         Some(text) => match field {
             FormField::String(_) => Some(Value::String(text.to_string())),
             _ => {
@@ -596,8 +530,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A `question`-kind form builder — the wire shapes the `question` tool
-    /// actually emits (`{key,title,description,type,options?,custom?}`).
     fn question(fields: serde_json::Value) -> FormInfo {
         serde_json::from_value(json!({
             "id": "frm_test",
@@ -613,13 +545,10 @@ mod tests {
         question(json!([field]))
     }
 
-    /// The JSON the schema serializes to on the wire (what Zed receives).
     fn schema_json(form: &FormInfo) -> Value {
         serde_json::to_value(requested_schema(form, true).expect("representable form")).unwrap()
     }
 
-    /// The wire question shape: string + options + custom, then a
-    /// multiselect + options + custom — the canonical two-field form.
     fn canonical_form() -> FormInfo {
         question(json!([
             {
@@ -650,14 +579,11 @@ mod tests {
     fn canonical_question_form_translates_like_the_official_adapter() {
         let schema = schema_json(&canonical_form());
         assert_eq!(schema["type"], "object");
-        // Properties are ordered by key (the SDK's BTreeMap — Zed renders
-        // attributes in the same dictionary order).
         let props = schema["properties"].as_object().expect("properties");
         let keys: Vec<&str> = props.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["q0", "q0_custom", "q1", "q1_custom"]);
         assert!(schema.get("required").is_none(), "nothing is required");
 
-        // q0: string select with oneOf + the official default-omission.
         let q0 = &props["q0"];
         assert_eq!(q0["type"], "string");
         assert_eq!(q0["title"], "Pick an option");
@@ -671,13 +597,11 @@ mod tests {
         assert_eq!(one_of[1]["title"], "Safe");
         assert!(one_of[1].get("description").is_none());
 
-        // q0_custom: the official "(other)" free text.
         let custom = &props["q0_custom"];
         assert_eq!(custom["type"], "string");
         assert_eq!(custom["title"], "Pick an option (other)");
         assert_eq!(custom["description"], "Type your own answer");
 
-        // q1: array select with anyOf items + min items (none of the bounds).
         let q1 = &props["q1"];
         assert_eq!(q1["type"], "array");
         assert_eq!(q1["title"], "Pick many");
@@ -703,8 +627,6 @@ mod tests {
         let q0 = &schema["properties"]["q0"];
         assert_eq!(q0["type"], "string");
         assert_eq!(q0["format"], "email");
-        // Required ⇒ the client is told at least one character (official
-        // `text()`: max(old, 1)).
         assert_eq!(q0["minLength"], 2);
         assert_eq!(q0["default"], "a@b.c");
         assert_eq!(schema["required"], json!(["q0"]));
@@ -776,8 +698,6 @@ mod tests {
 
     #[test]
     fn credential_check_matches_the_official_regex_exactly() {
-        // The spaced forms do NOT match the official `api[_-]?key` /
-        // `private[_-]?key` literals — they elicit normally.
         for ok in [
             json!({ "key": "api key", "type": "string" }),
             json!({ "key": "q0", "title": "API key", "type": "string" }),
@@ -789,8 +709,6 @@ mod tests {
                 "spaced credential spelling must elicit: {ok}"
             );
         }
-        // Every literal branch of the official regex (case-insensitive
-        // substring) is rejected.
         for bad in [
             "password",
             "passphrase",
@@ -819,8 +737,6 @@ mod tests {
 
     #[test]
     fn empty_options_array_still_counts_as_having_options() {
-        // `options: []` + custom → the select branch with its `_custom`
-        // companion (official `options !== undefined`).
         let form =
             one_field(json!({ "key": "q0", "type": "string", "options": [], "custom": true }));
         let schema = schema_json(&form);
@@ -837,12 +753,9 @@ mod tests {
             "empty oneOf"
         );
         assert_eq!(props["q0_custom"]["type"], "string");
-        // `options: []` + default → the default is not in the (empty)
-        // option set — not representable.
         let form =
             one_field(json!({ "key": "q0", "type": "string", "options": [], "default": "x" }));
         assert!(requested_schema(&form, true).is_none());
-        // Same for a multiselect with empty options.
         let form =
             one_field(json!({ "key": "q0", "type": "multiselect", "options": [], "custom": true }));
         let schema = schema_json(&form);
@@ -853,10 +766,6 @@ mod tests {
 
     #[test]
     fn optioned_string_select_carries_no_text_constraints() {
-        // Official select: {type, title, description, oneOf, default} —
-        // `text()` (format/minLength/maxLength/pattern) is NOT expanded.
-        // (custom + required are mutually exclusive — official
-        // `representable` rejects the combination; test them separately.)
         let form = one_field(json!({
             "key": "q0",
             "title": "Pick",
@@ -876,10 +785,6 @@ mod tests {
         assert_eq!(q0["oneOf"][0]["const"], "a");
         assert_eq!(schema["required"], json!(["q0"]));
 
-        // A custom select (not required): the select still lacks the
-        // constraints, but the `_custom` COMPANION expands `text()` for a
-        // string field (official `other()`: `...(type === "string" ?
-        // text(field) : {})`).
         let form = one_field(json!({
             "key": "q1",
             "title": "Pick",
@@ -901,21 +806,17 @@ mod tests {
 
     #[test]
     fn external_when_unknown_kind_and_hidden_required_are_rejected() {
-        // external field.
         let form = question(json!([{ "key": "q0", "type": "external", "url": "https://x" }]));
         assert!(requested_schema(&form, true).is_none());
-        // `when` condition (either side of the AND-gate).
         let form = one_field(json!({
             "key": "q0", "type": "string",
             "options": [{ "value": "a", "label": "A" }],
             "when": [{ "key": "q1", "op": "eq", "value": "x" }],
         }));
         assert!(requested_schema(&form, true).is_none());
-        // hidden + required + no default.
         let form =
             one_field(json!({ "key": "q0", "type": "string", "hidden": true, "required": true }));
         assert!(requested_schema(&form, true).is_none());
-        // hidden + required + default is fine (answered with the default).
         let form = one_field(json!({
             "key": "q0", "type": "string", "hidden": true, "required": true, "default": "v"
         }));
@@ -930,9 +831,7 @@ mod tests {
     #[test]
     fn unknown_kind_and_missing_capability_are_rejected() {
         let form = one_field(json!({ "key": "q0", "type": "string" }));
-        // Missing client capability.
         assert!(requested_schema(&form, false).is_none());
-        // Kind outside the whitelist (#52636-style metadata absent).
         let mut other = form.clone();
         other.metadata = Some(
             json!({ "kind": "auth", "tool": { "id": "t" } })
@@ -944,7 +843,6 @@ mod tests {
         let mut no_meta = form.clone();
         no_meta.metadata = None;
         assert!(requested_schema(&no_meta, true).is_none());
-        // The websearch.provider kind IS elicited.
         let mut web = form.clone();
         web.metadata = Some(
             json!({ "kind": "websearch.provider" })
@@ -973,19 +871,16 @@ mod tests {
 
     #[test]
     fn custom_with_required_or_bounds_or_key_clash_is_rejected() {
-        // custom + required.
         let form = one_field(json!({
             "key": "q0", "type": "string", "custom": true, "required": true,
             "options": [{ "value": "a", "label": "A" }],
         }));
         assert!(requested_schema(&form, true).is_none());
-        // custom + multiselect bounds.
         let form = one_field(json!({
             "key": "q0", "type": "multiselect", "custom": true, "minItems": 1,
             "options": [{ "value": "a", "label": "A" }],
         }));
         assert!(requested_schema(&form, true).is_none());
-        // `_custom` key clash with a real field.
         let form = question(json!([
             { "key": "q0_custom", "type": "string" },
             { "key": "q0", "type": "string", "custom": true, "options": [{ "value": "a", "label": "A" }] },
@@ -1034,11 +929,8 @@ mod tests {
             ),
         ]);
         let answer0 = answer(&form, &content).expect("accepted content maps");
-        // Blank custom text → the selection stands.
         assert_eq!(answer0.get("q0"), Some(&json!("fast")));
-        // Multiselect: custom appends to the selection.
         assert_eq!(answer0.get("q1"), Some(&json!(["x", "z"])));
-        // Non-blank custom text wins over the string selection.
         let content = BTreeMap::from([
             (
                 "q0".to_string(),
@@ -1051,7 +943,6 @@ mod tests {
         ]);
         let answers = answer(&form, &content).expect("accepted content maps");
         assert_eq!(answers.get("q0"), Some(&json!("custom")));
-        // Multiselect: custom STARTS the selection when none was picked.
         let content = BTreeMap::from([(
             "q1_custom".to_string(),
             ElicitationContentValue::String("z".into()),
@@ -1069,7 +960,7 @@ mod tests {
         ]));
         let content = BTreeMap::from([
             ("q1".to_string(), ElicitationContentValue::Boolean(true)),
-            ("q2".to_string(), ElicitationContentValue::Integer(4)), // wrong type for a string — surfaced as-is
+            ("q2".to_string(), ElicitationContentValue::Integer(4)),
         ]);
         let answer = answer(&form, &content).expect("accepted content maps");
         assert_eq!(answer.len(), 2);

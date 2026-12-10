@@ -44,21 +44,10 @@ impl From<ParsedDiff> for Diff {
     }
 }
 
-/// Extract ACP diff content blocks from a successful tool's metadata.
-///
-/// Priority chain (see module docs): `filediff` → `files[]` (authoritative
-/// when present) → combined `diff` string. Unparseable patches are skipped
-/// with a warning — never an error, never a whole-metadata fallback.
-///
-/// Relative entry paths are left as-is; use [`diff_blocks_at`] when the
-/// session directory is known (the core dialect needs it).
 pub fn diff_blocks(meta: &ToolMetadata) -> Vec<ToolCallContent> {
     diff_blocks_at(meta, None)
 }
 
-/// [`diff_blocks`] with the session directory available: core-dialect entry
-/// paths (`file`, location-relative) resolve against `cwd`, matching the
-/// official adapter's `absolutePath(file.file, cwd)`.
 pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallContent> {
     let mut out = Vec::new();
 
@@ -87,12 +76,8 @@ pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallCon
     } else if let Some(files) = &meta.files
         && !files.is_empty()
     {
-        // Level ②: structured `files[]` — authoritative when present;
-        // per-entry failure skips ONLY that entry (see module docs).
         return diff_blocks_from_files(files, cwd);
     } else if let Some(diff) = &meta.diff {
-        // Level ③: fallback — parse the combined `diff` string section
-        // by section.
         match parse_patch(diff, None) {
             Ok(diffs) => out.extend(diffs),
             Err(e) => warn!(error = %e, "tool diff parse failed (fallback diff), skipping"),
@@ -133,9 +118,6 @@ fn diff_blocks_from_files(
         };
         let resolved = resolve_entry_path(path, cwd);
         let lines: Vec<&str> = patch.lines().collect();
-        // The entry patch is a single `Index:` section: drop the header
-        // line, feed the rest to the shared hunk parser. Lacking a header
-        // (never seen on the wire), the whole patch is the body.
         let body: &[&str] = match lines.first() {
             Some(l) if l.starts_with("Index: ") => &lines[1..],
             _ => &lines,
@@ -160,9 +142,6 @@ fn diff_blocks_from_files(
     out
 }
 
-/// The aft dialect's `filePath` is absolute; the core dialect's `file` is
-/// location-relative (absolute only for external paths). Anchor relative
-/// paths at the session directory — official parity, `absolutePath(file, cwd)`.
 fn resolve_entry_path(path: &str, cwd: Option<&str>) -> String {
     let path = PathBuf::from(path);
     match cwd {
@@ -173,23 +152,15 @@ fn resolve_entry_path(path: &str, cwd: Option<&str>) -> String {
     }
 }
 
-/// A parsed per-file diff, ready to become an ACP `Diff` block.
 struct ParsedDiff {
     path: PathBuf,
-    /// `None` = new file (ACP contract).
     old_text: Option<String>,
     new_text: String,
 }
 
-/// Parse a unified diff (SVN `Index:` style) into per-file diffs.
-///
-/// Handles one or more `Index: <path>` sections. If the text contains no
-/// `Index:` header, the whole text is treated as a single section whose path
-/// is taken from `fallback_path` first, then from the `+++ ` header.
 fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Result<Vec<ParsedDiff>, String> {
     let lines: Vec<&str> = patch.lines().collect();
 
-    // Split at `Index: <path>` lines → (path, body) sections.
     let mut sections: Vec<(Option<&str>, &[&str])> = Vec::new();
     let index_lines: Vec<usize> = lines
         .iter()
@@ -204,8 +175,6 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Result<Vec<ParsedDif
         for (k, &start) in index_lines.iter().enumerate() {
             let end = index_lines.get(k + 1).copied().unwrap_or(lines.len());
             let path = lines[start].strip_prefix("Index: ").map(str::trim);
-            // Skip the header itself; separator lines ("===", "---", "+++")
-            // are skipped inside hunk parsing.
             let body = &lines[start + 1..end];
             sections.push((path, body));
         }
@@ -230,8 +199,6 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Result<Vec<ParsedDif
     Ok(out)
 }
 
-/// Derive a file path from `+++ ` / `--- ` headers (git-style patches and
-/// bare unified diffs). `+++ ` wins; strips git `a/` `b/` prefixes.
 fn derive_path_from_headers(body: &[&str]) -> Option<String> {
     let mut candidate: Option<String> = None;
     for line in body {
@@ -254,18 +221,13 @@ fn strip_git_prefix(p: &str) -> String {
         .to_string()
 }
 
-/// Which file-side a content line belongs to — the `\ No newline at end of
-/// file` marker annotates the content line directly above it.
 #[derive(Clone, Copy)]
 enum Side {
-    /// A context line (` ` prefix) — belongs to both sides.
     Both,
     Old,
     New,
 }
 
-/// Parse one file's body (after the `Index:` line) into hunks and rebuild
-/// old/new text. Returns `Ok(None)` when there is nothing to diff.
 fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String> {
     let mut old_lines: Vec<String> = Vec::new();
     let mut new_lines: Vec<String> = Vec::new();
@@ -287,7 +249,6 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
     let mut prev: Option<Side> = None;
     for line in body {
         if line.starts_with("@@") {
-            // Loose hunk-header validation: `@@ -a[,b] +c[,d] @@`.
             if !line.contains("@@") || !line[2..].trim_start().starts_with('-') {
                 return Err(format!("malformed hunk header: {line:?}"));
             }
@@ -296,7 +257,7 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
             continue;
         }
         if !in_hunk {
-            continue; // header lines ("===", "---", "+++", ...)
+            continue;
         }
         match line.chars().next() {
             Some(' ') => {
@@ -317,8 +278,6 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
                 new_lines.push(line[1..].to_string());
                 prev = Some(Side::New);
             }
-            // `\` = "\ No newline at end of file": flags the side(s) of the
-            // line directly above (context = both; `-` = old; `+` = new).
             Some('\\') => match prev {
                 Some(Side::Both) => {
                     old_no_nl = true;
@@ -328,7 +287,6 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
                 Some(Side::New) => new_no_nl = true,
                 None => {}
             },
-            // Other junk ignored.
             _ => {}
         }
     }
@@ -351,7 +309,6 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
         }));
     }
 
-    // Deletion: nothing left on the new side.
     if new_lines.is_empty() {
         return Ok(Some(ParsedDiff {
             path: PathBuf::from(file),
@@ -360,7 +317,6 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
         }));
     }
 
-    // Plain modification.
     Ok(Some(ParsedDiff {
         path: PathBuf::from(file),
         old_text: Some(old_text),
@@ -368,9 +324,6 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
     }))
 }
 
-/// Rebuild one side's text. Every line is newline-terminated by default —
-/// a unified diff only omits the file's final newline when that side's
-/// last line carries the `\ No newline at end of file` marker (`no_nl`).
 fn join_lines(lines: &[String], no_nl: bool) -> String {
     if lines.is_empty() {
         return String::new();
@@ -387,8 +340,6 @@ mod tests {
     use super::*;
     use crate::dto::{FileDiff, ToolMetadata};
 
-    /// The real fixture patch (sse-tool-turn.sse / messages-tool-turn.json):
-    /// a new file with the trailing `-\n` quirk.
     const FIXTURE_PATCH: &str = "Index: /tmp/opencode/hello-acp-test.txt\n\
 ===================================================================\n\
 --- /tmp/opencode/hello-acp-test.txt\n\
@@ -501,9 +452,6 @@ mod tests {
         assert_eq!(d.new_text, "");
     }
 
-    // ============ Trailing-newline semantics (`\ No newline at end of file`) ============
-
-    /// No marker ⇒ both sides end with a bare `\n` appended by join_lines.
     #[test]
     fn eof_append_without_marker_keeps_both_trailing_newlines() {
         let patch = concat!(
@@ -528,8 +476,6 @@ mod tests {
         assert_eq!(d.new_text, "{\n  \"a\": 1\n}\n  \"venus\": {}\n");
     }
 
-    /// An insertion mid-file with trailing context lines: neither side
-    /// touches EOF, both keep the final newline.
     #[test]
     fn mid_file_insert_with_trailing_context_keeps_newlines() {
         let patch = concat!(
@@ -557,8 +503,6 @@ mod tests {
         );
     }
 
-    /// Marker after a `-` line: only the OLD side loses its trailing
-    /// newline; the new side is untouched (no marker on its last line).
     #[test]
     fn old_side_marker_drops_only_old_trailing_newline() {
         let patch = concat!(
@@ -580,7 +524,6 @@ mod tests {
         assert_eq!(d.new_text, "last\nappended\n");
     }
 
-    /// Marker after a context line: both sides lose the trailing newline.
     #[test]
     fn context_marker_drops_both_trailing_newlines() {
         let patch = concat!(
@@ -601,8 +544,6 @@ mod tests {
         assert_eq!(d.new_text, "one\ntwo");
     }
 
-    /// A marker mid-hunk is stale once another line follows on that side:
-    /// only a marker on the side's FINAL line counts.
     #[test]
     fn mid_hunk_marker_is_stale_after_later_lines() {
         let patch = concat!(
@@ -624,9 +565,6 @@ mod tests {
         assert_eq!(d.new_text, "b\n");
     }
 
-    /// The real jsdiff 8.0.4 wire shape (opencode's generator, captured):
-    /// the old file's final line is marked, the appended block's final
-    /// line is marked — neither side ends with a newline.
     #[test]
     fn jsdiff_eof_append_without_final_newlines() {
         let patch = concat!(
@@ -653,7 +591,6 @@ mod tests {
         assert_eq!(d.new_text, "{\n  \"a\": 1\n}\n  \"venus\": {}");
     }
 
-    /// Empty side: no lines, no newline — regardless of the marker flag.
     #[test]
     fn join_lines_empty_side_is_empty_string() {
         assert_eq!(join_lines(&[], false), "");
@@ -700,7 +637,6 @@ mod tests {
 
     #[test]
     fn git_style_path_derivation_without_index_header() {
-        // No Index: header — path must come from the +++ line (b/ prefix stripped).
         let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let meta = meta_with(patch);
         let blocks = diff_blocks(&meta);
@@ -754,12 +690,8 @@ mod tests {
         }
     }
 
-    // ======================= Level ②: metadata.files[] =======================
-
     use crate::dto::FileEntry;
 
-    /// The real apply_patch entry from the aft capture
-    /// (tests/fixtures/aft-tool-turn.sse): `type: "add"`, single-file.
     fn fixture_entry() -> FileEntry {
         FileEntry {
             file_path: Some("/tmp/opencode/aft-probe/added.txt".into()),
@@ -785,9 +717,6 @@ mod tests {
         }
     }
 
-    /// Fixture-driven: the aft apply_patch success maps via files[] with
-    /// `filePath` as the authoritative path — the absolute path, matching
-    /// the source of truth, not the Index: header text.
     #[test]
     fn files_entry_maps_with_authoritative_filepath() {
         let meta = ToolMetadata {
@@ -809,8 +738,6 @@ mod tests {
         assert_eq!(d.new_text, "patched ok\n");
     }
 
-    /// Synthetic: a files[] entry whose path disagrees with the combined
-    /// diff string — Level ② wins, the string is never consulted.
     #[test]
     fn files_win_over_the_combined_diff_string() {
         let meta = ToolMetadata {
@@ -844,8 +771,6 @@ mod tests {
         assert_eq!(d.new_text, "patched ok\n");
     }
 
-    /// files[] present but every entry malformed ⇒ NO fallback to the
-    /// combined string (authoritative), and the tool never breaks.
     #[test]
     fn files_present_never_touches_the_fallback() {
         let meta = ToolMetadata {
@@ -857,7 +782,6 @@ mod tests {
             ),
             filediff: None,
             files: Some(vec![FileEntry {
-                // Garbage patch: a hunk header that is not a hunk header.
                 patch: Some("Index: /bad.txt\nnot a diff at all\n@@nope\n".into()),
                 ..fixture_entry()
             }]),
@@ -873,8 +797,6 @@ mod tests {
         );
     }
 
-    /// Entry-level isolation: one malformed entry is skipped, the sibling
-    /// still maps.
     #[test]
     fn malformed_entry_skips_only_itself() {
         let good = fixture_entry();
@@ -900,12 +822,6 @@ mod tests {
         assert_eq!(d.path, PathBuf::from("/tmp/opencode/aft-probe/added.txt"));
     }
 
-    /// Release 0.8.8: the CORE dialect (`FileDiff.Info` — `file` + `status`,
-    /// NO `filePath`) decodes, and the session-relative `file` resolves
-    /// against the session directory (official parity:
-    /// `absolutePath(file.file, cwd)`). Before this, one such persisted entry
-    /// aborted the entire message-list decode — `session/load` died with
-    /// `missing field \`filePath\``.
     #[test]
     fn core_dialect_entry_decodes_and_resolves_against_cwd() {
         let meta: ToolMetadata = serde_json::from_value(serde_json::json!({
@@ -928,15 +844,12 @@ mod tests {
         assert!(d.old_text.is_none(), "status=added drops the old side");
         assert_eq!(d.new_text, "core ok\n");
 
-        // Without a session directory the relative path stays as the wire
-        // gave it (never guessed).
         let blocks = diff_blocks(&meta);
         let ToolCallContent::Diff(d) = &blocks[0] else {
             panic!("expected a Diff block");
         };
         assert_eq!(d.path, PathBuf::from("src/added.txt"));
 
-        // `status: "deleted"` empties the new side (both vocabularies).
         let meta: ToolMetadata = serde_json::from_value(serde_json::json!({
             "files": [{
                 "file": "/proj/gone.txt",
@@ -952,9 +865,6 @@ mod tests {
         assert_eq!(d.new_text, "", "status=deleted empties the new side");
     }
 
-    /// Release 0.8.8: an entry the bridge cannot read at all (no path in
-    /// either dialect, or no patch) is skipped — never fatal, and the sibling
-    /// entry still maps.
     #[test]
     fn unreadable_entries_are_skipped_not_fatal() {
         let meta: ToolMetadata = serde_json::from_value(serde_json::json!({
@@ -974,8 +884,6 @@ mod tests {
         assert_eq!(d.path, PathBuf::from("/proj/ok.txt"));
     }
 
-    /// Release 0.8.8: an incomplete `filediff` (dialect drift) falls through
-    /// to `files[]`/`diff` instead of decoding the record away.
     #[test]
     fn incomplete_filediff_falls_through_to_the_newer_levels() {
         let meta: ToolMetadata = serde_json::from_value(serde_json::json!({

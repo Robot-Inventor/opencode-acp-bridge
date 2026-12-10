@@ -43,13 +43,8 @@ use std::path::{Path, PathBuf};
 /// concurrent process holding `.git/index.lock`, which exits 128 — must
 /// never kill the user's message; matches the plugin's budget).
 pub const STAGING_ATTEMPTS: usize = 3;
-/// Delay between `git add` retry attempts (matches the plugin).
 pub const STAGING_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Pending paths of one ROOT session: what the agent touched since the last
-/// staging — RAW worktree-relative path strings from the server's snapshot
-/// diffs. Cleared only by a successful staging (any failure retains — no
-/// data loss, staged at the next prompt).
 #[derive(Default)]
 pub struct GitAddState {
     pending: HashSet<String>,
@@ -64,7 +59,6 @@ impl GitAddState {
         self.pending.is_empty()
     }
 
-    /// Snapshot of the pending paths (deduped raw strings).
     pub fn pending(&self) -> Vec<String> {
         self.pending.iter().cloned().collect()
     }
@@ -74,17 +68,10 @@ impl GitAddState {
     }
 }
 
-/// Containment check — `abs` is inside `dir` (component-boundary aware,
-/// so `/tmp/foo2` is NOT inside `/tmp/foo`).
 pub fn is_inside(dir: &Path, abs: &Path) -> bool {
     abs == dir || abs.starts_with(dir)
 }
 
-/// Resolve ONE raw path (a snapshot-diff entry, worktree-TOP-relative)
-/// against the LOCAL worktree top and reject anything that escapes it —
-/// a path outside the tree is NEVER staged. Absolute forms resolve
-/// verbatim; both forms normalize `.`/`..` (defense — the server's diff
-/// never emits parent escapes).
 pub fn resolve_worktree(top: &Path, p: &str) -> Option<PathBuf> {
     if p.is_empty() {
         return None;
@@ -98,9 +85,6 @@ pub fn resolve_worktree(top: &Path, p: &str) -> Option<PathBuf> {
     is_inside(top, &abs).then_some(abs)
 }
 
-/// Lexically normalize `.` and `..` components without touching the
-/// filesystem (canonicalize would fail for deleted/staged paths and follow
-/// symlinks the server may not see).
 fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -116,21 +100,13 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Outcome of one [`stage_paths`] run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagingOutcome {
-    /// All paths staged; the caller clears the pending set.
     Staged,
-    /// Topology pre-check failed (a path missing locally, or the cwd not
-    /// inside a git work tree) — nothing was attempted; retain the set.
     PrecheckFailed,
-    /// `git add` failed after all retries; retain the set.
     Failed,
 }
 
-/// The LOCAL worktree top for `cwd`, or `None` when `cwd` is not inside a
-/// git work tree (`git -C <cwd> rev-parse --show-toplevel` — the top itself
-/// is the guard; one invocation instead of two).
 fn worktree_top(cwd: &Path) -> Option<PathBuf> {
     std::process::Command::new("git")
         .arg("-C")
@@ -145,19 +121,6 @@ fn worktree_top(cwd: &Path) -> Option<PathBuf> {
         })
 }
 
-/// Stage the ROOT session's pending snapshot-diff paths: resolve each RAW
-/// worktree-TOP-relative path against the LOCAL worktree top (the bridge
-/// and the server may run on different machines — the recorded paths are
-/// server-side, the resolution is local), then run
-/// `git -C <cwd> add -- <resolved>` (the `--` stops option parsing — paths
-/// stay literal, no shell, no glob expansion).
-///
-/// Pre-checks (topology guards): the worktree top must resolve, every
-/// resolved path must stay inside `cwd` (the session scope) and EXIST on
-/// the local filesystem. Any failure → `PrecheckFailed` with NOTHING
-/// attempted (never a partial stage). `git add` failures retry
-/// [`STAGING_ATTEMPTS`] times, then `Failed`. Staging never throws — a git
-/// failure must never kill the user's message.
 pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome {
     let Some(top) = worktree_top(cwd) else {
         tracing::warn!(cwd = %cwd.display(), "zed-git-add: pre-check failed — cwd is not inside a git work tree");
@@ -216,8 +179,6 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
 mod tests {
     use super::*;
 
-    /// Scaffold a temp git repo + a temp non-repo dir (the CALLER must call
-    /// `drop` on the guard to remove them).
     fn scaffold(repo: bool) -> (tempdir_guard::TempDir, PathBuf) {
         let dir = tempdir_guard::TempDir::new("zed-git-add-test");
         if repo {
@@ -236,7 +197,6 @@ mod tests {
     #[test]
     fn resolve_worktree_resolves_relative_and_rejects_escapes() {
         let top = std::path::Path::new("/proj");
-        // Worktree-top-relative entries resolve against the top.
         assert_eq!(
             resolve_worktree(top, "notes.txt"),
             Some(PathBuf::from("/proj/notes.txt"))
@@ -245,17 +205,13 @@ mod tests {
             resolve_worktree(top, "sub/a.txt"),
             Some(PathBuf::from("/proj/sub/a.txt"))
         );
-        // `..` escapes are rejected in BOTH forms (defense — the server's
-        // snapshot diff never emits them).
         assert_eq!(resolve_worktree(top, "../evil.txt"), None);
         assert_eq!(resolve_worktree(top, "/etc/passwd"), None);
         assert_eq!(resolve_worktree(top, "/proj/../proj2/evil.txt"), None);
-        // Harmless `..` that stays inside normalizes fine.
         assert_eq!(
             resolve_worktree(top, "proj/../notes.txt"),
             Some(PathBuf::from("/proj/notes.txt"))
         );
-        // Empty entry — nothing.
         assert_eq!(resolve_worktree(top, ""), None);
     }
 
@@ -278,11 +234,6 @@ mod tests {
 
     #[tokio::test]
     async fn staging_resolves_raw_relative_paths_against_worktree_top() {
-        // The RAW pending paths are worktree-TOP-relative: staging from a
-        // session whose cwd is a SUBDIR of the worktree must still resolve
-        // them against the top (git diff --name-only always emits
-        // top-relative paths) — the session dir's files come back as
-        // "sub/…" entries and land inside the session cwd.
         let (_guard, repo) = scaffold(true);
         let sub = repo.join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -304,7 +255,6 @@ mod tests {
         state.add("notes.txt");
         let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
-        // EXACTLY the tracked file is staged — the manual edit is untouched.
         assert_eq!(staged_files(&repo), vec!["notes.txt"]);
         state.clear();
         assert!(state.is_empty());
@@ -312,7 +262,6 @@ mod tests {
 
     #[tokio::test]
     async fn precheck_failure_retains_pending() {
-        // Not a git work tree → PrecheckFailed, nothing attempted.
         let (_guard_dir, nonrepo) = scaffold(false);
         let mut state = GitAddState::default();
         state.add("no-such.txt");
@@ -320,8 +269,6 @@ mod tests {
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
         assert!(!state.is_empty(), "retained on pre-check failure");
 
-        // A git repo where the recorded path does not exist locally →
-        // PrecheckFailed too (never a partial stage).
         let (_guard_repo, repo) = scaffold(true);
         let mut state2 = GitAddState::default();
         state2.add("never-created.txt");
@@ -329,8 +276,6 @@ mod tests {
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
         assert!(!state2.is_empty());
 
-        // A path that resolves INSIDE the worktree top but OUTSIDE the
-        // session cwd (top-relative sibling) → session-scope guard rejects.
         let (_guard_repo2, repo2) = scaffold(true);
         std::fs::write(repo2.join("sibling.txt"), "x").unwrap();
         let sub = repo2.join("sub");
@@ -348,7 +293,6 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
         let mut state = GitAddState::default();
         state.add("a.txt");
-        // A concurrent process holding .git/index.lock (exit 128).
         std::fs::write(repo.join(".git/index.lock"), "held by another process").unwrap();
         let started = std::time::Instant::now();
         let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
@@ -358,7 +302,6 @@ mod tests {
             "retried with the configured delay"
         );
         assert!(!state.is_empty(), "retained on git failure");
-        // Once the lock is gone, the next attempt stages normally.
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
         let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
@@ -385,8 +328,6 @@ mod tests {
     }
 }
 
-/// Minimal temp-dir guard (the tests need real repos; `tempfile` is not a
-/// dependency). Removes the directory on drop.
 #[cfg(test)]
 pub(crate) mod tempdir_guard {
     use std::path::PathBuf;

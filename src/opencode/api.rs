@@ -15,18 +15,6 @@
 //! - `GET /config` answers a **bare array** (not enveloped).
 //! - `POST …/compact` and `POST …/fork` reject a missing body with
 //!   `InvalidRequestError "Expected object"` — always send `{}`-shaped objects.
-//!
-//! Request types that live only inside this lane (not yet in `dto.rs`) are
-//! defined here: [`CommandRequest`], [`SessionPatchRequest`], [`ForkRequest`],
-//! [`InterruptResponse`] — see the lane report for the dto additive list.
-//!
-//! All errors are [`ApiError`]; response bodies are truncated to the first 500
-//! characters in error messages.
-//!
-//! `#![allow(dead_code)]`: this is a binary crate and the lane is not wired
-//! into `main.rs` until Wave 2 — every method below is part of the public
-//! surface the ACP mapping consumes. Remove this attribute when that wiring
-//! lands.
 
 #![allow(dead_code)]
 
@@ -44,19 +32,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Longest a single API call waits for the server (prompt/compact can take a
-/// while; the event stream deliberately sets no timeout).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// TCP connect timeout for every request, including the event stream.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Basic-auth username (fixed by the server; the password is the server's
-/// `OPENCODE_PASSWORD`, passed in by the caller).
 const AUTH_USER: &str = "opencode";
-
-// ============================================================
-// Errors
-// ============================================================
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -67,8 +46,6 @@ pub enum ApiError {
         status: u16,
         method: String,
         path: String,
-        /// First 500 chars of the response body (error JSON like
-        /// `{"_tag":"InvalidRequestError",…}` fits comfortably).
         body: String,
     },
     #[error("transport error on {method} {path}: {source}")]
@@ -94,12 +71,10 @@ pub enum ApiError {
     },
 }
 
-/// Truncate an error body to the first 500 characters.
 fn truncate_body(s: String) -> String {
     s.chars().take(500).collect()
 }
 
-/// Diagnostic identity of a raw message-record object (`id` / `type`).
 fn value_ident<'a>(value: &'a Value, key: &'a str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("?")
 }
@@ -111,7 +86,6 @@ fn value_ident<'a>(value: &'a Value, key: &'a str) -> &'a str {
 fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
     let mut records = Vec::with_capacity(values.len());
     for value in values {
-        // Copied out before the move — the diagnostic needs them on failure.
         let id = value_ident(&value, "id").to_owned();
         let kind = value_ident(&value, "type").to_owned();
         match serde_json::from_value::<MessageRecord>(value) {
@@ -127,23 +101,11 @@ fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
     records
 }
 
-// ============================================================
-// Client
-// ============================================================
-
-/// HTTP client for one opencode 2.0.21 server instance.
-///
-/// `base_url` is the server **root** (e.g. `http://127.0.0.1:44041`); the
-/// `/api` prefix is appended internally — never pass a URL that already ends
-/// in `/api`. Password parsing from the environment belongs to the caller.
 #[derive(Debug, Clone)]
 pub struct OpencodeClient {
     http: Client,
-    /// The server root as given to [`Self::new`] (never with `/api`).
     base_url: String,
-    /// `{root}/api` — where every endpoint is mounted.
     api_base: String,
-    /// Basic-auth password (the server's `OPENCODE_PASSWORD`).
     password: String,
 }
 
@@ -167,24 +129,19 @@ impl OpencodeClient {
         })
     }
 
-    /// The server root this client talks to (as passed to [`Self::new`]).
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
-    /// The basic-auth password this client authenticates with.
     pub fn password(&self) -> &str {
         &self.password
     }
 
-    /// Build the URL for a path under `/api` (path segments must already be
-    /// percent-encoded via [`encode_segment`]).
     fn endpoint_url(&self, path: &str) -> Url {
         Url::parse(&format!("{}{}", self.api_base, path))
             .expect("api_base is a valid URL root; literal path appends stay valid")
     }
 
-    /// Start a request with basic auth and a default timeout.
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
         self.http
             .request(method, url)
@@ -192,17 +149,12 @@ impl OpencodeClient {
             .timeout(REQUEST_TIMEOUT)
     }
 
-    /// SSE request for `sse.rs`: GET /api/event, authenticated, **no**
-    /// per-request timeout (the stream is long-lived; reconnects happen in the
-    /// stream layer). A connect timeout still applies from the client.
     pub(crate) fn event_request(&self) -> RequestBuilder {
         self.http
             .request(Method::GET, self.endpoint_url("/event"))
             .basic_auth(AUTH_USER, Some(&self.password))
     }
 
-    /// Execute a request, map transport failures, and surface non-2xx as
-    /// [`ApiError::Http`] (body truncated to 500 chars).
     async fn execute(
         &self,
         method: Method,
@@ -235,7 +187,6 @@ impl OpencodeClient {
         Ok(resp)
     }
 
-    /// Execute and parse the `dto::Envelope<T>` JSON response.
     async fn send_json<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -256,7 +207,6 @@ impl OpencodeClient {
         })
     }
 
-    /// Execute and ignore the body (204-style mutations; also tolerates 200).
     async fn send_unit(
         &self,
         method: Method,
@@ -267,7 +217,6 @@ impl OpencodeClient {
         Ok(())
     }
 
-    /// Serialize a request body, mapping failures to [`ApiError::Encode`].
     fn encode<T: Serialize + ?Sized>(
         &self,
         method: &Method,
@@ -281,11 +230,6 @@ impl OpencodeClient {
         })
     }
 
-    // ------------------------------------------------------------
-    // Sessions
-    // ------------------------------------------------------------
-
-    /// `POST /api/session` — create a session in `req.location.directory`.
     pub async fn create_session(
         &self,
         req: &SessionCreateRequest,
@@ -298,11 +242,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `GET /api/session?directory=&cursor=` — list sessions, newest first.
-    ///
-    /// `cursor` is the `{previous,next}` object from a prior page envelope;
-    /// `next` is sent when both are present (tokens are self-describing).
-    /// Returns the full envelope so the caller can continue paging.
     pub async fn list_sessions(
         &self,
         directory: Option<&str>,
@@ -322,7 +261,6 @@ impl OpencodeClient {
             .await
     }
 
-    /// `GET /api/session/{id}`.
     pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}", encode_segment(session_id)));
         Ok(self
@@ -331,11 +269,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `GET /api/session?parentID=<id>` — the child (subagent) sessions of
-    /// a parent (wire-verified on 2.0.21: the response `data` array carries
-    /// the children with their own `parentID`, `agent`, `time` and
-    /// `outcome`). Used at `session/load` replay time to discover the
-    /// children of a loaded parent session.
     pub async fn list_children(&self, parent_id: &str) -> Result<Vec<SessionInfo>, ApiError> {
         let mut url = self.endpoint_url("/session");
         url.query_pairs_mut().append_pair("parentID", parent_id);
@@ -344,9 +277,6 @@ impl OpencodeClient {
             .map(|env| env.data)
     }
 
-    /// `GET /api/experimental/job?sessionID=&descendants=true&status=running`
-    /// returns every background shell, subagent, or media job still owned by
-    /// the session tree.
     fn pending_jobs_url(&self, session_id: &str) -> Url {
         let mut url = self.endpoint_url("/experimental/job");
         {
@@ -401,7 +331,6 @@ impl OpencodeClient {
         .await
     }
 
-    /// `POST /api/experimental/job/{id}/cancel` (204).
     pub async fn cancel_job(&self, job_id: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!(
             "/experimental/job/{}/cancel",
@@ -410,10 +339,6 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, None).await
     }
 
-    /// `PATCH /api/session/{id}` — updates title (204, no body returned).
-    ///
-    /// OpenAPI also allows `metadata` / `permissions` on this endpoint; add
-    /// fields to [`SessionPatchRequest`] when the mapping lane needs them.
     pub async fn patch_session(
         &self,
         session_id: &str,
@@ -430,20 +355,11 @@ impl OpencodeClient {
         self.send_unit(Method::PATCH, url, Some(body)).await
     }
 
-    /// `DELETE /api/session/{id}` (204).
     pub async fn delete_session(&self, session_id: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!("/session/{}", encode_segment(session_id)));
         self.send_unit(Method::DELETE, url, None).await
     }
 
-    // ------------------------------------------------------------
-    // Turns
-    // ------------------------------------------------------------
-
-    /// `POST /api/session/{id}/prompt` — enqueue a user message.
-    ///
-    /// Returns **immediately** with the inbox user message; the turn plays out
-    /// on the event stream (`sse::event_stream`).
     pub async fn prompt(
         &self,
         session_id: &str,
@@ -457,8 +373,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `POST /api/session/{id}/command` — run a registered agent command by
-    /// name (mirrors prompt; response is the enqueued inbox user message).
     pub async fn command(
         &self,
         session_id: &str,
@@ -472,10 +386,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `POST /api/session/{id}/compact` — request compaction of the session.
-    ///
-    /// Response is a compaction inbox record (parses through the loose
-    /// [`InboxUserMessage`] shape; the server rejects a missing object body).
     pub async fn compact(&self, session_id: &str) -> Result<InboxUserMessage, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/compact", encode_segment(session_id)));
         self.send_json::<InboxUserMessage>(Method::POST, url, Some("{}".to_string()))
@@ -483,13 +393,6 @@ impl OpencodeClient {
             .map(|env| env.data)
     }
 
-    // Shells (Release 0.8.5)
-    // ------------------------------------------------------------
-
-    /// `GET /api/shell/{id}/output` — page through a shell's captured
-    /// combined output by absolute byte cursor (openapi `shell.output`,
-    /// TUI-parity paging). `cwd` goes in the deepObject `location.directory`
-    /// query; `cursor`/`limit` are optional (cursor strings on the wire).
     pub async fn shell_output(
         &self,
         shell_id: &str,
@@ -515,9 +418,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `POST /api/session/{id}/interrupt` — cancel an in-flight turn.
-    ///
-    /// Unlike the rest, this answers a **bare** `{"interrupted": bool}`.
     pub async fn interrupt(&self, session_id: &str) -> Result<InterruptResponse, ApiError> {
         let url = self.endpoint_url(&format!(
             "/session/{}/interrupt",
@@ -537,8 +437,6 @@ impl OpencodeClient {
         })
     }
 
-    /// `POST /api/session/{id}/fork` — fork the session, optionally at a
-    /// boundary message.
     pub async fn fork(
         &self,
         session_id: &str,
@@ -558,21 +456,12 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `POST /api/session/{id}/model` — switch the session model (204).
     pub async fn set_model(&self, session_id: &str, model: &ModelRef) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/model", encode_segment(session_id)));
         let body = self.encode(&Method::POST, &url, &serde_json::json!({ "model": model }))?;
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    // ------------------------------------------------------------
-    // Messages
-    // ------------------------------------------------------------
-
-    /// `GET /api/session/{id}/message?cursor=` — persisted message records,
-    /// newest first. Returns the full envelope; the caller continues paging
-    /// with the returned `cursor` (`{previous,next}` object).
-    ///
     /// Release 0.8.8: records decode ONE BY ONE. A stored record the bridge
     /// cannot map (dialect drift — e.g. a `metadata.files[]` entry shape from
     /// a different opencode dialect) used to abort the whole response, so
@@ -600,7 +489,6 @@ impl OpencodeClient {
         })
     }
 
-    /// `GET /api/session/{id}/message/{messageID}` — one record.
     pub async fn message_detail(
         &self,
         session_id: &str,
@@ -653,7 +541,6 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    /// `DELETE /api/session/{id}/message/{messageID}` (204).
     pub async fn delete_message(&self, session_id: &str, message_id: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!(
             "/session/{}/message/{}",
@@ -663,14 +550,6 @@ impl OpencodeClient {
         self.send_unit(Method::DELETE, url, None).await
     }
 
-    // ------------------------------------------------------------
-    // Permissions
-    // ------------------------------------------------------------
-
-    /// `GET /api/session/{id}/permission` — pending permission requests.
-    ///
-    /// Untyped until the permission event type is verified live (see
-    /// docs/opencode-api.md "Unverified event names").
     pub async fn list_permissions(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
         let url = self.endpoint_url(&format!(
             "/session/{}/permission",
@@ -682,7 +561,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `POST /api/session/{id}/permission/{requestID}/reply`.
     pub async fn permission_reply(
         &self,
         session_id: &str,
@@ -698,13 +576,6 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    // Forms (Release 0.8.5)
-    // ------------------------------------------------------------
-
-    /// `POST /api/session/{id}/form/{formID}/reply` — answer a pending
-    /// form (204). Already-settled/not-found/invalid-answer are non-2xx
-    /// `ApiError::Http` (the caller tolerates 404/409 — see
-    /// `form_already_settled_or_gone`).
     pub async fn form_reply(
         &self,
         session_id: &str,
@@ -720,8 +591,6 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    /// `DELETE /api/session/{id}/form/{formID}` — cancel a pending form,
-    /// optionally telling the asker why nobody answered (204).
     pub async fn form_cancel(
         &self,
         session_id: &str,
@@ -744,10 +613,6 @@ impl OpencodeClient {
         self.send_unit(Method::DELETE, url, None).await
     }
 
-    // ------------------------------------------------------------
-    // Catalog & config
-    // ------------------------------------------------------------
-
     /// `GET /api/agent?location[directory]=<cwd>` → `{location, data:
     /// Agent.Info[]}`. The deepObject directory filter is MANDATORY
     /// (wire-verified 2.0.21): omitted, the endpoint returns an empty list.
@@ -763,9 +628,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `POST /api/session/{id}/agent` body `{"agent": "<id>"}` → 204.
-    /// Switches the agent running a session (the ACP `session/set_mode`
-    /// wire; wire-verified: 204 with no body).
     pub async fn set_session_agent(&self, session_id: &str, agent: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/agent", encode_segment(session_id)));
         let body = self.encode(
@@ -778,9 +640,6 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    /// `GET /api/command?location[directory]=<cwd>` → `{location, data:
-    /// [...]}`. Commands are location-scoped (project commands come from the
-    /// session's cwd, official-adapter parity: `command.list({location})`).
     pub async fn commands(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         let mut url = self.endpoint_url("/command");
         url.query_pairs_mut()
@@ -791,9 +650,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `GET /api/skill?location[directory]=<cwd>` → `{location, data:
-    /// Skill.Info[]}`. Same deepObject directory filter as [`Self::agents`]
-    /// (`location[directory]`, not the plain key).
     pub async fn skills(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         let mut url = self.endpoint_url("/skill");
         url.query_pairs_mut()
@@ -804,7 +660,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `GET /api/model` → `{data: [{id, modelID, providerID, name}…]}`.
     pub async fn models(&self, directory: &str) -> Result<Vec<ModelInfo>, ApiError> {
         let mut url = self.endpoint_url("/model");
         url.query_pairs_mut()
@@ -835,8 +690,6 @@ impl OpencodeClient {
             .data)
     }
 
-    /// `GET /api/config` — configuration documents. **Bare array**, not
-    /// enveloped (verified live).
     pub async fn config(&self) -> Result<Vec<Value>, ApiError> {
         let url = self.endpoint_url("/config");
         let resp = self.execute(Method::GET, url, None).await?;
@@ -853,7 +706,6 @@ impl OpencodeClient {
         })
     }
 
-    /// `GET /api/session/{id}/diff` — `{data: [...]}`.
     pub async fn diff(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
         let url = self.endpoint_url(&format!("/session/{}/diff", encode_segment(session_id)));
         Ok(self
@@ -863,12 +715,10 @@ impl OpencodeClient {
     }
 }
 
-/// Pick the pagination token to send: `next` wins, else `previous`.
 fn cursor_token(cursor: Option<&Cursor>) -> Option<String> {
     cursor.and_then(|c| c.next.clone().or_else(|| c.previous.clone()))
 }
 
-/// Percent-encode one URL path segment (RFC 3986 unreserved chars only).
 fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -882,11 +732,6 @@ fn encode_segment(s: &str) -> String {
     out
 }
 
-// ============================================================
-// Lane-local request/response types
-// ============================================================
-
-/// `POST /api/session/{id}/command` body (openapi: name + text required).
 #[derive(Debug, Clone, Serialize)]
 pub struct CommandRequest {
     pub name: String,
@@ -901,31 +746,23 @@ pub struct CommandRequest {
     pub delivery: Option<String>,
 }
 
-/// `PATCH /api/session/{id}` body (subset the bridge needs today).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionPatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
-/// `POST /api/session/{id}/fork` body (openapi: `before` only).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ForkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
 }
 
-/// `POST /api/session/{id}/interrupt` response — **bare**, not enveloped
-/// (verified live: `{"interrupted":true}`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct InterruptResponse {
     pub interrupted: bool,
 }
 
-/// `GET /api/shell/{id}/output` response (openapi `Shell.Output`, Release
-/// 0.8.5): `output` is the NEW bytes from the absolute byte `cursor`
-/// (inclusive); `cursor` advances to the end of the page and equals `size`
-/// once fully caught up; `truncated` says the page hit `limit`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShellOutput {
     pub output: String,
@@ -934,16 +771,10 @@ pub struct ShellOutput {
     pub truncated: bool,
 }
 
-/// `POST /api/session/{id}/agent` body — `{"agent": "<id>"}`. 204, no
-/// response body (wire-verified 2.0.21).
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionAgentRequest {
     pub agent: String,
 }
-
-// ============================================================
-// Unit tests (hermetic: no network)
-// ============================================================
 
 #[cfg(test)]
 mod tests {
@@ -968,13 +799,11 @@ mod tests {
             c.endpoint_url("/session/ses_abc/prompt").as_str(),
             "http://127.0.0.1:44041/api/session/ses_abc/prompt"
         );
-        // trailing-slash base must not double the separator
         let c2 = OpencodeClient::new("http://127.0.0.1:44041/", "x").expect("valid");
         assert_eq!(
             c2.endpoint_url("/model").as_str(),
             "http://127.0.0.1:44041/api/model"
         );
-        // existing base path is preserved
         let c3 = OpencodeClient::new("http://127.0.0.1:44041/proxy", "x").expect("valid");
         assert_eq!(
             c3.endpoint_url("/session").as_str(),
@@ -1025,7 +854,6 @@ mod tests {
             .expect("auth header")
             .to_str()
             .unwrap();
-        // base64("opencode:test123")
         assert_eq!(auth, "Basic b3BlbmNvZGU6dGVzdDEyMw==");
     }
 
@@ -1205,10 +1033,6 @@ mod tests {
         assert_eq!(cursor_token(None), None);
     }
 
-    // ------------------------------------------------------------
-    // Fixture deserialization (real captured responses)
-    // ------------------------------------------------------------
-
     #[test]
     fn deserializes_session_create_fixture() {
         let raw = include_str!("../../tests/fixtures/session-create.json");
@@ -1229,12 +1053,10 @@ mod tests {
             assert!(!m.id.is_empty());
             assert!(!m.providerID.is_empty());
         }
-        // spec says a working model with credentials exists on the scratch server
         assert!(
             env.data.iter().any(|m| m.id == "GLM-5.3-astra"),
             "expected GLM-5.3-astra in models fixture"
         );
-        // Reasoning effort is modeled as model variants.
         let variant_model = env
             .data
             .iter()
@@ -1261,8 +1083,6 @@ mod tests {
         assert!(!env.data.is_empty());
         assert_eq!(env.data[0].id, "orchestrator");
         assert!(env.data[0].mode.is_some());
-        // Wire fixture carries every Agent.Info field; unknown ones (color,
-        // model, permissions, …) are tolerated by the partial struct.
         assert!(env.data.iter().all(|a| a.hidden || !a.hidden));
     }
 
@@ -1271,10 +1091,7 @@ mod tests {
         let raw = include_str!("../../tests/fixtures/messages-tool-turn.json");
         let env: MessagesEnvelope = serde_json::from_str(raw).expect("fixture parses");
         assert!(!env.data.is_empty());
-        // newest first: the first record is the idle outcome of the turn
         assert_eq!(env.data[0].kind, "idle");
-        // The captured wire spells "no explicit variant" as `"default"`.
-        // The DTO normalizes it to `None` so tracked model state is stable.
         let default_model = env
             .data
             .iter()
@@ -1282,7 +1099,6 @@ mod tests {
             .find(|model| model.id == "GLM-5.3-astra")
             .expect("assistant model record");
         assert_eq!(default_model.variant, None);
-        // cursor present (fixture carries base64 tokens for paging)
         let cursor = env.cursor.expect("fixture has a cursor");
         assert!(cursor.previous.as_deref().is_some_and(|t| !t.is_empty()));
         assert!(cursor.next.as_deref().is_some_and(|t| !t.is_empty()));
@@ -1296,17 +1112,11 @@ mod tests {
         assert!(env.data.is_empty());
     }
 
-    /// Release 0.8.8: the message-list decode is per-record. One stored record
-    /// the bridge cannot map is skipped (with its id/kind logged), the rest of
-    /// the history still loads — before this, one such record aborted the whole
-    /// `session/load` with `missing field \`filePath\``.
     #[test]
     fn malformed_records_are_skipped_one_by_one() {
         let values = vec![
             serde_json::json!({"type": "user", "id": "msg_ok_1", "text": "hi"}),
-            // missing `id` (required by MessageRecord)
             serde_json::json!({"type": "assistant"}),
-            // missing `type`
             serde_json::json!({"id": "msg_bad_2"}),
             serde_json::json!({"type": "user", "id": "msg_ok_2", "text": "there"}),
         ];
@@ -1315,11 +1125,6 @@ mod tests {
         assert_eq!(ids, vec!["msg_ok_1", "msg_ok_2"]);
     }
 
-    /// The live 2.4.6 `POST …/prompt` echo for an inline (pasted-image)
-    /// attachment: the files entry carries NO `name` — the wire schema marks
-    /// it optional, so the inbox response must decode (before this, the
-    /// required `name` aborted the whole prompt with "missing field `name`"
-    /// AFTER the turn was already enqueued).
     #[test]
     fn prompt_echo_without_attachment_name_decodes() {
         let raw = serde_json::json!({
@@ -1351,10 +1156,6 @@ mod tests {
         assert_eq!(files[0].mime.as_deref(), Some("image/png"));
     }
 
-    /// The prompt's `files[]` request entry carries the display name under
-    /// the schema key `name` (openapi `PromptInput.FileAttachment`): the
-    /// server echoes it into the inbox payload — without it the echo of an
-    /// inline `data:` entry has no name at all.
     #[test]
     fn prompt_request_entry_serializes_the_schema_name_key() {
         let entry = PromptFile::new("data:image/png;base64,aGVsbG8=", "image.png", "image/png");
@@ -1366,16 +1167,6 @@ mod tests {
         assert_eq!(json["mime"], "image/png");
     }
 
-    // ------------------------------------------------------------
-    // Integration test (opt-in): BRIDGE_IT=1 cargo test -- --ignored
-    // ------------------------------------------------------------
-
-    /// Full lane-A flow against the scratch 2.0.21 server:
-    /// create → set model → prompt → stream until `execution.succeeded`
-    /// (120 s cap) → verify the write tool landed a filediff → cleanup.
-    ///
-    /// Requires env `BRIDGE_IT=1` and the scratch server on 127.0.0.1:47779
-    /// (auth opencode:test123). Test artifacts live under /tmp/opencode/.
     #[tokio::test]
     #[ignore = "requires BRIDGE_IT=1 and a scratch 2.0.21 server on 127.0.0.1:47779"]
     async fn integration_lane_a_flow() {
@@ -1389,7 +1180,6 @@ mod tests {
 
         let dir = "/tmp/opencode/it-laneA";
         std::fs::create_dir_all(dir).expect("mkdir it-laneA");
-        // Remove leftovers from a previous partial run (this test's own files).
         for p in [
             format!("{dir}/it-test.txt"),
             "/tmp/opencode/it-test.txt".to_string(),
@@ -1442,9 +1232,6 @@ mod tests {
             .await
             .expect("prompt");
 
-        // Stream until this session's terminal event, 120 s cap. (Test
-        // sequence: prompt first, then subscribe — the turn's terminal fires
-        // seconds later, so the late subscriber still catches it.)
         let mut stream = event_stream(client.clone()).await.expect("event stream");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         let mut succeeded = false;
@@ -1477,7 +1264,6 @@ mod tests {
             }
         }
 
-        // Cleanup the session regardless of outcome.
         let deleted = client.delete_session(&session_id).await;
 
         assert!(
@@ -1491,16 +1277,12 @@ mod tests {
             .file
             .as_deref()
             .expect("filediff carries the file path");
-        // The write tool resolves relative paths against the project root, so
-        // accept either the session dir or the project root.
         assert!(
             file == format!("{dir}/it-test.txt") || file == "/tmp/opencode/it-test.txt",
             "written file path {file} in expected location"
         );
         let content = std::fs::read_to_string(file).expect("written file readable");
         assert!(content.contains("laneA ok"), "content = {content:?}");
-        // Clean up the artifact we created (and any root-level variant), then
-        // the session.
         for p in [
             format!("{dir}/it-test.txt"),
             "/tmp/opencode/it-test.txt".to_string(),

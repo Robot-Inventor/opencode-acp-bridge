@@ -1,30 +1,13 @@
-//! opencode v2.0.21 wire DTOs — the sole contract between the HTTP client
-//! (`opencode/`) and the ACP mapping (`acp/`).
-//!
-//! Source of truth: `docs/opencode-api.md` + `tests/fixtures/` (captured from a
-//! live 2.0.21 server, including one real model turn with a file write).
-//! Field names mirror the wire exactly (camelCase with `ID` suffixes) — structs
-//! carry `#[allow(non_snake_case)]` so the mapping is 1:1 and reviewable
-//! against fixtures. Unknown fields are ignored everywhere (forward compat).
-//!
-//! Governance: lanes may ADD optional fields, never rename/remove without
-//! updating the contract doc together with this file.
-
 #![allow(non_snake_case)]
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-// ============================================================
-// Shared envelopes
-// ============================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Location {
     pub directory: String,
 }
 
-/// Standard 2.0.21 response envelope: `{location?, data}` (+ `cursor` on lists).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Envelope<T> {
     pub data: T,
@@ -34,7 +17,6 @@ pub struct Envelope<T> {
     pub cursor: Option<Cursor>,
 }
 
-/// Pagination cursor (base64 tokens), verified on `GET …/message`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Cursor {
     #[serde(default)]
@@ -43,14 +25,8 @@ pub struct Cursor {
     pub next: Option<String>,
 }
 
-/// GET /api/session/{id}/message response: `{data: [...], cursor?}`.
 pub type MessagesEnvelope = Envelope<Vec<MessageRecord>>;
 
-// ============================================================
-// Sessions & directory
-// ============================================================
-
-/// opencode's wire spelling for "no explicit variant selected".
 pub const DEFAULT_VARIANT: &str = "default";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,16 +46,12 @@ pub struct ModelRef {
 }
 
 impl ModelRef {
-    /// The explicitly selected effort, treating opencode's `"default"`
-    /// sentinel as no variant.
     pub fn effort(&self) -> Option<&str> {
         self.variant
             .as_deref()
             .filter(|variant| *variant != DEFAULT_VARIANT)
     }
 
-    /// Whether two refs select the same provider/model/effort. The wire's
-    /// `"default"` sentinel and an absent variant mean the same selection.
     pub fn same_selection(&self, other: &Self) -> bool {
         self.providerID == other.providerID
             && self.id == other.id
@@ -95,7 +67,6 @@ where
     Ok(variant.filter(|variant| variant != DEFAULT_VARIANT))
 }
 
-/// POST /api/session body (fields optional unless noted).
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionCreateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,8 +82,6 @@ pub struct SessionCreateRequest {
     pub metadata: Option<Value>,
 }
 
-/// Session info (create/get/list item). Loose on purpose — the persisted shape
-/// gained fields across point releases; only `id` is universal.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
@@ -124,9 +93,6 @@ pub struct SessionInfo {
     pub version: Option<Value>,
     #[serde(default)]
     pub subpath: Option<Value>,
-    /// Parent (subagent) session id — present on CHILD sessions.
-    /// Release 0.7.0: a loaded child's own prompt must never trigger
-    /// turn-scoped staging (`--zed-git-add`).
     #[serde(default)]
     pub parentID: Option<String>,
     #[serde(default)]
@@ -145,7 +111,6 @@ pub struct SessionInfo {
     pub time: Option<Value>,
 }
 
-/// GET /api/model item (fixture: models.json).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -154,27 +119,19 @@ pub struct ModelInfo {
     pub providerID: String,
     #[serde(default)]
     pub name: Option<String>,
-    /// Per-model token limits (`limit.context` = the context-window size the
-    /// usage mapping reports as `size`; Release 0.8.4).
     #[serde(default)]
     pub limit: Option<ModelLimit>,
-    /// Named model presets (`low` / `medium` / `high` / `max` / `none` / …).
-    /// opencode models reasoning effort as a variant of the model; an absent
-    /// variant means the provider default.
     #[serde(default)]
     pub variants: Vec<ModelVariant>,
 }
 
-/// One entry of a model's `variants[]` catalog array.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelVariant {
     pub id: String,
 }
 
-/// One model-catalog `limit` object (Release 0.8.4).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelLimit {
-    /// Context-window size in tokens.
     #[serde(default)]
     pub context: Option<u64>,
 }
@@ -192,18 +149,9 @@ pub struct ProviderInfo {
     pub package: Option<String>,
 }
 
-// Command/skill shapes: model from fixtures when needed (agents.json).
-// Untyped for now — the bridge's ACP surface (commands/skills) can start
-// from these raw values. `AgentInfo` is the typed catalog entry below
-// (Wave 6b).
 pub type CommandInfo = Value;
 pub type SkillInfo = Value;
 
-// ============================================================
-// Prompt & inbox
-// ============================================================
-
-/// POST /api/session/{id}/prompt body.
 #[derive(Debug, Clone, Serialize)]
 pub struct PromptRequest {
     pub text: String,
@@ -257,8 +205,6 @@ impl PromptFile {
     }
 }
 
-/// Prompt response payload — the enqueued user message. The turn itself plays
-/// out on the event stream; this returns immediately.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboxUserMessage {
     pub id: String,
@@ -278,18 +224,10 @@ pub struct InboxUserMessage {
 pub struct InboxPayload {
     #[serde(default)]
     pub text: Option<String>,
-    /// Attachments of the enqueued message — the server FORWARDS the
-    /// prompt's `files` here (live-verified 2026-10-03: `POST
-    /// /api/session/{id}/prompt` with a `files` body echoes them in the
-    /// `session.inbox.enqueued` payload, same shape as message-record
-    /// `files[]`). Released 0.7.2: the background listener projects them
-    /// as ResourceLink chunks for REMOTE prompts.
     #[serde(default)]
     pub files: Option<Vec<AttachmentFile>>,
 }
 
-/// `session.inbox.enqueued` — a message entered the session's inbox
-/// The item supplies the message content; `InboxDelivered` confirms delivery.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboxEnqueued {
     pub inboxID: String,
@@ -313,13 +251,6 @@ pub struct InboxEventItem {
     pub payload: Option<InboxPayload>,
 }
 
-// ============================================================
-// Forms (Release 0.8.5)
-// ============================================================
-
-/// One selectable answer of a form field — opencode `Form.Option`
-/// (`packages/schema/src/form.ts`): answer `value`, human `label`, optional
-/// `description`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FormOption {
     pub value: String,
@@ -328,9 +259,6 @@ pub struct FormOption {
     pub description: Option<String>,
 }
 
-/// One visibility condition (`Form.When`): the field is active only when a
-/// previously defined field's answer equals/not-equals `value`. Any present
-/// `when` makes the field unrepresentable for elicitation.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormWhen {
@@ -339,9 +267,6 @@ pub struct FormWhen {
     pub value: serde_json::Value,
 }
 
-/// A form field — opencode `Form.Field` on the wire is a `type`-discriminated
-/// union; decoded as such so representability/schema translation (Release
-/// 0.8.5, `acp/form.rs`) can rely on the per-type optional fields.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum FormField {
@@ -353,11 +278,6 @@ pub enum FormField {
     External(FormExternalField),
 }
 
-/// Shared base of every non-external form field.
-///
-/// `required`/`hidden`/`custom` are booleans on the wire, defaults `false`
-/// when absent (the live `question` tool emits only key/title/description/
-/// type/options/custom).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormStringField {
@@ -388,7 +308,6 @@ pub struct FormStringField {
     pub custom: Option<bool>,
 }
 
-/// `Form.NumberField` — minimum/maximum/default are wire numbers.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormNumberField {
@@ -411,8 +330,6 @@ pub struct FormNumberField {
     pub default: Option<f64>,
 }
 
-/// `Form.IntegerField` — bounds/decimal-surface like the number field (wire
-/// numbers; the SDK integer schema serializes them as integers).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormIntegerField {
@@ -435,7 +352,6 @@ pub struct FormIntegerField {
     pub default: Option<i64>,
 }
 
-/// `Form.BooleanField`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormBooleanField {
@@ -454,7 +370,6 @@ pub struct FormBooleanField {
     pub default: Option<bool>,
 }
 
-/// `Form.MultiselectField` — options are REQUIRED on the wire.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormMultiselectField {
@@ -480,8 +395,6 @@ pub struct FormMultiselectField {
     pub default: Option<Vec<String>>,
 }
 
-/// `Form.ExternalField` — a link instead of an input; makes the whole form
-/// unrepresentable (never elicited).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormExternalField {
@@ -493,14 +406,11 @@ pub struct FormExternalField {
     pub description: Option<String>,
 }
 
-/// A `form.created` event's payload (`{form: Form.Info}`). `metadata` is an
-/// open record — the elicitation gates read `kind` and `tool.id` out of it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FormCreated {
     pub form: FormInfo,
 }
 
-/// `Form.Info` — the full form as the event stream carries it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FormInfo {
     pub id: String,
@@ -511,34 +421,23 @@ pub struct FormInfo {
     pub fields: Vec<FormField>,
 }
 
-/// `form.replied` — the form was answered (by this bridge's own reply or
-/// elsewhere). Decoded and ignored: the asker resumes on its own.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FormReplied {
     pub id: String,
     pub sessionID: String,
 }
 
-/// `form.cancelled` — decoded and ignored (the asker learned nobody
-/// answered).
 #[derive(Debug, Clone, Deserialize)]
 pub struct FormCancelled {
     pub id: String,
     pub sessionID: String,
 }
 
-/// POST /api/session/{id}/form/{formID}/reply body (Release 0.8.5) — the
-/// answer object keyed by field key (string/number/bool/string[]).
 #[derive(Debug, Clone, Serialize)]
 pub struct FormReplyRequest {
     pub answer: serde_json::Map<String, serde_json::Value>,
 }
 
-// ============================================================
-// Permission
-// ============================================================
-
-/// POST /api/session/{id}/permission/{requestID}/reply body (openapi enum).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionReply {
@@ -554,13 +453,6 @@ pub struct PermissionReplyRequest {
     pub message: Option<String>,
 }
 
-// ============================================================
-// Persisted messages (GET /api/session/{id}/message)
-// ============================================================
-
-/// Heterogeneous message record, discriminated by `type`. Loose struct: record
-/// kinds beyond user/assistant (execution outcomes, model switches) parse fine
-/// and are skipped by kind match in the mapping layer.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageRecord {
     #[serde(rename = "type")]
@@ -576,10 +468,8 @@ pub struct MessageRecord {
     /// Release 0.7.2: replayed user records restore the attachments.
     #[serde(default)]
     pub files: Option<Vec<AttachmentFile>>,
-    // user
     #[serde(default)]
     pub text: Option<String>,
-    // assistant
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -596,10 +486,6 @@ pub struct MessageRecord {
     pub tokens: Option<Usage>,
     #[serde(default)]
     pub time: Option<Value>,
-    // compaction (issue #3): `kind: "compaction"` records discriminate on
-    // `status` (running/completed/failed); `summary` is the retained
-    // summary text (completed only). The message's own `id` serves as the
-    // replayed compaction's `compactionId`.
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -610,8 +496,6 @@ pub struct MessageRecord {
     pub error: Option<StructuredError>,
 }
 
-/// One user-message attachment entry (`files[]` on user message records and
-/// on `session.inbox.enqueued` payloads — identical wire shape).
 #[derive(Debug, Clone, Deserialize)]
 pub struct AttachmentFile {
     /// Display name (the chip label, e.g. `notes.txt`). OPTIONAL on the wire
@@ -628,7 +512,6 @@ pub struct AttachmentFile {
     pub source: Option<AttachmentSource>,
 }
 
-/// The attachment's `source` object: `{"type": "uri", "uri": "file://…"}`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AttachmentSource {
     #[serde(rename = "type", default)]
@@ -637,8 +520,6 @@ pub struct AttachmentSource {
     pub uri: Option<String>,
 }
 
-/// Assistant part, discriminated by `type`. `Unknown` swallows part kinds the
-/// bridge does not map (keeps deserialization forward-compatible).
 /// NOTE: tagged-enum variant matching is case-sensitive — `rename_all` maps
 /// `Text`→`"text"` etc.; without it a mismatch falls SILENTLY into `Unknown`.
 #[derive(Debug, Clone, Deserialize)]
@@ -669,19 +550,17 @@ pub enum Part {
     Unknown,
 }
 
-/// Tool state machine, discriminated by `status` (openapi: Session.Message.ToolState.*).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolState {
-    /// Input still streaming as raw JSON text.
-    Streaming { input: String },
-    /// Executing.
+    Streaming {
+        input: String,
+    },
     Running {
         input: Value,
         #[serde(default)]
         metadata: Option<Value>,
     },
-    /// Finished successfully.
     Completed {
         input: Value,
         #[serde(default)]
@@ -689,7 +568,6 @@ pub enum ToolState {
         #[serde(default)]
         metadata: Option<ToolMetadata>,
     },
-    /// Failed.
     Error {
         input: Value,
         error: StructuredError,
@@ -701,8 +579,6 @@ pub enum ToolState {
 }
 
 impl ToolState {
-    /// Parsed input of a call that has one (every state except a streaming
-    /// raw-JSON input).
     pub fn input(&self) -> Option<&Value> {
         match self {
             Self::Streaming { .. } => None,
@@ -713,8 +589,6 @@ impl ToolState {
     }
 }
 
-/// Tool result content block. `"type":"text"` is the only kind observed;
-/// others fall into `Unknown`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolContent {
@@ -751,10 +625,6 @@ pub struct StructuredError {
     pub message: Option<String>,
 }
 
-// ============================================================
-// Tool metadata — the #52636 diff-fix data source (2.0.21 shape)
-// ============================================================
-
 /// `session.tool.success` / persisted completed-tool `state.metadata`.
 ///
 /// VERIFIED (single-file `write`): `filediff` object + `diff` string + `title`.
@@ -762,28 +632,18 @@ pub struct StructuredError {
 /// if a live probe shows one, extend with a `filediffs: Vec<FileDiff>` field.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ToolMetadata {
-    /// Unified patch (SVN-style `Index:` header) as a single string.
     #[serde(default)]
     pub diff: Option<String>,
-    /// Structured single-file diff.
     #[serde(default)]
     pub filediff: Option<FileDiff>,
-    /// Structured per-file diffs — the apply_patch payload (core 2.0.21 +
-    /// aft share this shape). Authoritative when present: the bridge never
-    /// falls back to the combined `diff` string.
     #[serde(default)]
     pub files: Option<Vec<FileEntry>>,
-    /// Display title for the tool call (e.g. "hello-acp-test.txt").
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub truncated: Option<bool>,
     #[serde(default)]
     pub diagnostics: Option<Value>,
-    // Release 0.8.5: shell-tool completion metadata (live-probed shapes from
-    // the opencode bash tool): `status` ("completed" | "running"), `exit`
-    // (process exit code), `signal` (termination signal, optional),
-    // `shellID` (the shell instance behind the call).
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -814,23 +674,16 @@ pub struct ToolMetadata {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
-    /// aft dialect: absolute path — authoritative when present (never
-    /// derived from the `Index:` header of `patch`).
     #[serde(default)]
     pub file_path: Option<String>,
-    /// core dialect: the entry's resource path, resolved against the
-    /// session directory by the diff mapping (the official adapter does the
-    /// same: `absolutePath(file.file, cwd)`).
     #[serde(default)]
     pub file: Option<String>,
-    /// Project-relative path (display use).
     #[serde(default)]
     pub relative_path: Option<String>,
     /// aft dialect kind: `"add"` is wire-verified; `"delete"` is modeled
     /// from the core source, not wire-verified.
     #[serde(default, rename = "type")]
     pub r#type: Option<String>,
-    /// core dialect kind: `"added"` / `"deleted"` / `"modified"`.
     #[serde(default)]
     pub status: Option<String>,
     /// This file's own `Index:`-format patch section (same source text as
@@ -842,15 +695,11 @@ pub struct FileEntry {
     pub additions: Option<u64>,
     #[serde(default)]
     pub deletions: Option<u64>,
-    /// Not observed on the wire — carried for forward compatibility only,
-    /// not used by the diff mapping.
     #[serde(default)]
     pub move_path: Option<String>,
 }
 
 impl FileEntry {
-    /// The entry's path in either dialect. `filePath` wins when both appear
-    /// (it is the absolute one; core's `file` is usually session-relative).
     pub fn path(&self) -> Option<&str> {
         self.file_path
             .as_deref()
@@ -858,8 +707,6 @@ impl FileEntry {
             .filter(|p| !p.is_empty())
     }
 
-    /// The entry's change kind in either dialect (`type`, then core's
-    /// `status`). Callers match on both vocabularies.
     pub fn kind(&self) -> Option<&str> {
         self.r#type.as_deref().or(self.status.as_deref())
     }
@@ -867,7 +714,6 @@ impl FileEntry {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FileDiff {
-    /// Absolute path of the changed file.
     #[serde(default)]
     pub file: Option<String>,
     /// Unified patch (SVN-style `Index:` header). Note: new files carry a
@@ -879,10 +725,6 @@ pub struct FileDiff {
     #[serde(default)]
     pub deletions: Option<u64>,
 }
-
-// ============================================================
-// Usage
-// ============================================================
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Usage {
@@ -904,12 +746,6 @@ pub struct CacheUsage {
     pub write: Option<u64>,
 }
 
-// ============================================================
-// SSE events
-// ============================================================
-
-/// Raw SSE frame. `data` is decoded lazily by `decode_event` so unknown event
-/// types (plugin `rpc.*`, future types) skip without error.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EventEnvelope {
     #[serde(default)]
@@ -925,8 +761,6 @@ pub struct EventEnvelope {
     pub durable: Option<Value>,
 }
 
-/// Typed payloads for the event kinds the bridge consumes (all verified on the
-/// wire except where noted). Payload field sets are the observed supersets.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionRef {
     pub sessionID: String,
@@ -1066,7 +900,6 @@ pub struct ToolInputStarted {
 pub struct ToolInputEnded {
     #[serde(flatten)]
     pub base: ToolRef,
-    /// Raw input JSON as a string (parse with serde_json when needed).
     pub text: String,
 }
 
@@ -1105,33 +938,23 @@ pub struct ToolProgress {
     pub metadata: Option<ToolProgressMeta>,
 }
 
-/// Tolerant decode of the progress metadata object (unknown keys ignored).
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ToolProgressMeta {
     #[serde(default)]
     pub sessionID: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
-    /// Release 0.8.5: the shell instance id (`sh_*`) a bash/shell tool call
-    /// reports while running — the terminal output poller key.
     #[serde(default)]
     pub shellID: Option<String>,
 }
 
-/// Payload of a `session.tool.failed` event: a tool call ended in error.
-/// Official-adapter shape (`{assistantMessageID, error, …}`); extra fields
-/// are tolerated so an unobserved real shape degrades to a silent skip.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolRefError {
     #[serde(flatten)]
     pub base: ToolRef,
     pub error: StructuredError,
-    /// Release 0.8.5: the tool's output parts, when the wire carries them
-    /// (official `errorToolUpdate` maps them like success content).
     #[serde(default)]
     pub content: Option<Vec<ToolContent>>,
-    /// Release 0.8.5: the tool's completion metadata (diffs, shell
-    /// status/exit) — mirrored into the failed update's rawOutput.
     #[serde(default)]
     pub metadata: Option<ToolMetadata>,
 }
@@ -1155,9 +978,6 @@ pub struct StepFailed {
     pub tokens: Option<Usage>,
 }
 
-/// Payload of a `session.retry.scheduled` event. Field set taken from the
-/// official adapter's session_info_update mapping; wire-unknown — all fields
-/// tolerant so a different real shape degrades to a silent skip.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RetryScheduled {
     pub sessionID: String,
@@ -1169,9 +989,6 @@ pub struct RetryScheduled {
     pub error: Option<StructuredError>,
 }
 
-/// Payload of a `session.compaction.started` event (wire-captured in
-/// tests/fixtures/compaction.sse.jsonl: `{sessionID, reason, recent,
-/// inputID}`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionStarted {
     pub sessionID: String,
@@ -1195,16 +1012,10 @@ pub struct CompactionEnded {
     pub reason: Option<String>,
     #[serde(default)]
     pub inputID: Option<String>,
-    /// The retained summary (issue #3 — feeds the ACP `compaction_update`
-    /// `summary` field when the client advertised `session.compaction`).
     #[serde(default)]
     pub text: Option<String>,
 }
 
-/// Payload of the ephemeral `session.compaction.delta` event
-/// (`{sessionID, text}`): one streamed fragment of the summary being
-/// generated. Present in both the 2.0.21 and 2.4.6 schemas; never decoded
-/// before issue #3.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionDelta {
     pub sessionID: String,
@@ -1212,9 +1023,6 @@ pub struct CompactionDelta {
     pub text: String,
 }
 
-/// Payload of a `session.compaction.failed` event (wire-captured in
-/// tests/fixtures/compaction.sse.jsonl: `{sessionID, reason, inputID,
-/// error}`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionFailed {
     pub sessionID: String,
@@ -1234,11 +1042,7 @@ pub struct ModelOrProviderUpdated {}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CatalogUpdated {
-    /// The wire kind ("skill.updated" or "command.updated") — observability
-    /// only; both reload the same catalog.
     pub kind: String,
-    /// The location whose catalog changed. `None` scopes nothing on the wire;
-    /// consumers treat it as "reload every session".
     #[serde(default)]
     pub location: Option<Location>,
 }
@@ -1274,21 +1078,14 @@ pub struct SessionCreated {
     pub location: Option<Value>,
     #[serde(default)]
     pub subpath: Option<Value>,
-    /// Parent session id — present when this is a subagent (child) session
-    /// (wire-verified: spawned sessions carry `parentID` + `title` + `agent`).
     #[serde(default)]
     pub parentID: Option<String>,
-    /// Human-readable title (child sessions carry the task prompt title,
-    /// used for the `${child.title}: …` ACP projection prefix).
     #[serde(default)]
     pub title: Option<String>,
 }
 
-/// The `source` of a permission prompt: the tool call that triggered it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PermissionSource {
-    /// Present in the wire frames (`"type": "tool"`); modeled loosely in
-    /// case other source kinds appear later.
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
     #[serde(default)]
@@ -1296,18 +1093,11 @@ pub struct PermissionSource {
     pub id: String,
 }
 
-/// Payload of a `permission.asked` SSE event (wire shape captured in
-/// tests/fixtures/perm-asked.sse.jsonl): `data.id` is the requestID that the
-/// permission reply must target, `resources` are the human-readable
-/// descriptions of what the tool wanted to run.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PermissionAsked {
-    /// The permission request ID (`per_...`).
     pub id: String,
     pub sessionID: String,
-    /// The permission action kind (`"shell"` for bash tool calls).
     pub action: String,
-    /// Descriptions of the requested operation (e.g. the shell command).
     pub resources: Vec<String>,
     #[serde(default)]
     pub save: Option<Vec<String>>,
@@ -1317,10 +1107,6 @@ pub struct PermissionAsked {
     pub source: Option<PermissionSource>,
 }
 
-/// Payload of a `permission.replied` SSE event — the server echoing the
-/// reply back. The bridge ignores these (it already knows the outcome it
-/// forwarded); the type exists so the event decodes and is skipped
-/// explicitly instead of falling through silently.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PermissionReplied {
     pub sessionID: String,
@@ -1337,7 +1123,6 @@ pub struct PermissionReplied {
 pub struct AgentInfo {
     pub id: String,
     pub name: String,
-    /// `subagent` | `primary` | `all`.
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
@@ -1348,33 +1133,18 @@ pub struct AgentInfo {
     pub model: Option<ModelRef>,
 }
 
-/// Payload of the `session.agent.selected` SSE event (wire-verified on
-/// 2.0.21): the agent running a session changed. Emitted for both own
-/// switches (the bridge's own `/agent` POST echo) and remote switches
-/// (UI/settings); the ACP layer suppresses the own-switch echo.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionAgentSelected {
     pub sessionID: String,
     pub agent: String,
 }
 
-/// Payload of the `session.model.selected` SSE event (wire shape captured in
-/// tests/fixtures/perm-asked.sse.jsonl): the model running a session changed.
-/// Emitted after `POST /api/session/{id}/model` (own-switch echo) and on
-/// remote switches; the ACP layer drives the model config-option state from
-/// it, with the own-switch echo suppressed via the tracked model.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionModelSelected {
     pub sessionID: String,
     pub model: ModelRef,
 }
 
-/// Typed decoding of the event kinds the bridge maps to ACP updates.
-///
-/// The `permission.*` pair is verified on the wire (both fixtures in
-/// tests/fixtures/): `permission.asked` drives the ACP permission flow in
-/// `acp::agent`, `permission.replied` is the server echo of the bridge's own
-/// reply and is deliberately ignored by the mapping layer.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     StreamDisconnected,
@@ -1382,111 +1152,61 @@ pub enum SessionEvent {
         event: Box<SessionEvent>,
         message_id: String,
     },
-    // turn lifecycle
     ExecutionStarted(SessionRef),
     ExecutionSucceeded(SessionRef),
     ExecutionFailed(ExecutionFailed),
-    /// Cancellation path (official `session.execution.interrupted`); mapped
-    /// to stopReason cancelled.
     ExecutionInterrupted(SessionRef),
-    /// A background shell, subagent, or media job changed state.
     JobUpdated(JobUpdated),
-    // permissions
     PermissionAsked(PermissionAsked),
-    /// Server echo of a reply the bridge itself sent — ignored, decoded only.
     PermissionReplied(PermissionReplied),
-    // steps
     StepStarted(StepStarted),
     StepStreamed(MessageRef),
     StepEnded(StepEnded),
-    // text
     TextStarted(OrdinalRef),
     TextDelta(TextDelta),
     TextEnded(TextEnded),
-    // reasoning
     ReasoningStarted(ReasoningStarted),
     ReasoningDelta(TextDelta),
     ReasoningEnded(TextEnded),
-    // tools
     ToolInputStarted(ToolInputStarted),
     ToolInputEnded(ToolInputEnded),
     ToolCalled(ToolCalled),
     ToolProgress(ToolProgress),
     ToolSuccess(ToolSuccess),
-    /// Failure kind for a tool call (`session.tool.failed`, consumed by the
-    /// official 2.0.21 adapter; not yet on the bridge's own captures —
-    /// decoded tolerantly so a wrong field shape degrades to a silent skip).
     ToolFailed(ToolRefError),
-    // steps
     /// `session.step.failed` — per-step error path (wire-verified to exist in
     /// the 2.0.21 event processors; NOT consumed by the official ACP adapter,
     /// which surfaces step errors via `session.execution.failed`).
     StepFailed(StepFailed),
-    /// `session.retry.scheduled` — server scheduled an automatic retry.
     RetryScheduled(RetryScheduled),
-    /// `session.compaction.started` — compaction of the session began.
     CompactionStarted(CompactionStarted),
-    /// `session.compaction.delta` — a streamed fragment of the summary the
-    /// compaction is generating (ephemeral; never persisted).
     CompactionDelta(CompactionDelta),
-    /// `session.compaction.ended` — compaction finished; carries the
-    /// retained summary text.
     CompactionEnded(CompactionEnded),
-    /// `session.compaction.failed` — compaction could not run.
     CompactionFailed(CompactionFailed),
-    // catalog
-    /// `model.updated {}` — the model directory changed; clients refresh
-    /// the model catalog.
     ModelUpdated(ModelOrProviderUpdated),
-    /// `provider.updated {}` — the provider directory changed; clients
-    /// refresh the model catalog.
     ProviderUpdated(ModelOrProviderUpdated),
     /// `skill.updated` / `command.updated` — a command/skill catalog source
     /// changed (official adapter reloads its catalog on both). The payload
     /// is empty; the scoping directory rides on the event envelope, so the
     /// frame decoder builds this variant directly (see `sse::decode_frame`).
     CatalogUpdated(CatalogUpdated),
-    // meta
     UsageUpdated(UsageUpdated),
     Renamed(SessionRenamed),
     SessionCreated(SessionCreated),
-    /// `session.agent.selected` — the session's agent changed (own-switch
-    /// echo or remote switch). Not mapped to an ACP update by the mapping
-    /// layer: the agent layer consumes it for `current_mode_update`
-    /// tracking (with echo suppression).
     AgentSelected(SessionAgentSelected),
-    /// `session.model.selected` — the session's model changed (own-switch
-    /// echo or remote switch). Not mapped to an ACP update by the mapping
-    /// layer: the agent layer consumes it for the model config-option state
-    /// (with echo suppression).
     ModelSelected(SessionModelSelected),
-    // inbox
-    /// `session.inbox.enqueued` — a message entered the session's inbox.
-    /// Decoded for the Release 0.5.0 background listener (the remote
-    /// frontend's user message); the per-turn mapping layer maps it to
-    /// nothing (the ACP client authored the local prompt itself).
     InboxEnqueued(InboxEnqueued),
     InboxDelivered(InboxDelivered),
-    // forms (Release 0.8.5)
-    /// `form.created` — a form was raised (the `question` tool's
-    /// forms.ask). Consumed by the agent layer as an `elicitation/create`
-    /// bridge, never mapped to an update.
     FormCreated(FormCreated),
-    /// `form.replied` — decoded to ignore (the asker resumes on its own).
     FormReplied(FormReplied),
-    /// `form.cancelled` — decoded to ignore.
     FormCancelled(FormCancelled),
 }
 
-/// Payload of `experimental.job.updated`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct JobUpdated {
     pub info: JobInfo,
 }
 
-/// The subset of a background job needed to gate turn completion. The wire
-/// has a discriminated union (`shell`, `subagent`, `image`, `video`,
-/// `codemode`); keeping the common fields loose tolerates every kind.
 #[derive(Debug, Clone, Deserialize)]
 pub struct JobInfo {
     pub id: String,
@@ -1510,9 +1230,6 @@ fn parse<T: serde::de::DeserializeOwned>(kind: &str, x: &Value) -> Option<T> {
     }
 }
 
-/// Decode an SSE frame's `data` into a typed event. Returns `None` for kinds
-/// the bridge does not consume (including plugin `rpc.*` traffic and any
-/// future/unverified types) — callers must skip those silently.
 pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
     match kind {
         "session.execution.started" => parse(kind, data).map(SessionEvent::ExecutionStarted),
@@ -1583,15 +1300,10 @@ mod tests {
         .expect("model ref parses");
         assert_eq!(explicit.variant.as_deref(), Some("high"));
 
-        // Clearing the variant serializes as an omitted field, matching the
-        // model-switch wire the bridge sends.
         let value = serde_json::to_value(&model).expect("serialize");
         assert!(value.get("variant").is_none());
     }
 
-    /// The full successful tool turn capture must decode end-to-end: every
-    /// frame parses as an envelope, every ACP-relevant kind decodes.
-    /// Skipped-by-design kinds: plugin `rpc.*` and `server.connected`.
     #[test]
     fn decode_tool_turn_capture() {
         let raw = include_str!("../tests/fixtures/sse-tool-turn.sse");
@@ -1625,9 +1337,6 @@ mod tests {
         );
     }
 
-    /// Release 0.8.5: the synthetic form capture decodes end-to-end — the
-    /// `form.created` frame carries the full discriminated field union, the
-    /// reply/cancel frames decode (and are ignored by the mapping layer).
     #[test]
     fn decode_completion_and_background_job_events() {
         let updated = decode_event(
@@ -1682,7 +1391,6 @@ mod tests {
             tool.get("id").and_then(Value::as_str),
             Some("call_question_1")
         );
-        // The discriminated union decodes per-type.
         assert_eq!(created.form.fields.len(), 2);
         let FormField::String(s0) = &created.form.fields[0] else {
             panic!("q0 is a string field")
@@ -1700,9 +1408,6 @@ mod tests {
         assert!(matches!(&events[2], SessionEvent::FormCancelled(_)));
     }
 
-    /// Wave 3: the captured permission-ask turn must decode end-to-end, and
-    /// the ask frame must expose the exact fields the ACP mapping needs
-    /// (requestID `data.id`, tool-call source, shell action + command).
     #[test]
     fn decode_permission_asked_capture() {
         let raw = include_str!("../tests/fixtures/perm-asked.sse.jsonl");
@@ -1765,9 +1470,6 @@ mod tests {
         );
     }
 
-    /// Wave 3: the post-reply resume capture decodes fully, including the
-    /// `permission.replied` echo (which the bridge ignores) and the turn's
-    /// terminal `session.execution.succeeded`.
     #[test]
     fn decode_permission_replied_resume_capture() {
         let raw = include_str!("../tests/fixtures/perm-replied-resume.sse.jsonl");
@@ -1817,12 +1519,6 @@ mod tests {
         );
     }
 
-    /// Wave 4: the live-captured subagent (child-session) turn must decode
-    /// end-to-end. Wire facts pinned by this fixture:
-    ///   • child events flow in the shared stream under the CHILD's own
-    ///     sessionID (no marker on the tool events themselves),
-    ///   • `session.created` announces each child with `parentID` + `title`,
-    ///   • `model.updated` / `provider.updated` carry an empty payload `{}`.
     #[test]
     fn decode_subagent_child_capture() {
         let raw = include_str!("../tests/fixtures/subagent-child.sse.jsonl");
@@ -1868,8 +1564,6 @@ mod tests {
                 SessionEvent::ProviderUpdated(_) => saw_provider_updated = true,
                 _ => {}
             }
-            // Count tool-kind frames under a child sessionID (not the main
-            // fixture session). The fixture has one parent + two children.
             if matches!(
                 env.kind.as_str(),
                 "session.tool.input.started"
@@ -1902,12 +1596,8 @@ mod tests {
         );
     }
 
-    /// Release 0.8.0: `step.ended.files` decodes defensively — a string
-    /// array decodes, anything else degrades to `None` (never breaks the
-    /// whole event decode).
     #[test]
     fn step_ended_files_decode_defensively() {
-        // The real wire shape: a string array of worktree-relative paths.
         let good: StepEnded = serde_json::from_value(serde_json::json!({
             "sessionID": "ses_x",
             "assistantMessageID": "msg_1",
@@ -1920,8 +1610,6 @@ mod tests {
             Some(vec!["notes.txt".to_string(), "sub/a.txt".to_string()])
         );
 
-        // A future dialect change must not break the event: non-array →
-        // None, non-string entries → None, absent → None.
         let bad: StepEnded = serde_json::from_value(serde_json::json!({
             "sessionID": "ses_x",
             "assistantMessageID": "msg_1",
@@ -1946,8 +1634,6 @@ mod tests {
         assert_eq!(absent.files, None);
     }
 
-    /// Wave 4: the live-captured compaction turn (POST /api/session/…/compact)
-    /// — `session.compaction.started` / `session.compaction.failed` shapes.
     #[test]
     fn decode_compaction_capture() {
         let raw = include_str!("../tests/fixtures/compaction.sse.jsonl");
@@ -2009,9 +1695,6 @@ mod tests {
         );
     }
 
-    /// Issue #3: `session.compaction.delta` (streamed summary fragment) and
-    /// the ended event's retained `text` decode per the 2.0.21/2.4.6 server
-    /// schemas (`ended`: `{sessionID, reason, model?, text, recent?, …}`).
     #[test]
     fn decode_compaction_delta_and_ended_text() {
         let delta: SessionEvent = decode_event(
@@ -2045,8 +1728,6 @@ mod tests {
         };
         assert_eq!(e.text.as_deref(), Some("## Objective\n- ship it"));
 
-        // Tolerant: an ended frame without the optional lanes (native
-        // provider compaction carries empty text) still decodes.
         let bare: SessionEvent = decode_event(
             "session.compaction.ended",
             &serde_json::json!({ "sessionID": "ses_x", "text": "" }),
@@ -2058,8 +1739,6 @@ mod tests {
         assert_eq!(e.text.as_deref(), Some(""));
     }
 
-    /// Issue #3: `kind: "compaction"` message records decode with their
-    /// `status` / `summary` / `error` lanes (the replay source).
     #[test]
     fn decode_compaction_message_records() {
         let completed: MessageRecord = serde_json::from_value(serde_json::json!({
@@ -2091,8 +1770,6 @@ mod tests {
             Some("Nothing to compact yet")
         );
 
-        // Non-compaction records keep their tolerant shape (the new lanes
-        // stay None).
         let user: MessageRecord = serde_json::from_value(serde_json::json!({
             "type": "user",
             "id": "msg_u",
@@ -2104,7 +1781,6 @@ mod tests {
         assert!(user.error.is_none());
     }
 
-    /// The persisted tool part must expose the diff-fix data source.
     #[test]
     fn persisted_tool_part_carries_filediff() {
         let raw = include_str!("../tests/fixtures/messages-tool-turn.json");
@@ -2137,10 +1813,6 @@ mod tests {
         assert!(found, "fixture must contain a completed tool part");
     }
 
-    // ======================= Wave 5: aft hoist dialect =======================
-
-    /// Parse every frame of an aft capture, returning the decoded
-    /// `ToolSuccess` events (in fixture order).
     fn decode_aft_capture(path: &str) -> Vec<(String, ToolSuccess)> {
         let raw = aft_fixture(path);
         let mut successes = Vec::new();
@@ -2167,8 +1839,6 @@ mod tests {
             match decode_event(&env.kind, &env.data) {
                 Some(SessionEvent::ToolSuccess(t)) => successes.push((env.kind.clone(), t)),
                 Some(_) => decoded_kinds += 1,
-                // After the dto.rs additions for Wave 5 there must be NO
-                // frame left that silently falls into `Unknown`.
                 None => panic!("frame kind `{}` must decode to a typed event", env.kind),
             }
         }
@@ -2187,14 +1857,10 @@ mod tests {
         }
     }
 
-    /// aft read/edit/apply_patch turn: every success decodes with typed
-    /// content (no `Unknown` escapes); the edit carries BOTH `filediff` and
-    /// `diff`, while apply_patch carries only the `diff` fallback string.
     #[test]
     fn decode_aft_tool_turn_capture() {
         let successes = decode_aft_capture("aft-tool-turn");
         assert_eq!(successes.len(), 3, "read + edit + apply_patch");
-        // Every content part is typed; none escaped to Unknown.
         for (_, t) in &successes {
             if let Some(content) = &t.content {
                 assert!(
@@ -2221,8 +1887,6 @@ mod tests {
             patch_meta.diff.is_some(),
             "apply_patch carries only the diff string"
         );
-        // files[] — the structured apply_patch payload — must decode with
-        // its wire field names (`filePath`/`relativePath`/`type`/`patch`).
         let files = patch_meta
             .files
             .as_ref()
@@ -2245,13 +1909,9 @@ mod tests {
         assert_eq!(entry.additions, Some(1));
         assert_eq!(entry.deletions, Some(0));
         assert_eq!(entry.move_path, None, "movePath not on the wire");
-        // The edit carries no files[] (filediff is its shape).
         assert!(edit_meta.files.is_none(), "edit has no files[]");
     }
 
-    /// aft image read: the `{"type":"file","uri":"data:…;base64,…",
-    /// "mime":"image/png"}` part decodes to the File variant (the aft
-    /// hoist's only wire deviation from core — fields on the wire shape).
     #[test]
     fn decode_aft_image_read_capture() {
         let successes = decode_aft_capture("aft-image-read");

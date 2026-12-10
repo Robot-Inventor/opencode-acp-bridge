@@ -1,21 +1,3 @@
-//! SSE event stream client for `GET /api/event`.
-//!
-//! The server speaks `text/event-stream`: `data: {json}` frames, keep-alive
-//! `: heartbeat` comment lines, no Last-Event-ID replay (see
-//! `docs/opencode-api.md`). Connection loss is retried forever with
-//! exponential backoff (1 s → 2 s → 4 s → capped at 5 s, reset after a
-//! successful connection).
-//!
-//! Frames are decoded in two steps (per the contract): `dto::EventEnvelope`,
-//! then [`dto::decode_event`]. Unconsumed kinds (plugin `rpc.*`, future
-//! types) are skipped silently; malformed frames are logged and skipped.
-//!
-//! All logging goes through `tracing` (stderr) — stdout is reserved for the
-//! ACP JSON-RPC channel, so this module never prints to stdout.
-//!
-//! `#![allow(dead_code)]`: the stream is consumed by the ACP mapping in
-//! Wave 2; until then the binary crate flags it as unused. Remove when wired.
-
 #![allow(dead_code)]
 
 use crate::dto::{self, EventEnvelope, SessionEvent, decode_event};
@@ -27,15 +9,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-/// Backoff cap: 5 s between reconnect attempts.
 const BACKOFF_CAP_SECS: u64 = 5;
 
-/// One decoded SSE frame: envelope → typed event.
-///
-/// `skill.updated` / `command.updated` are built straight from the envelope
-/// (empty wire payload; the scoping directory is an envelope field — see
-/// [`dto::CatalogUpdated`]). Every other kind routes through
-/// [`dto::decode_event`] with its `data` payload.
 fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
     match envelope.kind.as_str() {
         "skill.updated" | "command.updated" => {
@@ -66,19 +41,12 @@ fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
     }
 }
 
-/// Two-step decode of one SSE `data:` frame payload.
-///
-/// Returns `None` both for unconsumed event kinds (`rpc.*`, unknown types —
-/// skipped silently by design) and for unparseable frames. The pure function
-/// is also the unit-test seam: fixtures feed raw payloads straight in.
 pub fn decode_frame(payload: &str) -> Option<SessionEvent> {
     serde_json::from_str::<EventEnvelope>(payload)
         .ok()
         .and_then(decode_envelope)
 }
 
-/// Like [`decode_frame`], but logs malformed envelopes at warn level.
-/// Unknown-but-valid kinds are still skipped silently.
 fn decode_frame_traced(payload: &str) -> Option<SessionEvent> {
     match serde_json::from_str::<EventEnvelope>(payload) {
         Ok(envelope) => decode_envelope(envelope),
@@ -89,12 +57,8 @@ fn decode_frame_traced(payload: &str) -> Option<SessionEvent> {
     }
 }
 
-/// The transport-error parameter for [`EventStreamError`]: reqwest failures
-/// surface through this variant.
 type StreamError = EventStreamError<reqwest::Error>;
 
-/// Open one SSE connection. No per-request timeout (the stream is
-/// long-lived); the client-level connect timeout still applies.
 async fn open_event_stream(
     client: &OpencodeClient,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>, ApiError> {
@@ -126,9 +90,6 @@ async fn open_event_stream(
     Ok(Box::pin(resp.bytes_stream().eventsource()))
 }
 
-/// Reconnect delay for the n-th attempt: 1 s, 2 s, 4 s, then 5 s cap.
-/// `pub(crate)`: the background listener (Release 0.5.0) reuses the same
-/// escalation for its initial-connect retry loop.
 pub(crate) fn backoff(attempt: u32) -> Duration {
     let secs = 2u64
         .saturating_pow(attempt.saturating_sub(1))
@@ -136,12 +97,10 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(secs.max(1))
 }
 
-/// State machine for the reconnect loop.
 enum State {
-    /// Not connected. `attempt` = consecutive failed connect attempts since
-    /// the last established connection (0 = very first connect, no delay).
-    Connect { attempt: u32 },
-    /// Connected; consuming frames from the live stream.
+    Connect {
+        attempt: u32,
+    },
     Streaming {
         inner: Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>,
     },
@@ -174,13 +133,8 @@ pub(crate) async fn event_stream_with(
 ) -> Result<Pin<Box<dyn Stream<Item = SessionEvent> + Send>>, ApiError> {
     let inner = open_event_stream(&client).await?;
     info!("connected to opencode event stream");
-    // unfold produces Option<SessionEvent>; None fills "no event this step"
-    // (reconnect progress, skipped frames) and is filtered below.
     Ok(Box::pin(
         stream::unfold(State::Streaming { inner }, move |state| {
-            // The closure is `FnMut` (invoked per step) and cannot move the
-            // captured client into each future — clone per invocation
-            // (Arc-cheap; only the reconnect arm even uses it).
             let client = current_client();
             async move {
                 let (next_state, item) = match state {
@@ -238,10 +192,6 @@ pub(crate) async fn event_stream_with(
     ))
 }
 
-// ============================================================
-// Unit tests (hermetic: fixtures only, no network)
-// ============================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,8 +245,6 @@ mod tests {
         }
     }
 
-    /// Feed the raw captured turn through the same path the live stream
-    /// uses: `data:` payload → decode_frame.
     fn decode_fixture(raw: &str) -> Vec<SessionEvent> {
         raw.lines()
             .filter_map(|line| {
@@ -321,15 +269,11 @@ mod tests {
             kinds.contains(&"session.execution.succeeded"),
             "turn gate present"
         );
-        // the turn the fixture captured: reasoning → write tool → text reply
         assert!(kinds.contains(&"session.reasoning.delta"));
         assert!(kinds.contains(&"session.tool.input.started"));
         assert!(kinds.contains(&"session.step.ended"));
         assert!(!kinds.contains(&"session.execution.failed"));
 
-        // The captured session's `step.started` spells "no explicit variant"
-        // as `"variant":"default"`; ModelRef deserialization normalizes it so
-        // effort tracking does not flip the picker every turn.
         let step = events
             .iter()
             .find_map(|ev| match ev {
@@ -343,7 +287,6 @@ mod tests {
             "\"default\" is the provider-default sentinel"
         );
 
-        // tool.success carries metadata.filediff (the #52636 diff-fix source)
         let success = events
             .iter()
             .find_map(|ev| match ev {
@@ -373,7 +316,6 @@ mod tests {
         assert_eq!(fd.additions, Some(1));
         assert!(md.title.is_some());
 
-        // text deltas carry actual content
         let saw_done = events.iter().any(|ev| {
             matches!(
                 ev,
@@ -382,7 +324,6 @@ mod tests {
         });
         assert!(saw_done, "text.delta with payload");
 
-        // sanity: a full turn produced a healthy event count
         assert!(
             kinds.len() > 20,
             "expected a real turn, got {}",
@@ -390,9 +331,6 @@ mod tests {
         );
     }
 
-    /// Release 0.9.0: `skill.updated` / `command.updated` decode from the
-    /// envelope — the wire payload is empty and the scoping directory rides
-    /// the envelope (official schema: `ephemeral({type, schema: {}})`).
     #[test]
     fn catalog_updates_decode_from_the_envelope_location() {
         let skill = decode_frame(
@@ -421,8 +359,6 @@ mod tests {
         );
     }
 
-    /// Release 0.8.5: the synthetic form capture round-trips through the
-    /// live decode path (envelope → frame → typed event) with its kinds.
     #[test]
     fn parses_form_fixture_kinds() {
         let raw = include_str!("../../tests/fixtures/form-created.sse.jsonl");
@@ -472,7 +408,6 @@ mod tests {
 
     #[test]
     fn unknown_and_malformed_frames_are_skipped() {
-        // plugin traffic flows on the same stream — must vanish silently
         assert!(decode_frame(r#"{"type":"rpc.aft.statusInvalidated","data":{}}"#).is_none());
         assert!(
             decode_frame(
@@ -480,9 +415,7 @@ mod tests {
             )
             .is_none()
         );
-        // future / unverified kinds
         assert!(decode_frame(r#"{"type":"session.deleted","data":{}}"#).is_none());
-        // malformed JSON
         assert!(decode_frame("not json").is_none());
         assert!(decode_frame("").is_none());
     }

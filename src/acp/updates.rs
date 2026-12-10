@@ -1,9 +1,3 @@
-//! Event → ACP session update mapping (Lane B core).
-//!
-//! Pure functions, no IO — unit-testable without any HTTP/SSE transport.
-//! The session-ID envelope (`SessionNotification.session_id`) is applied by
-//! the agent layer (`agent.rs`); this layer emits bare `SessionUpdate`s.
-//!
 //! Word of caution on the wire: opencode's `session.*` events do NOT carry
 //! ACP-style part IDs, only `{assistantMessageID, ordinal}`. ACP chunks need a
 //! `messageId` — the official adapter emits `${assistantMessageID}:reasoning:`
@@ -37,18 +31,8 @@ use super::diff;
 /// ordinals) is carried inside each event payload.
 #[derive(Debug, Default)]
 pub struct MappingState {
-    /// opencode tool call id → display title (from `session.tool.input.started`).
     tool_titles: HashMap<String, String>,
-    /// opencode tool call id → parsed tool input, for the ACP permission
-    /// prompt (Wave 3: `state.input` of the pending tool call). Populated
-    /// best-effort from `session.tool.input.ended` (raw JSON text) and
-    /// authoritatively from `session.tool.called` (parsed input object).
-    /// Keyed by the FINAL (namespaced) toolCallId so the permission prompt
-    /// and the cancel drain address the same calls the client sees.
     pub(crate) tool_inputs: HashMap<String, serde_json::Value>,
-    /// Tool calls still open (final toolCallIds): advertised to the client
-    /// but not yet completed/failed. Read by the cancel drain to abandon
-    /// stragglers with `Failed` + "Cancelled".
     open_tools: HashSet<String>,
     /// ToolCallIds already DECLARED to the client as an initial `ToolCall`
     /// (Release 0.3.2). ACP requires the declaration before any
@@ -57,42 +41,13 @@ pub struct MappingState {
     /// the FINAL (namespaced) id like `open_tools`, so child projections
     /// declare their own calls.
     introduced_tools: HashSet<String>,
-    /// Pending automatic retry (from `session.retry.scheduled`) — cleared on
-    /// the next `step.started`, folded into the PromptResponse `_meta` when
-    /// the turn ends before the retry fires.
     retry: Option<serde_json::Value>,
-    /// `--no-aft`: drop the aft hoist adaptations (File/image content
-    /// passthrough). Diff extraction is NOT gated — `filediff`/`diff` are
-    /// dialect-neutral and keep working under both.
     no_aft: bool,
-    /// Release 0.8.4: the session working directory — relative shell
-    /// `workdir`/`cwd` tool inputs (and the no-input fallback) resolve
-    /// against it for `locations`, mirroring the official adapter. Set by
-    /// the agent layer before mapping.
     pub cwd: String,
-    /// Release 0.8.4: the current model's context-window size (tokens),
-    /// stashed by the agent layer from the model catalog before mapping
-    /// `usage.updated` events. `None` skips the usage update (the official
-    /// adapter's unknown-size gate).
     pub context_limit: Option<u64>,
-    /// Release 0.8.5: shell tool calls with a display-only terminal — call
-    /// id → streaming state (stop flag, streamed flag, drained channel).
-    /// Registered when the output poller starts; consumed by the completed
-    /// update (terminal_exit) and the turn-end cleanup.
     pub terminal_streams: HashMap<String, Arc<TerminalStream>>,
-    /// Release 0.8.5: EVERY stream ever registered this turn, shared with
-    /// the agent layer's drop guard — the guard stops all of them on the
-    /// turn's exit paths, even streams created after the guard was made
-    /// (map snapshots cannot see late registrations).
     pub terminal_registry: Arc<std::sync::Mutex<Vec<Arc<TerminalStream>>>>,
-    /// Release 0.8.6 (`--shell-terminal`): mount the display-only terminal
-    /// card for bash/shell calls (declaration attachments + the output
-    /// poller). Off by default — the card takes vertical space.
     shell_terminal: bool,
-    /// Release 0.8.6: the LAST STEP's total tokens (official
-    /// `state.usage.last` — recorded on `step.ended` / `step.failed`).
-    /// `usage.updated` carries CUMULATIVE sessions totals, useless for the
-    /// context gauge; `None` until the first step boundary.
     pub last_step_used: Option<u64>,
     /// Issue #3: whether the client advertised the ACP v1 `session.compaction`
     /// capability in its initialize request. Gates the NATIVE
@@ -105,57 +60,33 @@ pub struct MappingState {
     pub(super) open_compaction: Arc<Mutex<Option<String>>>,
 }
 
-/// Release 0.8.5: one shell tool call's terminal streaming state, shared
-/// between the mapping layer (registry, stop/exit signals) and the agent
-/// layer's output poller (spawned per call, runs on the client connection).
-/// The poller checks `stop` each iteration and signals `drained` after its
-/// final drain, so the turn loop can bound its wait for the last bytes.
 #[derive(Debug, Default)]
 pub struct TerminalStream {
-    /// The display-only terminal entity id (`term_<call id>`) — Zed mounts
-    /// it from the FIRST ToolCall declaration's `_meta.terminal_info`.
     pub terminal_id: String,
-    /// Set by the mapping on tool close and by the turn loop before the
-    /// completed update; the poller stops on it and does one final drain.
     pub stop: AtomicBool,
-    /// Whether ANY terminal_output chunk reached the client (the empty-
-    /// terminal fallback reads it: append the success text when false).
     pub streamed: AtomicBool,
     drained_rx: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl TerminalStream {
-    /// The poller's final-drain completion signal — consumed once, by the
-    /// turn loop's bounded wait before the completed update.
     pub fn take_drained(&self) -> Option<oneshot::Receiver<()>> {
         self.drained_rx.lock().expect("drained lock").take()
     }
 
-    /// Wire in the drained-completion receiver (once, before the poller
-    /// spawns; the sender rides into the poller task).
     pub fn set_drained(&self, rx: oneshot::Receiver<()>) {
         *self.drained_rx.lock().expect("drained lock") = Some(rx);
     }
 }
 
 impl MappingState {
-    /// Release 0.8.5: has a tool call with this id been PROJECTED to the
-    /// client already (its `input.started` arrived)? The elicitation
-    /// `toolCallId` gate — an id the client has never seen is worse than
-    /// none (official `toolCallSent`).
     pub fn knows_tool(&self, id: &str) -> bool {
         self.tool_titles.contains_key(id)
     }
 
-    /// Release 0.8.5: the tool name indexed for a call id (from
-    /// `input.started`), when one arrived.
     pub fn tool_name(&self, id: &str) -> Option<&str> {
         self.tool_titles.get(id).map(String::as_str)
     }
 
-    /// Builder: the shared terminal registry (Release 0.8.5) — the agent
-    /// layer's drop guard holds the same `Arc` and stops every stream that
-    /// was registered, no matter when.
     pub fn with_terminal_registry(
         mut self,
         registry: Arc<std::sync::Mutex<Vec<Arc<TerminalStream>>>>,
@@ -164,12 +95,6 @@ impl MappingState {
         self
     }
 
-    /// Release 0.8.5: register (or fetch) the terminal stream of a shell
-    /// call. `terminal_id` is the display entity id chosen on declaration;
-    /// the agent layer wires the drained channel in right before spawning
-    /// the poller ([`TerminalStream::set_drained`]). The FIRST registration
-    /// also pushes the stream into [`MappingState::terminal_registry`] —
-    /// same call id never re-registers (the map entry decides).
     pub fn terminal_stream(&mut self, call_id: &str, terminal_id: String) -> Arc<TerminalStream> {
         let registry = Arc::clone(&self.terminal_registry);
         self.terminal_streams
@@ -190,10 +115,6 @@ impl MappingState {
             .clone()
     }
 
-    /// Release 0.8.5: stop a call's terminal poller (tool terminal state or
-    /// turn end). Returns whether a stream was registered — the caller then
-    /// waits for its final drain (bounded) so the last bytes precede the
-    /// completed update.
     pub fn stop_terminal(&self, call_id: &str) -> bool {
         match self.terminal_streams.get(call_id) {
             Some(stream) => {
@@ -204,8 +125,6 @@ impl MappingState {
         }
     }
 
-    /// Release 0.8.5: drop a call's terminal state after its completed
-    /// update carried the exit (a reused call id never re-mounts).
     pub fn remove_terminal(&mut self, call_id: &str) {
         self.terminal_streams.remove(call_id);
     }
@@ -214,55 +133,37 @@ impl MappingState {
         Self::default()
     }
 
-    /// Builder: `--no-aft` — disable the aft hoist adaptations (File/image
-    /// content passthrough). Diff extraction stays enabled (dialect-neutral).
     pub fn with_no_aft(mut self, no_aft: bool) -> Self {
         self.no_aft = no_aft;
         self
     }
 
-    /// Builder: session working directory (Release 0.8.4) — see
-    /// [`MappingState::cwd`].
     pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
         self.cwd = cwd.into();
         self
     }
 
-    /// Builder: current model context-window size (Release 0.8.4) — see
-    /// [`MappingState::context_limit`].
     pub fn with_context_limit(mut self, limit: Option<u64>) -> Self {
         self.context_limit = limit;
         self
     }
 
-    /// Builder: `--shell-terminal` (Release 0.8.6) — mount the
-    /// display-only terminal card for bash/shell calls (see
-    /// [`MappingState::shell_terminal`]).
     pub fn with_shell_terminal(mut self, shell_terminal: bool) -> Self {
         self.shell_terminal = shell_terminal;
         self
     }
 
-    /// Builder: issue #3 — the client advertised `session.compaction`
-    /// (native compaction updates allowed; see [`MappingState`]).
     pub fn with_compaction(mut self, compaction_supported: bool) -> Self {
         self.compaction_supported = compaction_supported;
         self
     }
 
-    /// Issue #3: the compaction id to keep reporting this cycle — the open
-    /// id when one exists (started already seen), a freshly generated one
-    /// otherwise (delta/terminal first, e.g. a listener that attached
-    /// mid-compaction). The id stays open until the terminal event takes it.
     fn open_compaction_id(&self, wire_id: Option<&String>) -> String {
         let mut open = self.open_compaction.lock().expect("compaction lock");
         open.get_or_insert_with(|| wire_id.cloned().unwrap_or_else(Self::new_compaction_id))
             .clone()
     }
 
-    /// Issue #3: consume the open compaction id (the terminal event closes
-    /// the cycle so the next started generates a fresh id); generate one
-    /// when the started event was never seen.
     pub(super) fn has_open_compaction(&self) -> bool {
         self.open_compaction
             .lock()
@@ -295,41 +196,27 @@ impl MappingState {
         ))
     }
 
-    /// The parsed input of a tool call, if seen this turn (`tool.input.ended`
-    /// / `tool.called`). Used to build the permission prompt's `state.input`.
     pub fn tool_input(&self, tool_call_id: &str) -> Option<&serde_json::Value> {
         self.tool_inputs.get(tool_call_id)
     }
 
-    /// The display title (tool name) indexed for a tool call id, if seen
-    /// (from `session.tool.input.started`).
     pub(crate) fn tool_title(&self, tool_call_id: &str) -> Option<&str> {
         self.tool_titles.get(tool_call_id).map(String::as_str)
     }
 
-    /// Whether a tool call id was already DECLARED to the client (Release
-    /// 0.3.2 introduce-on-first-sight bookkeeping). Used by the background
-    /// listener to avoid card updates for calls the client never saw.
     pub(crate) fn is_introduced(&self, tool_call_id: &str) -> bool {
         self.introduced_tools.contains(tool_call_id)
     }
 
-    /// Mark a tool call open. `id` must be the FINAL (namespaced) toolCallId.
     pub(crate) fn open_tool(&mut self, id: impl Into<String>) {
         self.open_tools.insert(id.into());
     }
 
-    /// Mark a tool call closed (completed or failed).
     pub(crate) fn close_tool(&mut self, id: &str) {
         self.open_tools.remove(id);
-        // Release 0.8.5: a closed shell call stops its terminal poller (the
-        // agent layer already drained it before the completed update fell
-        // out of this mapping — degenerate paths expire the pollers here).
         self.stop_terminal(id);
     }
 
-    /// The still-open tool calls at end-of-turn, abandoned as failed with
-    /// title "Cancelled" (official cancel-drain behavior).
     pub fn abandon_open_tools(&self) -> Vec<SessionUpdate> {
         self.open_tools
             .iter()
@@ -398,22 +285,15 @@ impl MappingState {
         Some(SessionUpdate::ToolCall(call))
     }
 
-    /// Pending retry meta object (the value for `_meta["opencode/retry"]`).
     pub fn retry_meta(&self) -> Option<&serde_json::Value> {
         self.retry.as_ref()
     }
 
-    /// Take (and clear) the pending retry — used by the step.started clear.
     fn take_retry(&mut self) -> Option<serde_json::Value> {
         self.retry.take()
     }
 }
 
-/// Map one decoded opencode event to zero or more ACP session updates, in
-/// wire order. Events with no ACP counterpart (step lifecycle, inbox, …) map
-/// to the empty vec.
-/// Total tokens of one usage record — the official `TokenUsage.total`
-/// (input + output + reasoning + cache read + cache write).
 fn usage_total(u: &dto::Usage) -> u64 {
     u.input.unwrap_or(0)
         + u.output.unwrap_or(0)
@@ -424,38 +304,29 @@ fn usage_total(u: &dto::Usage) -> u64 {
 
 pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<SessionUpdate> {
     match event {
-        // ---------- text ----------
         dto::SessionEvent::TextDelta(d) => vec![SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(d.delta.clone())))
                 .message_id(d.base.assistantMessageID.as_str()),
         )],
 
-        // ---------- reasoning ----------
         dto::SessionEvent::ReasoningDelta(d) => vec![SessionUpdate::AgentThoughtChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(d.delta.clone())))
-                // Release 0.8.5: official messageId format
-                // `${assistantMessageID}:reasoning:${ordinal}` (the wire's
-                // per-reasoning-part ordinal, verified in both adapter
-                // generations) — text chunks keep the bare assistant id.
-                .message_id(MessageId::new(format!(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(d.delta.clone()))).message_id(
+                MessageId::new(format!(
                     "{}:reasoning:{}",
                     d.base.assistantMessageID,
                     d.base.ordinal.unwrap_or(0)
-                ))),
+                )),
+            ),
         )],
 
-        // ---------- tools (parent namespace) ----------
         dto::SessionEvent::ToolInputStarted(_)
         | dto::SessionEvent::ToolInputEnded(_)
         | dto::SessionEvent::ToolCalled(_)
         | dto::SessionEvent::ToolSuccess(_)
         | dto::SessionEvent::ToolFailed(_) => to_tool_updates(event, state, None),
         dto::SessionEvent::ToolProgress(_) => {
-            // No-op: the call is already `in_progress` since `tool.called`.
-            // Kept as its own arm so the mapping is explicit and greppable.
             vec![]
         }
-        // ---------- scheduling / maintenance ----------
         dto::SessionEvent::RetryScheduled(r) => {
             let mut obj = serde_json::Map::new();
             if let Some(attempt) = r.attempt {
@@ -471,20 +342,13 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             state.retry = Some(obj.clone());
             vec![info_update_with_meta("opencode/retry", &obj)]
         }
-        dto::SessionEvent::StepStarted(_) => {
-            // Official: a pending retry is cleared when the next step starts.
-            state.take_retry().map_or_else(Vec::new, |_| {
-                vec![info_update_with_meta(
-                    "opencode/retry",
-                    &serde_json::Value::Null,
-                )]
-            })
-        }
+        dto::SessionEvent::StepStarted(_) => state.take_retry().map_or_else(Vec::new, |_| {
+            vec![info_update_with_meta(
+                "opencode/retry",
+                &serde_json::Value::Null,
+            )]
+        }),
         dto::SessionEvent::CompactionStarted(c) => {
-            // Issue #3: capability-advertised clients get the native
-            // `compaction_update` (spec: the updates MUST NOT go to a client
-            // that did not advertise `session.compaction`); others keep the
-            // legacy marker.
             if state.compaction_supported {
                 let id = state.open_compaction_id(c.inputID.as_ref());
                 vec![SessionUpdate::CompactionUpdate(CompactionUpdate::new(
@@ -501,10 +365,6 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             }
         }
         dto::SessionEvent::CompactionDelta(d) => {
-            // Issue #3: streamed summary fragments → `compaction_summary_chunk`
-            // (native only; the marker vocabulary has no chunk analog, so
-            // non-advertised clients drop them). A delta without a seen
-            // `started` (listener attached mid-compaction) mints the id.
             if state.compaction_supported && !d.text.is_empty() {
                 let id = state.open_compaction_id(None);
                 vec![SessionUpdate::CompactionSummaryChunk(
@@ -521,10 +381,6 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             if state.compaction_supported {
                 let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
                 let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
-                // The summary REPLACES any chunked content (authoritative
-                // patch semantics); native provider compaction carries no
-                // user-displayable text, and the spec says to omit the field
-                // then.
                 if let Some(text) = c.text.as_deref().filter(|t| !t.is_empty()) {
                     update = update
                         .summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
@@ -562,7 +418,6 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             }
         }
 
-        // ---------- steps ----------
         dto::SessionEvent::StepEnded(s) => {
             // Release 0.8.6: `usage.updated` carries CUMULATIVE session
             // tokens — the official `used` is the LAST STEP's total
@@ -575,26 +430,16 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             vec![]
         }
         dto::SessionEvent::StepFailed(s) => {
-            // No ACP update: v1 has no per-step failure surface and the
-            // official adapter does not consume this event — the error
-            // taxonomy arrives via `session.execution.failed`. The agent
-            // layer logs the step-level outcome (`step_failed_outcome`).
-            // Release 0.8.6: a step's tokens still advance `used` even
-            // when the step failed (official `recordStep` on step.failed).
             if let Some(t) = &s.tokens {
                 state.last_step_used = Some(usage_total(t));
             }
             vec![]
         }
 
-        // ---------- catalog ----------
         dto::SessionEvent::ModelUpdated(_) | dto::SessionEvent::ProviderUpdated(_) => {
-            // The events are directory-change signals; the catalog push
-            // itself is built by the agent layer (it needs a backend fetch).
             vec![]
         }
 
-        // ---------- meta ----------
         dto::SessionEvent::UsageUpdated(u) => {
             // Release 0.8.4: mirror the official adapter's usage gate — the
             // update is dropped when nothing was used or the current model's
@@ -621,25 +466,10 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             SessionInfoUpdate::new().title(r.title.clone()),
         )],
 
-        // Everything else has no ACP update counterpart.
         _ => vec![],
     }
 }
 
-// ============================================================
-// Release 0.6.0: native subagent sessions
-// ============================================================
-//
-// Zed's native subagent mechanism (verified against Zed main and against the
-// live 2.0.21 wire, capture in tests/fixtures/subagent-native.sse.jsonl):
-// the bridge announces the child with ACP v1 `subagent_update` (the update
-// Zed creates the child thread from) and attaches
-// `_meta.subagent_session_info` {session_id, message_start_index,
-// message_end_index} to the PARENT's task tool call — Zed then renders the
-// card in a subagent mode and routes `session/update` notifications
-// addressed to the CHILD's own session id into the embedded transcript.
-// `subagent_update` is capability-gated on the client's `subagents` opt-in.
-//
 // Wire facts the pairing relies on (live capture):
 // - The spawner tool is named `subagent` (aliased) or `task` (stock); its
 //   input events precede the child's `session.created {parentID, title}`.
@@ -649,13 +479,8 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
 // - Continuation calls carry `sessionID` inside the tool input (`called` /
 //   `input.ended`) and fire NO `session.created` (the child already exists).
 
-/// The `_meta` key Zed consumes on a tool call (declaration or update).
 pub const SUBAGENT_META_KEY: &str = "subagent_session_info";
 
-/// Tool names that spawn child sessions on the wire: `task` (stock
-/// opencode 2.0.21) and `subagent` (the aliased name on the bridge's
-/// production server — wire-verified in both captures). Case-insensitive
-/// like [`tool_kind`] / [`tool_locations`] / [`is_shell`] (Release 0.8.9).
 pub fn is_spawner_name(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "task" | "subagent")
 }
@@ -680,8 +505,6 @@ pub(crate) fn spawner_display_title(name: &str, input: Option<&serde_json::Value
     }
 }
 
-/// Cap the wire title at 80 chars + "…" — char-boundary safe (descriptions
-/// may be non-ASCII; slicing at byte 80 could split a multi-byte char).
 fn truncate_title(s: &str) -> String {
     let count = s.chars().count();
     if count <= 80 {
@@ -720,7 +543,6 @@ pub enum ChildEnd {
     Cancelled,
 }
 
-/// The ACP v1 idle stop reason for a child run's end.
 impl ChildEnd {
     fn stop_reason(self) -> IdleStopReason {
         match self {
@@ -731,8 +553,6 @@ impl ChildEnd {
     }
 }
 
-/// The observed end of a CHILD session's own execution: `session.execution.*`
-/// on the child's session id, or the terminal status of its `subagent` job.
 pub(crate) fn child_end_of(event: &dto::SessionEvent) -> Option<ChildEnd> {
     match event {
         dto::SessionEvent::ExecutionSucceeded(_) => Some(ChildEnd::Succeeded),
@@ -784,8 +604,6 @@ pub fn subagent_card_settle(
     )
 }
 
-/// The `_meta.subagent_session_info` object: `message_end_index` None → the
-/// open slice (announce), Some → the completed slice (task call success).
 pub fn subagent_meta(
     session_id: &str,
     start: usize,
@@ -803,41 +621,20 @@ pub fn subagent_meta(
     meta
 }
 
-/// Cap of buffered child events awaiting pair completion (drop-oldest).
 const PENDING_CAP: usize = 256;
-/// Cap of card content lines aggregated on the parent's task card.
 pub const MAX_CARD_LINES: usize = 6;
 
-/// Persistent (across turns) state of one child (subagent) session, keyed
-/// by child session id on the PARENT's [`SessionEntry`]-owned tracker.
 #[derive(Debug, Default)]
 pub struct ChildTrack {
-    /// Child session id (`ses_...`).
     pub child_id: String,
-    /// Child session title (from `session.created`).
     pub title: String,
-    /// The spawner tool call id on the parent (plain id); `None` while the
-    /// pairing is unresolved.
     pub parent_call: Option<String>,
-    /// The spawner call the CURRENT run's open slice was announced on (the
-    /// continuation re-announce moves it) — the deferred card settlement
-    /// addresses THIS call, since it owns the open slice the client saw.
     active_call: Option<String>,
-    /// `message_start_index` of the CURRENT announced meta (the slice start
-    /// of the live turn). Guards re-announcing identical state.
     announced_start: Option<usize>,
-    /// Total transcript entries emitted for this child (across turns) —
-    /// the index space Zed slices with `message_start/end_index`.
     pub entries: usize,
-    /// User/assistant message ids already counted as transcript entries.
     counted_messages: HashSet<String>,
-    /// Tool call ids already counted as transcript entries.
     counted_tools: HashSet<String>,
-    /// Aggregated card content lines (title-prefixed, capped at
-    /// [`MAX_CARD_LINES`]).
     card_lines: Vec<String>,
-    /// Child events buffered while the pairing is unresolved (the announce
-    /// must precede any child traffic; flush after pairing, in order).
     pending: VecDeque<dto::SessionEvent>,
     /// How the CURRENT run ended, observed from the child itself
     /// (`session.execution.*` / its `subagent` job's terminal status).
@@ -846,8 +643,6 @@ pub struct ChildTrack {
     /// spawner's tool terminal — decides when the card settles, because on
     /// opencode 2.4.5 the spawner completes at dispatch.
     finished: Option<ChildEnd>,
-    /// Whether the parent's task card already settled for the current run
-    /// (closed slice + terminal status + idle state).
     card_settled: bool,
 }
 
@@ -860,7 +655,6 @@ impl ChildTrack {
         }
     }
 
-    /// Count a user/assistant message as a transcript entry; `1` when new.
     pub fn record_message(&mut self, id: &str) -> usize {
         if self.counted_messages.insert(id.to_string()) {
             self.entries += 1;
@@ -870,7 +664,6 @@ impl ChildTrack {
         }
     }
 
-    /// Count a tool call id as a transcript entry; `1` when new.
     pub fn record_tool(&mut self, id: &str) -> usize {
         if self.counted_tools.insert(id.to_string()) {
             self.entries += 1;
@@ -880,8 +673,6 @@ impl ChildTrack {
         }
     }
 
-    /// Append a card content line (`"{title}: {label}"`), keeping the last
-    /// [`MAX_CARD_LINES`].
     pub fn push_card_line(&mut self, label: String) {
         self.card_lines.push(format!("{}: {}", self.title, label));
         if self.card_lines.len() > MAX_CARD_LINES {
@@ -889,7 +680,6 @@ impl ChildTrack {
         }
     }
 
-    /// The aggregated card content (text lines).
     pub fn card_content(&self) -> Vec<ToolCallContent> {
         self.card_lines
             .iter()
@@ -897,32 +687,23 @@ impl ChildTrack {
             .collect()
     }
 
-    /// The open-slice meta to announce on the parent's task call: the slice
-    /// starts at the CURRENT entry count and stays open (end: null).
     pub fn meta_open(&self) -> serde_json::Map<String, serde_json::Value> {
         subagent_meta(&self.child_id, self.entries, None)
     }
 
-    /// The closed-slice meta for the task call's terminal update: the
-    /// announced start, end = the LAST entry index (inclusive, matching
-    /// Zed's native `num_entries - 1` convention).
     pub fn meta_closed(&self) -> serde_json::Map<String, serde_json::Value> {
         let start = self.announced_start.unwrap_or(self.entries);
         subagent_meta(&self.child_id, start, Some(self.entries.saturating_sub(1)))
     }
 
-    /// Whether a meta with this start was already announced (spam guard).
     pub fn should_announce(&self, start: usize) -> bool {
         self.announced_start != Some(start)
     }
 
-    /// Record the announced slice start.
     pub fn mark_announced(&mut self, start: usize) {
         self.announced_start = Some(start);
     }
 
-    /// Buffer a child event while the pairing is unresolved. Returns `false`
-    /// when the oldest buffered event was dropped (cap reached).
     pub fn buffer(&mut self, event: dto::SessionEvent) -> bool {
         if self.pending.len() >= PENDING_CAP {
             tracing::warn!(
@@ -938,29 +719,19 @@ impl ChildTrack {
         }
     }
 
-    /// Take the buffered events (in order) for post-pairing flush.
     pub fn drain(&mut self) -> Vec<dto::SessionEvent> {
         self.pending.drain(..).collect()
     }
 }
 
-/// Per-parent-session tracker pairing the parent's spawner tool calls with
-/// their child sessions + the persistent per-child state. Shared between
-/// the turn loop and the background listener (serialized by the owning
-/// `SessionEntry`'s mutex).
 #[derive(Debug, Default)]
 pub struct SubagentTracker {
-    /// Unpaired spawner call ids, FIFO (`note_spawner_call`).
     unpaired_calls: VecDeque<String>,
-    /// Child session id → persistent track.
     children: HashMap<String, ChildTrack>,
-    /// Spawner call id → child session id (paired).
     call_to_child: HashMap<String, String>,
 }
 
 impl SubagentTracker {
-    /// Register a spawner tool call (its `input.started` carried a spawner
-    /// name) as a pairing candidate. Idempotent.
     pub fn note_spawner_call(&mut self, call_id: &str) {
         if self.call_to_child.contains_key(call_id)
             || self.unpaired_calls.iter().any(|c| c == call_id)
@@ -970,12 +741,10 @@ impl SubagentTracker {
         self.unpaired_calls.push_back(call_id.to_string());
     }
 
-    /// The child session id a spawner call is paired with, if any.
     pub fn call_child(&self, call_id: &str) -> Option<&str> {
         self.call_to_child.get(call_id).map(String::as_str)
     }
 
-    /// Whether `session_id` is a tracked child.
     pub fn is_child(&self, session_id: &str) -> bool {
         self.children.contains_key(session_id)
     }
@@ -984,9 +753,6 @@ impl SubagentTracker {
         self.children.get(child_id)
     }
 
-    /// The child's display title for the `subagent_update` announcement —
-    /// the child's own title when known, else the spawner's dispatch
-    /// description, else the stable "Subagent" fallback.
     pub fn child_display_title(&self, child_id: &str) -> String {
         self.child(child_id)
             .map(|t| t.title.clone())
@@ -998,32 +764,20 @@ impl SubagentTracker {
         self.children.get_mut(child_id)
     }
 
-    /// How the child's current run ended, when observed (`mark_child_finished`).
     pub fn child_end(&self, child_id: &str) -> Option<ChildEnd> {
         self.child(child_id).and_then(|t| t.finished)
     }
 
-    /// Drop a still-unpaired spawner call (its terminal arrived without a
-    /// child — the child creation failed; never pair a dead call later).
     fn retire_unpaired(&mut self, call_id: &str) {
         self.unpaired_calls.retain(|c| c != call_id);
     }
 
-    /// Observe the end of a child run from the CHILD itself (its execution
-    /// terminal or its `subagent` job's terminal status). Idempotent per run
-    /// (first observation wins). Returns the deferred card settlement when
-    /// the card was paired and still open — issue #18: the settle goes out
-    /// NOW, not at the spawner's dispatch-time terminal. The closed-slice
-    /// meta is built by the sender at send time ([`ChildTrack::meta_closed`]
-    /// — transcript entries may still grow during a pending-flush announce).
     pub fn mark_child_finished(&mut self, child_id: &str, end: ChildEnd) -> Option<Settle> {
         let track = self.children.get_mut(child_id)?;
         if track.finished.is_some() {
             return None;
         }
         track.finished = Some(end);
-        // `active_call` tracks `parent_call` — both are set at every pairing
-        // — so a paired card always has the call its open slice rode.
         let call_id = track.active_call.clone()?;
         if !track.card_settled {
             track.card_settled = true;
@@ -1036,11 +790,6 @@ impl SubagentTracker {
         None
     }
 
-    /// Pair `call_id` with `child_id` DIRECTLY (input `sessionID` or
-    /// progress-metadata linkage). Returns `(child_id, call_id)` when a NEW
-    /// announce must go out (never for already-announced pairs), plus a
-    /// settle when the run already ended before the pairing landed (the
-    /// card opens and settles in one go).
     fn pair_direct(
         &mut self,
         call_id: &str,
@@ -1055,9 +804,6 @@ impl SubagentTracker {
             .entry(child_id.to_string())
             .or_insert_with(|| ChildTrack::new(child_id, title));
         if track.parent_call.is_some() {
-            // Already announced paired (a continuation call). Re-announce
-            // only when the slice start changed (new turn → new slice); a
-            // re-announce opens a NEW run on the card — reset its end.
             let start = track.entries;
             if track.should_announce(start) {
                 track.mark_announced(start);
@@ -1089,10 +835,6 @@ impl SubagentTracker {
         (Some((child_id.to_string(), call_id.to_string())), settle)
     }
 
-    /// Pair a NEW child (`session.created`) with the OLDEST unpaired
-    /// spawner call. Returns `(child_id, call_id)` when an announce must go
-    /// out; `(child_id, "")` when the child is tracked but unpaired; `None`
-    /// when the child was already paired.
     fn pair_created(&mut self, child_id: &str, title: &str) -> Option<(String, String)> {
         if self.children.get(child_id).map(|t| t.parent_call.is_some()) == Some(true) {
             return None;
@@ -1115,8 +857,6 @@ impl SubagentTracker {
                 Some((child_id.to_string(), call_id))
             }
             None => {
-                // No observed spawner call yet — the child is tracked
-                // unpaired (its events buffer until a pairing lands).
                 tracing::warn!(
                     child = %child_id,
                     "child session created without a matching spawner call observed — buffering its events"
@@ -1127,33 +867,14 @@ impl SubagentTracker {
     }
 }
 
-/// What the pairing bookkeeping of ONE parent event produced.
 #[derive(Debug, Default)]
 pub struct TrackerOutcome {
-    /// A new open-slice meta to announce on the parent session:
-    /// (child_id, spawner call id, meta). Followed by the pending flush.
     pub announce: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
-    /// The completion meta for the spawner call's terminal update:
-    /// (call id, child session id, meta) — attach the meta to the mapped
-    /// update and report the child's idle state. Produced only when the
-    /// child's own work ALREADY ended (the classic foreground order — the
-    /// spawner terminal is the last wire event).
     pub complete: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
-    /// The deferred card settlement (issue #18): the CHILD's work ended
-    /// while the card was still open — the caller sends the idle state and
-    /// the settled card update itself (no spawner-terminal event carries it).
     pub settle: Option<Settle>,
-    /// The spawner call whose mapped terminal update must HOLD at
-    /// `in_progress` (issue #18): on opencode 2.4.5 the spawner completes at
-    /// dispatch while the child job keeps running, so the mapped Completed
-    /// status would paint the card green before the child finished.
     pub hold_terminal: Option<String>,
 }
 
-/// The deferred settlement of a subagent task card (see
-/// [`TrackerOutcome::settle`]). The closed-slice meta is built by the sender
-/// at send time — transcript entries may still grow during the announce's
-/// pending flush that precedes it.
 #[derive(Debug)]
 pub struct Settle {
     pub call_id: String,
@@ -1175,11 +896,6 @@ fn links_child(parent_id: &str, candidate: &str) -> bool {
     candidate != parent_id
 }
 
-/// Feed one event of the PARENT session (or a `session.created` on the
-/// shared stream) into the tracker: spawner-call registration, pairing
-/// (input `sessionID`, progress-metadata, `session.created` queue), and the
-/// spawner-termination completion meta. Pure tracker bookkeeping — the
-/// caller sends the notifications.
 pub fn track_event(
     tracker: &mut SubagentTracker,
     event: &dto::SessionEvent,
@@ -1205,7 +921,6 @@ pub fn track_event(
                         ..TrackerOutcome::default()
                     }
                 }
-                // Unpaired (no spawner call observed) or already paired.
                 _ => TrackerOutcome::default(),
             }
         }
@@ -1242,9 +957,6 @@ pub fn track_event(
             }
             TrackerOutcome::default()
         }
-        // The parent's spawner call announces its child on the wire:
-        // `metadata.sessionID` — the direct linkage. (Child tools ride
-        // their own session id, so this arm only ever sees parent calls.)
         dto::SessionEvent::ToolProgress(p) => {
             if p.base.sessionID != parent_id {
                 return TrackerOutcome::default();
@@ -1264,11 +976,6 @@ pub fn track_event(
         }
         dto::SessionEvent::ToolSuccess(t) => terminal_call(tracker, &t.base.id),
         dto::SessionEvent::ToolFailed(t) => terminal_call(tracker, &t.base.id),
-        // Issue #18: the CHILD's own work end — its execution terminal or
-        // its `subagent` job's terminal status — settles a still-open card.
-        // (`JobUpdated` is consumed before this call in the turn loop's
-        // job arm; the caller feeds it here explicitly there. The
-        // background listener reaches this arm through its parent path.)
         dto::SessionEvent::JobUpdated(j) => {
             let Some(child) = j.info.childSessionID.as_deref() else {
                 return TrackerOutcome::default();
@@ -1339,7 +1046,6 @@ fn terminal_call(tracker: &mut SubagentTracker, id: &str) -> TrackerOutcome {
     }
 }
 
-/// The shared tail of the direct-pairing arms: pair + build the announce.
 fn pair_announce(
     tracker: &mut SubagentTracker,
     call_id: &str,
@@ -1372,23 +1078,12 @@ fn pair_announce(
     }
 }
 
-/// Map one CHILD-session event to ACP updates addressed at the CHILD's own
-/// session id (native subagent mode). Returns (updates, card) — `card` is a
-/// refreshed content payload for the PARENT's task card when a child tool
-/// boundary advanced (the caller sends it as a parent-session
-/// `tool_call_update`).
-///
-/// Transcript entries are counted inside `track` (persistent across turns):
-/// the child's user message (inbox), one per distinct assistant message id,
-/// one per distinct tool call id — the index space `message_start/end_index`
-/// slices on the parent's task card.
 pub fn to_child_updates(
     event: &dto::SessionEvent,
     state: &mut MappingState,
     track: &mut ChildTrack,
 ) -> (Vec<SessionUpdate>, Option<(String, Vec<ToolCallContent>)>) {
     match event {
-        // The child's task prompt: the user inbox item → user chunk.
         dto::SessionEvent::InboxEnqueued(inbox)
             if inbox.item.as_ref().and_then(|i| i.kind.as_deref()) == Some("user") =>
         {
@@ -1418,8 +1113,6 @@ pub fn to_child_updates(
         dto::SessionEvent::ReasoningDelta(d) => {
             track.record_message(&d.base.assistantMessageID);
             (
-                // Release 0.8.5: official `${assistantMessageID}:reasoning:`
-                // `${ordinal}` messageId (live + child paths share it).
                 vec![SessionUpdate::AgentThoughtChunk(
                     ContentChunk::new(ContentBlock::Text(TextContent::new(d.delta.clone())))
                         .message_id(MessageId::new(format!(
@@ -1438,25 +1131,20 @@ pub fn to_child_updates(
         | dto::SessionEvent::ToolFailed(_) => {
             let updates = to_tool_updates(event, state, None);
             let card = child_tool_boundary(event, state, track);
-            // One transcript entry per distinct tool call id.
             if let Some(id) = tool_event_id(event) {
                 track.record_tool(id);
             }
             (updates, card)
         }
-        dto::SessionEvent::CompactionStarted(c) => {
-            // Issue #3: child sessions keep the legacy marker even for
-            // capability-advertised clients (official parity).
-            (
-                vec![compaction_marker(
-                    "started",
-                    c.inputID.as_ref(),
-                    c.reason.as_ref(),
-                    None,
-                )],
+        dto::SessionEvent::CompactionStarted(c) => (
+            vec![compaction_marker(
+                "started",
+                c.inputID.as_ref(),
+                c.reason.as_ref(),
                 None,
-            )
-        }
+            )],
+            None,
+        ),
         dto::SessionEvent::CompactionEnded(c) => (
             vec![compaction_marker(
                 "ended",
@@ -1475,14 +1163,11 @@ pub fn to_child_updates(
             )],
             None,
         ),
-        // Summary chunks have no marker analog; child compaction progress
-        // is simply not surfaced.
         dto::SessionEvent::CompactionDelta(_) => (vec![], None),
         other => (to_updates(other, state), None),
     }
 }
 
-/// The raw opencode call id of a tool event.
 fn tool_event_id(event: &dto::SessionEvent) -> Option<&str> {
     match event {
         dto::SessionEvent::ToolInputStarted(t) => Some(&t.base.id),
@@ -1494,9 +1179,6 @@ fn tool_event_id(event: &dto::SessionEvent) -> Option<&str> {
     }
 }
 
-/// One-line label of a child tool boundary for the parent's task card: the
-/// tool name (at `input.started`), then `name <first string arg>` (at
-/// `called`). Keeps the card live without per-delta churn.
 fn child_tool_boundary(
     event: &dto::SessionEvent,
     state: &MappingState,
@@ -1529,10 +1211,6 @@ fn child_tool_boundary(
     Some((parent_call, track.card_content()))
 }
 
-/// Count the transcript entries a child's persisted message records
-/// represent (user messages + assistant messages + tool parts) — the
-/// replay-side mirror of the live [`ChildTrack`] counting, so the
-/// `message_end_index` attached at replay matches the live slice math.
 pub fn count_entry_records(records: &[crate::dto::MessageRecord]) -> usize {
     records
         .iter()
@@ -1555,10 +1233,6 @@ pub fn count_entry_records(records: &[crate::dto::MessageRecord]) -> usize {
         .sum()
 }
 
-/// `to_updates`, but the tool-event arms carry an optional `_meta` — the
-/// subagent-spawner completion meta (Release 0.6.0) attached to the
-/// terminal update of the paired task call. Non-tool events delegate to
-/// [`to_updates`] (only tool terminals can carry it).
 pub fn to_updates_annotated(
     event: &dto::SessionEvent,
     state: &mut MappingState,
@@ -1574,14 +1248,6 @@ pub fn to_updates_annotated(
     }
 }
 
-/// Tool-event arms shared by the parent path (`to_updates`) and the
-/// child-session path (`to_child_updates`). Native subagent mode uses PLAIN
-/// call ids everywhere (no child namespace — the child's events are
-/// addressed to the child session itself).
-///
-/// `completion_meta`: `_meta` for the terminal update of a subagent-spawner
-/// call (`subagent_session_info` with `message_end_index`) — the caller
-/// (turn loop / background listener) computes it from the pairing tracker.
 fn to_tool_updates(
     event: &dto::SessionEvent,
     state: &mut MappingState,
@@ -1589,8 +1255,6 @@ fn to_tool_updates(
 ) -> Vec<SessionUpdate> {
     match event {
         dto::SessionEvent::ToolInputStarted(t) => {
-            // ACP convention (mirrors the TS bridge): while input streams, the
-            // call is advertised as `pending` with the tool name as title.
             let id = t.base.id.clone();
             let learned_name = !state.tool_titles.contains_key(&id) && !t.name.is_empty();
             if learned_name {
@@ -1619,8 +1283,6 @@ fn to_tool_updates(
             if is_spawner_name(&t.name) {
                 return Vec::new();
             }
-            // Release 0.3.2: the initial `ToolCall` declaration rides the
-            // first emission (the client must see the call before any update).
             let mut out = Vec::with_capacity(2);
             if let Some(decl) = state.introduce_tool(
                 &id,
@@ -1628,9 +1290,6 @@ fn to_tool_updates(
                 tool_kind(&t.name),
                 ToolCallStatus::Pending,
                 None,
-                // Release 0.8.5: shell calls mount their display-only
-                // terminal on the FIRST declaration (terminal_info meta +
-                // terminal content — both ride this message).
                 shell_terminal(state, &id, &t.name),
             ) {
                 out.push(decl);
@@ -1644,9 +1303,6 @@ fn to_tool_updates(
             out
         }
         dto::SessionEvent::ToolInputEnded(t) => {
-            // `text` is the raw JSON input string — pass it through verbatim
-            // (the pending call's streaming input, as a JSON string value).
-            // Also cache the parsed input for the permission prompt.
             let id = t.base.id.clone();
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text) {
                 state.tool_inputs.insert(id.clone(), parsed);
@@ -1699,7 +1355,6 @@ fn to_tool_updates(
             out
         }
         dto::SessionEvent::ToolCalled(t) => {
-            // Parsed input now available → mark in progress.
             let id = t.base.id.clone();
             state.tool_inputs.insert(id.clone(), t.input.clone());
             let mut out = Vec::with_capacity(2);
@@ -1740,11 +1395,6 @@ fn to_tool_updates(
                     }
                 }
             }
-            // Release 0.8.4: the running update carries kind + derived
-            // locations (official `runningToolUpdate`) — the empty-locations
-            // array is unconditional, exactly like the official adapter.
-            // Release 0.8.5: the shell command becomes the running title
-            // (official `toolTitle`) — the terminal header shows it.
             let name = state.tool_titles.get(&id).map(String::as_str).unwrap_or("");
             let mut fields = ToolCallUpdateFields::new()
                 .status(ToolCallStatus::InProgress)
@@ -1760,9 +1410,6 @@ fn to_tool_updates(
         dto::SessionEvent::ToolSuccess(t) => {
             let id = t.base.id.clone();
             state.close_tool(&id);
-            // Introduce-with-terminal when the whole lifecycle was missed
-            // (no input events at all): the event's own title field, then
-            // the indexed tool name, then the id.
             let title = t
                 .metadata
                 .as_ref()
@@ -1891,10 +1538,6 @@ fn to_tool_updates(
             ) {
                 out.push(decl);
             }
-            // Release 0.8.5: official `errorToolUpdate` — the payload parts
-            // map like success content (diffs included), then the error
-            // message is ALWAYS appended as a text block; rawOutput is the
-            // completion metadata plus the error message (nulls dropped).
             let message = t
                 .error
                 .message
@@ -1927,8 +1570,6 @@ fn to_tool_updates(
                 .locations(tool_locations(&name, &input, &state.cwd))
                 .content(Some(blocks))
                 .raw_output(serde_json::Value::Object(raw_output));
-            // Release 0.8.5: the shell command becomes the failed title too
-            // (official `toolTitle` parity).
             if let Some(title) = shell_command_title(&name, &input) {
                 fields = fields.title(title);
             }
@@ -1944,7 +1585,6 @@ fn to_tool_updates(
     }
 }
 
-/// `_meta` object for a `session_info_update` (retry / compaction pushes).
 fn info_update_with_meta(key: &str, value: &serde_json::Value) -> SessionUpdate {
     let mut meta = serde_json::Map::new();
     meta.insert(key.to_string(), value.clone());
@@ -1973,7 +1613,6 @@ pub(super) fn compaction_marker(
     info_update_with_meta("opencode/compaction", &serde_json::Value::Object(obj))
 }
 
-/// StructuredError → JSON object (for `_meta` error fields).
 fn error_value(err: &dto::StructuredError) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     if let Some(kind) = &err.kind {
@@ -1992,31 +1631,14 @@ fn error_value(err: &dto::StructuredError) -> serde_json::Value {
 /// helper therefore decides *what* to deliver for a turn-completion event.
 #[derive(Debug)]
 pub enum TurnEnd {
-    /// `session.execution.succeeded` finishes one foreground run. The agent
-    /// layer waits for root idle plus zero descendant jobs before responding
-    /// `StopReason::EndTurn`.
     EndTurn,
-    /// `session.execution.interrupted` → respond `StopReason::Cancelled`.
     Cancelled,
-    /// `length` failure (output token limit) → respond `StopReason::MaxTokens`.
     MaxTokens,
-    /// `content-filter` failure → respond `StopReason::Refusal`.
     Refusal,
-    /// `provider.auth` failure → respond with the ACP authentication-required
-    /// error (JSON-RPC -32000), carrying the opencode message.
     AuthRequired { message: Option<String> },
-    /// Any other `session.execution.failed` → respond with a JSON-RPC error
-    /// carrying the opencode error message (there is no `Error` stop reason
-    /// in v1).
     Error { message: Option<String> },
 }
 
-/// Official 2.0.21 adapter mapping of an execution-failure error to the ACP
-/// turn outcome, extracted from the shipped binary + the dev-clone acp
-/// package (`packages/opencode/src/acp/event.ts` response conversion):
-/// `provider.auth` → authentication-required error · `content-filter` →
-/// refusal · `aborted` → cancelled · `length` → max_tokens · anything else →
-/// error stop with the safe message.
 pub(crate) fn failure_outcome(error: &dto::StructuredError) -> TurnEnd {
     match error.kind.as_deref() {
         Some("provider.auth") => TurnEnd::AuthRequired {
@@ -2031,10 +1653,6 @@ pub(crate) fn failure_outcome(error: &dto::StructuredError) -> TurnEnd {
     }
 }
 
-/// Step-level error taxonomy: `session.step.failed` maps through the same
-/// table as execution failures. The bridge does NOT stop the turn on it (the
-/// official adapter surfaces step errors via `session.execution.failed`); the
-/// agent layer uses this to log/attribute the step-level failure kind.
 pub fn step_failed_outcome(event: &dto::SessionEvent) -> Option<TurnEnd> {
     match event {
         dto::SessionEvent::StepFailed(s) => Some(failure_outcome(&s.error)),
@@ -2042,7 +1660,6 @@ pub fn step_failed_outcome(event: &dto::SessionEvent) -> Option<TurnEnd> {
     }
 }
 
-/// Map a foreground execution outcome to the agent-layer stop signal.
 pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
     match event {
         dto::SessionEvent::ExecutionSucceeded(_) => Some(TurnEnd::EndTurn),
@@ -2052,8 +1669,6 @@ pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
     }
 }
 
-/// The sessionID an event belongs to (for filtering the shared SSE stream),
-/// or `None` for events without one (`SessionCreated`).
 pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
     match event {
         dto::SessionEvent::StreamDisconnected | dto::SessionEvent::TerminalRecord { .. } => None,
@@ -2095,13 +1710,9 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         // `sessionID` is optional on the wire; absent → unroutable).
         dto::SessionEvent::InboxEnqueued(e) => e.sessionID.as_deref(),
         dto::SessionEvent::InboxDelivered(e) => Some(&e.sessionID),
-        // Release 0.8.5: form events ride their session id.
         dto::SessionEvent::FormCreated(f) => Some(&f.form.sessionID),
         dto::SessionEvent::FormReplied(f) => Some(&f.sessionID),
         dto::SessionEvent::FormCancelled(f) => Some(&f.sessionID),
-        // Release 0.9.0: catalog events carry no session — the agent layer
-        // consumes them for the watch-driven commands republish (routed by
-        // cwd, not session id).
         dto::SessionEvent::CatalogUpdated(_) => None,
     }
 }
@@ -2110,7 +1721,6 @@ fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdat
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id.to_string(), fields))
 }
 
-/// `tool_update` with an optional `_meta` (the subagent completion meta).
 fn tool_update_meta(
     tool_call_id: &str,
     fields: ToolCallUpdateFields,
@@ -2124,8 +1734,6 @@ fn tool_update_meta(
     }
 }
 
-/// Merge an extra `_meta` key into a tool update's existing meta (Release
-/// 0.8.5 — terminal_exit joins the completion meta, not replacing it).
 fn tool_update_merge_meta(
     update: SessionUpdate,
     extra: serde_json::Map<String, serde_json::Value>,
@@ -2143,9 +1751,6 @@ fn tool_update_merge_meta(
     }
 }
 
-/// A `ToolCallUpdate` carrying `_meta.terminal_output` (Release 0.8.5) —
-/// pure append semantics on the client side. The agent layer's shell
-/// output poller builds these.
 pub(crate) fn terminal_output_update(
     call_id: &str,
     terminal_id: &str,
@@ -2161,27 +1766,18 @@ pub(crate) fn terminal_output_update(
     )
 }
 
-/// Release 0.8.5: the terminal-mount data for a shell call's FIRST
-/// declaration ([`MappingState::introduce_tool`]).
 #[derive(Debug, Clone)]
 pub struct TerminalAttach {
     /// The display-only terminal entity id (`term_<call id>`, stable per
     /// call — Zed does no uniqueness check).
     pub terminal_id: String,
-    /// The session cwd (the terminal's working directory label).
     pub cwd: String,
 }
 
-/// Release 0.8.5: is the tool a shell-family tool (`bash`/`shell`, official
-/// `isShell`)? The terminal path and the command titles key off this.
 pub fn is_shell(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell")
 }
 
-/// Release 0.8.5: the terminal-mount attachment for a shell call — the
-/// stable terminal id derives from the call id; `None` for non-shells.
-/// Release 0.8.6: also `None` unless `--shell-terminal` opts the card in
-/// (the flag gates every mount site through this one helper).
 pub fn shell_terminal(state: &MappingState, id: &str, name: &str) -> Option<TerminalAttach> {
     if state.shell_terminal && is_shell(name) {
         Some(TerminalAttach {
@@ -2193,10 +1789,6 @@ pub fn shell_terminal(state: &MappingState, id: &str, name: &str) -> Option<Term
     }
 }
 
-/// Release 0.8.5: the official `toolTitle` command lane — `input.command
-/// ?? input.cmd` for shell tools (the terminal header shows the command).
-/// `None` when the tool is not a shell or no command is on hand (the
-/// update then keeps the title the client already has).
 pub(crate) fn shell_command_title(name: &str, input: &serde_json::Value) -> Option<String> {
     if !is_shell(name) {
         return None;
@@ -2213,9 +1805,6 @@ pub(crate) fn shell_command_title(name: &str, input: &serde_json::Value) -> Opti
         })
 }
 
-/// Release 0.8.4: the full official ACP `ToolKind` mapping (mirrors the
-/// 2.0.21 adapter's `toToolKind`) — case-insensitive, `Other` fallback.
-/// Note the pre-0.8.4 families moved: grep/glob are Search, not Read.
 pub(crate) fn tool_kind(name: &str) -> ToolKind {
     match name.to_ascii_lowercase().as_str() {
         "bash" | "shell" => ToolKind::Execute,
@@ -2278,8 +1867,6 @@ pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<T
     }
 }
 
-/// Shared helper: tool result content → ACP `ToolCallContent` (text blocks
-/// plus #52636 diff blocks). Used by the live path and the replay path.
 /// The aft hoist File part → ACP content block.
 ///
 /// Only `image/*` mimes are mapped — the only verified aft scenario (image
@@ -2288,14 +1875,11 @@ pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<T
 /// skipped rather than guessed. `--no-aft` disables the whole mapping.
 fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCallContent> {
     if no_aft {
-        // `--no-aft` explicitly disables this mapping — stay silent.
         return None;
     }
     let dto::ToolContent::File { uri, mime } = part else {
         return None;
     };
-    // Truncated prefix ONLY — the payload may be huge; never log the whole
-    // data URI. char-take avoids mid-UTF8 byte slices on exotic uris.
     let uri_prefix: String = uri.chars().take(40).collect();
     let Some(mime_type) = mime.as_deref() else {
         tracing::warn!(
@@ -2334,12 +1918,6 @@ fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCall
     )))
 }
 
-/// Map tool output content + metadata to ACP result blocks (shared by the
-/// live tool-success path and the session/load replay path).
-///
-/// - `Text` parts → text blocks (verbatim).
-/// - `File` parts (aft hoist) → image blocks, see [`image_content_block`].
-/// - metadata → diff blocks via the dialect-neutral `filediff`/`diff` chain.
 pub fn tool_result_blocks(
     content: &[ToolContent],
     metadata: &Option<ToolMetadata>,
@@ -2393,7 +1971,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Text of a text content block, or panic.
     fn chunk_text(c: &ContentChunk) -> &str {
         match &c.content {
             ContentBlock::Text(t) => t.text.as_str(),
@@ -2421,9 +1998,6 @@ mod tests {
     #[test]
     fn full_tool_turn_maps_to_acp_updates() {
         let events = decode_fixture();
-        // Release 0.8.4: the usage mapping needs the model context size
-        // (the fixture's session model limit is synthetic) and the session
-        // cwd resolves relative tool input paths for locations.
         let mut state = MappingState::new()
             .with_context_limit(Some(168_000))
             .with_cwd("/tmp/opencode/acp-fixture-project");
@@ -2432,23 +2006,16 @@ mod tests {
             .flat_map(|e| to_updates(e, &mut state))
             .collect();
 
-        // 1. First update is the session rename — the fixture's initial
-        //    usage bump (712 cumulative) is GATED OUT: no step has ended
-        //    yet, so there is no per-step `used` (Release 0.8.6).
         match &updates[0] {
             SessionUpdate::SessionInfoUpdate(_) => {}
             other => panic!("first update should be the rename, got {other:?}"),
         }
 
-        // 2. Renamed → SessionInfoUpdate.
         let expected_title = dto_session_title();
         assert!(updates
             .iter()
             .any(|u| matches!(u, SessionUpdate::SessionInfoUpdate(s) if s.title.value().map(|t| t.as_str()) == Some(expected_title.as_str()))));
 
-        // 3. Reasoning chunks stream before the tool call — with the
-        //    official `${assistantMessageID}:reasoning:${ordinal}` messageId
-        //    (Release 0.8.5).
         let thought: Vec<&str> = updates
             .iter()
             .filter_map(|u| match u {
@@ -2472,7 +2039,6 @@ mod tests {
             "live thought chunks carry the official suffixed id: {thought_ids:?}"
         );
 
-        // 4. Tool call state machine: pending → (raw-input) → in_progress → completed.
         let tool: Vec<&ToolCallUpdate> = updates
             .iter()
             .filter_map(|u| match u {
@@ -2487,29 +2053,23 @@ mod tests {
             statuses,
             vec![
                 Some(ToolCallStatus::Pending),
-                None, // input.ended: only raw_input is set
+                None,
                 Some(ToolCallStatus::InProgress),
                 Some(ToolCallStatus::Completed),
             ],
             "pending → in_progress → completed state machine"
         );
-        // pending carries the tool name as title.
         assert_eq!(tool[0].fields.title.as_deref(), Some("write"));
-        // input.ended carries the raw JSON string verbatim.
         assert_eq!(
             tool[1].fields.raw_input,
             Some(serde_json::Value::String(
                 r#"{"content": "bridge test line", "path": "hello-acp-test.txt"}"#.to_string()
             ))
         );
-        // called carries the parsed input object.
         assert_eq!(
             tool[2].fields.raw_input,
             Some(serde_json::json!({"content": "bridge test line", "path": "hello-acp-test.txt"}))
         );
-        // Release 0.8.4: the running update carries kind (write → Edit)
-        // and the derived locations (the write input's `path`, verbatim —
-        // only shell tools resolve relative inputs against the cwd).
         assert_eq!(tool[2].fields.kind, Some(acp::ToolKind::Edit));
         let called_locs = tool[2]
             .fields
@@ -2519,7 +2079,6 @@ mod tests {
         assert_eq!(called_locs.len(), 1);
         assert_eq!(called_locs[0].path, PathBuf::from("hello-acp-test.txt"));
 
-        // 5. Completed carries text + the #52636 diff block.
         let completed = &tool[3];
         let blocks = completed
             .fields
@@ -2540,9 +2099,6 @@ mod tests {
         assert_eq!(d.path.to_string_lossy(), "/tmp/opencode/hello-acp-test.txt");
         assert_eq!(d.old_text, None);
         assert_eq!(d.new_text, "bridge test line\n");
-        // Single diff ⇒ the completion resolves the file location for the
-        // clickable "Go to File" header (Zed renders it only with exactly
-        // one location).
         let locs = completed
             .fields
             .locations
@@ -2553,7 +2109,6 @@ mod tests {
         assert_eq!(loc.path, PathBuf::from("/tmp/opencode/hello-acp-test.txt"));
         assert_eq!(loc.line, None, "line semantics unverified — path only");
 
-        // 6. Final text delta streams after the tool.
         let texts: Vec<&str> = updates
             .iter()
             .filter_map(|u| match u {
@@ -2563,13 +2118,6 @@ mod tests {
             .collect();
         assert_eq!(texts, vec!["done"]);
 
-        // 7. Usage updates: usage.updated fires THREE times in the
-        //    fixture (session start, after each step) but its payload is
-        //    CUMULATIVE (usage#2 = usage#1 + step#1 = 712 + 31365; verified
-        //    line by line) — the mapped `used` is the LAST STEP's total
-        //    (Release 0.8.6): the pre-step bump is gated out, the two
-        //    post-step updates carry 31365 and 31395. `size` is the
-        //    model's context limit.
         let usage_count = updates
             .iter()
             .filter(|u| matches!(u, SessionUpdate::UsageUpdate(_)))
@@ -2585,15 +2133,6 @@ mod tests {
         assert_eq!(usage_values, vec![(31_365, 168_000), (31_395, 168_000)]);
     }
 
-    /// Release 0.8.9: the CORE 2.0.22 dialects — SYNTHESIZED FROM CORE
-    /// 2.0.22 SOURCE SHAPES (no core-only live capture yet; see
-    /// `tests/fixtures/README.md`): core `write` produces no result
-    /// metadata (text only), core `edit`/`patch` publish
-    /// `metadata.files[]` (FileDiff.Info; `file` resolves against the
-    /// session cwd), core `read` emits `{type:"file",uri,mime}` for
-    /// images AND PDFs (the latter is skipped — logged, never mapped),
-    /// unknown shell metadata keys decode fine, and `session.tool.failed`
-    /// maps like the live errorToolUpdate.
     #[test]
     fn core_v2_dialect_shapes_map_through_the_live_chain() {
         let raw = include_str!("../../tests/fixtures/core-v2-tool-turn.sse");
@@ -2640,7 +2179,6 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        // (a) write: NO metadata → text only, no diff, no locations.
         let w = terminal("call_c1");
         assert_eq!(w.fields.status, Some(acp::ToolCallStatus::Completed));
         let diffs = diff_of(w);
@@ -2654,7 +2192,6 @@ mod tests {
             "completed carries no title (keeps the tool name)"
         );
 
-        // (b) edit: files[] (relative `file`) → ONE diff, absolute path.
         let e = terminal("call_c2");
         let diffs = diff_of(e);
         assert_eq!(diffs.len(), 1);
@@ -2669,7 +2206,6 @@ mod tests {
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, expected_path);
 
-        // (c) patch: status:"added" → empty old side (new-file semantics).
         let p = terminal("call_c3");
         let diffs = diff_of(p);
         assert_eq!(diffs.len(), 1);
@@ -2679,9 +2215,6 @@ mod tests {
         );
         assert_eq!(diffs[0].new_text, "a\nb\n");
 
-        // (d) read text: no diff; a {type:"file"} image part maps to an
-        //     Image block, a PDF part does NOT (mapped to nothing, no
-        //     panic — only a log line).
         let r = terminal("call_c4");
         assert!(diff_of(r).is_empty());
         let img = terminal("call_c5");
@@ -2714,8 +2247,6 @@ mod tests {
         );
         assert!(diff_of(pdf).is_empty());
 
-        // (e) shell: completed; unknown metadata keys (outputPath) decode
-        //     without failure; text block preserved.
         let sh = terminal("call_c7");
         assert_eq!(sh.fields.status, Some(acp::ToolCallStatus::Completed));
         let blocks = sh.fields.content.as_ref().expect("content");
@@ -2727,7 +2258,6 @@ mod tests {
         };
         assert_eq!(text.text, "total 42");
 
-        // (f) tool.failed: kind + error text block + rawOutput.error.
         let f = terminal("call_c8");
         assert_eq!(f.fields.status, Some(acp::ToolCallStatus::Failed));
         assert_eq!(f.fields.kind, Some(acp::ToolKind::Edit));
@@ -2743,10 +2273,6 @@ mod tests {
         assert_eq!(raw["error"], "The user declined this tool call");
     }
 
-    /// Direct ToolMetadata construction (no fixture): `files[]` with ONE
-    /// entry resolves to its filePath; two entries resolve to no locations
-    /// (Zed's "Go to File" only renders for exactly one); no diffs at all
-    /// (e.g. a bash-style tool) resolve to none either.
     #[test]
     fn locations_follow_the_exactly_one_diff_rule() {
         fn entry(path: &str, body: &str) -> dto::FileEntry {
@@ -2857,7 +2383,6 @@ mod tests {
         }
     }
 
-    /// Wave 3: the official failure-kind → stop outcome table.
     #[test]
     fn failure_kind_mapping_table() {
         type Case = (&'static str, fn(&TurnEnd) -> bool, Option<&'static str>);
@@ -2873,7 +2398,6 @@ mod tests {
                 },
             })
         }
-        // (kind, expected TurnEnd variant, message check)
         let cases: Vec<Case> = vec![
             (
                 "provider.auth",
@@ -2914,7 +2438,6 @@ mod tests {
         }
     }
 
-    /// Wave 3: `session.execution.interrupted` → stopReason cancelled.
     #[test]
     fn execution_interrupted_maps_to_cancelled() {
         let ev = dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
@@ -2924,7 +2447,6 @@ mod tests {
             Some(TurnEnd::Cancelled) => {}
             other => panic!("expected Cancelled, got {other:?}"),
         }
-        // not a stop signal for other events
         assert!(
             stop_update(&dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_x".into()
@@ -2933,9 +2455,6 @@ mod tests {
         );
     }
 
-    /// Wave 3: permission events belong to a session (so the agent filter can
-    /// route them) but map to no ACP session updates — the ask drives the
-    /// permission REQUEST in the agent layer, the replied echo is ignored.
     #[test]
     fn permission_events_route_to_session_but_no_updates() {
         let mut state = MappingState::new();
@@ -2966,7 +2485,6 @@ mod tests {
         }
     }
 
-    /// Wave 3: the tool-input cache feeds the permission prompt's `state.input`.
     #[test]
     fn tool_input_cache_covers_ended_and_called() {
         let mut state = MappingState::new();
@@ -2984,7 +2502,6 @@ mod tests {
             Some(&serde_json::json!({ "command": "echo hi" })),
             "input.ended parses the raw JSON into the cache"
         );
-        // tool.called overwrites with the authoritative parsed input.
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: dto::ToolRef {
                 sessionID: "ses_x".into(),
@@ -3001,7 +2518,6 @@ mod tests {
             "tool.called is authoritative"
         );
         assert_eq!(state.tool_input("call_missing"), None);
-        // Unparseable ended-input leaves the cache untouched.
         let junk = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
             base: dto::ToolRef {
                 sessionID: "ses_x".into(),
@@ -3048,11 +2564,8 @@ mod tests {
     }
 
     fn dto_session_title() -> String {
-        // The fixture's session.renamed title.
         "Current directory listing with ls -la".to_string()
     }
-
-    // ======================= Wave 4 =======================
 
     use agent_client_protocol::v1::schema as acp;
 
@@ -3067,7 +2580,6 @@ mod tests {
     #[test]
     fn tool_failed_closes_the_call_and_maps_failed_status() {
         let mut state = MappingState::new();
-        // Open the call first (input.started), then fail it.
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_x", "msg_x", "call_x"),
             name: "bash".into(),
@@ -3089,8 +2601,6 @@ mod tests {
         };
         assert_eq!(u.tool_call_id.0.as_ref(), "call_x");
         assert_eq!(u.fields.status, Some(acp::ToolCallStatus::Failed));
-        // Release 0.8.4: the failed update carries kind + locations like the
-        // running update (no cached input here → the empty array).
         assert_eq!(
             u.fields.kind,
             Some(acp::ToolKind::Execute),
@@ -3101,10 +2611,6 @@ mod tests {
             Some(vec![]),
             "no input/cwd → empty locations"
         );
-        // Release 0.8.5: official `errorToolUpdate` — the error message
-        // ALSO rides a text content block (Zed renders it on the failed
-        // card), and rawOutput is `{metadata?, error}` (the v1 error field
-        // substitute).
         let blocks = u
             .fields
             .content
@@ -3121,15 +2627,9 @@ mod tests {
             u.fields.raw_output,
             Some(serde_json::json!({ "error": "boom" }))
         );
-        // The call is closed: the cancel drain must not re-abandon it.
         assert!(state.abandon_open_tools().is_empty());
     }
 
-    /// Release 0.8.5: the FIRST declaration of a shell-family call mounts
-    /// the display-only terminal — `_meta.terminal_info` (snake_case, with
-    /// cwd) AND a `content` terminal part (camelCase `terminalId`, same id)
-    /// must ride the SAME message (Zed drops the update when content
-    /// resolution fails). Non-shell declarations carry neither.
     #[test]
     fn shell_declaration_mounts_the_display_terminal() {
         let mut state = MappingState::new()
@@ -3150,14 +2650,12 @@ mod tests {
             Some(&serde_json::json!("term_call_shell"))
         );
         assert_eq!(info.get("cwd"), Some(&serde_json::json!("/home/u/proj")));
-        // The SAME call's content mounts the terminal (camelCase field).
         assert_eq!(c.content.len(), 1);
         let ToolCallContent::Terminal(t) = &c.content[0] else {
             panic!("terminal content block expected")
         };
         assert_eq!(t.terminal_id.0.as_ref(), "term_call_shell");
 
-        // Non-shell declarations stay plain.
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
@@ -3171,8 +2669,6 @@ mod tests {
         };
         assert!(c.meta.is_none(), "no terminal meta on non-shell calls");
         assert!(c.content.is_empty());
-        // Degenerate introduction paths (no input.started) also mount it
-        // when the name is on hand.
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
@@ -3187,9 +2683,6 @@ mod tests {
             executed: None,
         });
         let _ = to_updates(&called, &mut state);
-        // A DEGENERATE introduction (no input.started at all — the call id
-        // is unknown) cannot know the tool family: no terminal mounts
-        // (degraded but harmless — the terminal header just won't stream).
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
@@ -3208,12 +2701,6 @@ mod tests {
         );
     }
 
-    /// Release 0.8.5: the shell command becomes the title on the running
-    /// (called) and failed updates — official `toolTitle` (`input.command ??
-    /// input.cmd`), required for the terminal header.
-    /// Release 0.8.6: WITHOUT `--shell-terminal` the shell declaration
-    /// stays PLAIN — no `_meta.terminal_info`, no `{type:"terminal"}`
-    /// content part (the card is opt-in; off by default).
     #[test]
     fn shell_declaration_stays_plain_without_the_flag() {
         let mut state = MappingState::new().with_cwd("/home/u/proj");
@@ -3286,12 +2773,6 @@ mod tests {
         );
     }
 
-    /// Release 0.8.5: shell success closes the terminal — when the call has
-    /// a registered stream, the completed update carries `_meta.terminal_exit`
-    /// (metadata.exit + optional signal; skipped when the shell stays
-    /// running), and a NOTHING-STREAMED call appends the success text as a
-    /// terminal_output chunk BEFORE the completed update (never an empty
-    /// terminal).
     #[test]
     fn shell_success_emits_terminal_exit_and_fallback_output() {
         let success_with = |meta: Option<dto::ToolMetadata>| {
@@ -3303,7 +2784,6 @@ mod tests {
                 name: "bash".into(),
             });
             let _ = to_updates(&started, &mut state);
-            // The agent layer registered the stream when the poller started.
             state.terminal_stream("call_s", "term_call_s".into());
             let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
                 base: tool_ref("ses_x", "msg_x", "call_s"),
@@ -3317,8 +2797,6 @@ mod tests {
             (state, updates)
         };
 
-        // Nothing streamed (streamed=false) + exit present → fallback chunk
-        // then the completed update with terminal_exit.
         let (_, updates) = success_with(Some(dto::ToolMetadata {
             status: Some("completed".into()),
             exit: Some(0),
@@ -3358,16 +2836,12 @@ mod tests {
         );
         assert_eq!(exit.get("exit_code"), Some(&serde_json::json!(0)));
 
-        // The stream is consumed — no re-mount on a later call with the
-        // same id.
         let (state, _) = success_with(Some(dto::ToolMetadata {
             exit: Some(1),
             ..Default::default()
         }));
         assert!(!state.terminal_streams.contains_key("call_s"));
 
-        // No exit (shell stays running) → update without terminal_exit;
-        // streamed output (the poller marked it) → NO fallback chunk.
         let mut state = MappingState::new().with_cwd("/home/u/proj");
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_x", "msg_x", "call_r"),
@@ -3401,10 +2875,6 @@ mod tests {
         );
     }
 
-    /// Release 0.8.5: the failed update maps the payload parts like success
-    /// content (diffs included) and ALWAYS appends the error text; rawOutput
-    /// carries the completion metadata plus the error message (nulls
-    /// dropped) — official `errorToolUpdate`.
     #[test]
     fn failed_update_maps_payload_diffs_and_metadata_raw_output() {
         let mut state = MappingState::new();
@@ -3469,7 +2939,6 @@ mod tests {
             });
             let _ = to_updates(&started, &mut state);
         }
-        // Close call_a normally, fail call_b, leave call_c open.
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
             base: tool_ref("ses_x", "msg_x", "call_a"),
             content: None,
@@ -3528,12 +2997,6 @@ mod tests {
         assert!(to_updates(&started, &mut state).is_empty());
     }
 
-    // ================ Release 0.3.2: declare-before-update ================
-
-    /// (a) The captured LIVE turn (real server stream, fixture) — every tool
-    /// call id is DECLARED via `ToolCall` (non-unknown id + non-empty title)
-    /// before its first `ToolCallUpdate`. This is the fix for Zed's
-    /// "Tool call not found" placeholder cards.
     #[test]
     fn live_turn_introduces_every_call_before_its_first_update() {
         let events = decode_fixture();
@@ -3566,8 +3029,6 @@ mod tests {
         }
         assert_eq!(declarations, 1, "the live fixture has one tool call");
         assert!(introduced.contains("call_9663d4974690464f98d40e7c"));
-        // The declaration carries the tool name as title (input.started arm)
-        // and an edit-family kind for `write`.
         let mut state = MappingState::new();
         let all: Vec<SessionUpdate> = events
             .iter()
@@ -3584,9 +3045,6 @@ mod tests {
         assert_eq!(c.kind, acp::ToolKind::Edit);
     }
 
-    /// (b) Out-of-order lifecycle starting at `called` (input.started
-    /// skipped): the `called` arm introduces with `InProgress` + the parsed
-    /// input, then updates. A later event must NOT re-introduce.
     #[test]
     fn called_first_still_introduces_with_in_progress() {
         let mut state = MappingState::new();
@@ -3608,14 +3066,11 @@ mod tests {
         };
         assert_eq!(u.fields.status, Some(acp::ToolCallStatus::InProgress));
 
-        // No re-declaration on the next event for the same id.
         let updates = to_updates(&called, &mut state);
         assert_eq!(updates.len(), 1);
         assert!(matches!(&updates[0], SessionUpdate::ToolCallUpdate(_)));
     }
 
-    /// (c) No input events at all: success- and failure-first sequences
-    /// introduce with the TERMINAL status directly.
     #[test]
     fn terminal_first_introduces_with_terminal_status() {
         let mut state = MappingState::new();
@@ -3660,9 +3115,6 @@ mod tests {
         assert_eq!(u.fields.status, Some(acp::ToolCallStatus::Failed));
     }
 
-    /// Release 0.8.4: the kind mapping mirrors the official adapter's
-    /// `toToolKind` table (case-insensitive) — execute/fetch/edit/search/
-    /// read/think families, everything else → Other.
     #[test]
     fn tool_kind_mapping_follows_the_official_table() {
         let mut state = MappingState::new();
@@ -3693,16 +3145,10 @@ mod tests {
             };
             assert_eq!(c.kind, kind, "kind for {name}");
         }
-        // Spawners declare later (at input.ended) — assert the mapping
-        // directly (their input.started arm emits nothing).
         assert_eq!(tool_kind("task"), acp::ToolKind::Think);
         assert_eq!(tool_kind("subagent"), acp::ToolKind::Think);
     }
 
-    /// Release 0.8.9: the spawner check is case-insensitive like the other
-    /// tool-name lanes (`tool_kind` / `tool_locations` / `is_shell`) —
-    /// "TASK"/"SUBAGENT" keep the full spawner semantics (kind=Think;
-    /// the pairing/title chains all gate on this predicate).
     #[test]
     fn spawner_name_check_is_case_insensitive() {
         for name in ["task", "TASK", "Task", "subagent", "SUBAGENT", "SuBaGeNt"] {
@@ -3712,8 +3158,6 @@ mod tests {
         for name in ["tasky", "subagentx", "read", "bash", ""] {
             assert!(!is_spawner_name(name), "{name} is not a spawner");
         }
-        // The full spawner path (kind on the input.ended declaration;
-        // input.started registers the title, emits nothing).
         let mut state = MappingState::new();
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_x", "msg_x", "call_tsk"),
@@ -3734,11 +3178,6 @@ mod tests {
         assert_eq!(c.kind, acp::ToolKind::Think, "declared with Think");
     }
 
-    /// Release 0.8.4: the running update derives `locations` from the tool
-    /// input (official `toLocations`): shell workdir/cwd (absolute kept,
-    /// relative joined to the session cwd, absent → cwd), read-family
-    /// `path`, edit-family `path`/`filePath`/`filepath`; unknown tools get
-    /// the empty array (official parity — unconditional attachment).
     #[test]
     fn called_update_derives_kind_and_locations() {
         fn called(name: &str, input: serde_json::Value) -> ToolCallUpdate {
@@ -3765,8 +3204,6 @@ mod tests {
                 .expect("called update")
         }
 
-        // Shell: explicit absolute workdir wins; relative joins the cwd;
-        // `cwd` field is the fallback; nothing → the session cwd.
         let u = called("bash", serde_json::json!({ "command": "ls" }));
         assert_eq!(
             u.fields.locations,
@@ -3788,7 +3225,6 @@ mod tests {
             Some(vec![ToolCallLocation::new("/fallback")])
         );
 
-        // Read family: `path`.
         let u = called("read", serde_json::json!({ "path": "/etc/hosts" }));
         assert_eq!(u.fields.kind, Some(acp::ToolKind::Read));
         assert_eq!(
@@ -3796,7 +3232,6 @@ mod tests {
             Some(vec![ToolCallLocation::new("/etc/hosts")])
         );
 
-        // Edit family: the full `path ?? filePath ?? filepath` read.
         let u = called("edit", serde_json::json!({ "filePath": "/a.txt" }));
         assert_eq!(u.fields.kind, Some(acp::ToolKind::Edit));
         assert_eq!(
@@ -3817,16 +3252,11 @@ mod tests {
             Some(vec![ToolCallLocation::new("/c.txt")])
         );
 
-        // Unknown tool: empty array, attached unconditionally.
         let u = called("custom_tool", serde_json::json!({ "path": "/x" }));
         assert_eq!(u.fields.kind, Some(acp::ToolKind::Other));
         assert_eq!(u.fields.locations, Some(vec![]));
     }
 
-    /// Release 0.8.6: usage mapping mirrors the official adapter — `used`
-    /// is the LAST STEP's total (recorded on step.ended / step.failed),
-    /// `size` is the model's context limit; unknown size, zero used, or no
-    /// step boundary yet ⇒ no update at all.
     #[test]
     fn usage_update_gates_on_step_tokens_and_size() {
         fn step(tokens: Option<dto::Usage>) -> dto::SessionEvent {
@@ -3855,8 +3285,6 @@ mod tests {
         fn map(limit: Option<u64>, tokens: Option<dto::Usage>) -> Vec<SessionUpdate> {
             let mut state = MappingState::new().with_context_limit(limit);
             let mut out = to_updates(&step(tokens.clone()), &mut state);
-            // The usage.updated payload is a deliberately DIFFERENT
-            // (cumulative-looking) number — it must be ignored entirely.
             out.extend(to_updates(
                 &usage(Some(dto::Usage {
                     input: Some(999),
@@ -3877,8 +3305,6 @@ mod tests {
                 write: Some(8),
             }),
         });
-        // 1. used = the STEP's total (142 = 10+20+4+100+8); size comes
-        //    from the catalog; the wire's cumulative payload stays ignored.
         let out = map(Some(200_000), tokens.clone());
         assert_eq!(out.len(), 1);
         let SessionUpdate::UsageUpdate(u) = &out[0] else {
@@ -3888,14 +3314,10 @@ mod tests {
         assert_eq!(u.size, 200_000);
         assert_eq!(u.cost.as_ref().map(|c| c.amount), Some(0.5));
         assert_eq!(u.cost.as_ref().map(|c| c.currency.as_str()), Some("USD"));
-        // 2. No step boundary yet → no update (official `used == 0` gate).
         let mut state = MappingState::new().with_context_limit(Some(200_000));
         assert!(to_updates(&usage(tokens.clone()), &mut state).is_empty());
-        // 3. Unknown size → no update.
         assert!(map(None, tokens.clone()).is_empty());
-        // 4. A step whose tokens total zero → no update.
         assert!(map(Some(200_000), Some(dto::Usage::default())).is_empty());
-        // 5. step.failed records the usage too (official `recordStep`).
         let mut state = MappingState::new().with_context_limit(Some(200_000));
         let failed = dto::SessionEvent::StepFailed(dto::StepFailed {
             session: dto::SessionRef {
@@ -3934,9 +3356,6 @@ mod tests {
         assert_eq!(u.used, 10, "7+3 from the FAILED step");
     }
 
-    // ======================= Wave 5: aft hoist dialect =======================
-
-    /// Decoded ToolSuccess events of an aft capture, in fixture order.
     fn aft_successes(path: &str) -> Vec<dto::ToolSuccess> {
         let raw = aft_fixture(path);
         let mut out = Vec::new();
@@ -3963,10 +3382,6 @@ mod tests {
         }
     }
 
-    /// The image read's content maps to [Text, Image] blocks — the Data-URI
-    /// split into the base64 payload + mime, original uri preserved. With
-    /// `--no-aft` the image block is dropped (plain text behavior); the diff
-    /// chain is untouched (not exercised here).
     #[test]
     fn aft_image_content_maps_to_image_block_and_no_aft_drops_it() {
         let successes = aft_successes("aft-image-read");
@@ -3977,8 +3392,6 @@ mod tests {
             &dto::SessionEvent::ToolSuccess(successes[0].clone()),
             &mut state,
         );
-        // Release 0.3.2: success-first introductions declare the call with
-        // its terminal status, then update.
         assert_eq!(updates.len(), 2);
         let acp::SessionUpdate::ToolCall(c) = &updates[0] else {
             panic!("expected the initial tool_call declaration")
@@ -4013,7 +3426,6 @@ mod tests {
             )
         );
 
-        // --no-aft: image passthrough off, text stays.
         let mut no_aft = MappingState::new().with_no_aft(true);
         let updates = to_updates(
             &dto::SessionEvent::ToolSuccess(successes[0].clone()),
@@ -4029,23 +3441,16 @@ mod tests {
         );
     }
 
-    /// aft read/edit/apply_patch turn through the live mapping: the edit's
-    /// filediff (primary) and the apply_patch's `diff` string (fallback) both
-    /// produce Diff blocks — the aft dialect does not change the diff chain.
     #[test]
     fn aft_diff_primary_and_fallback_blocks() {
         let successes = aft_successes("aft-tool-turn");
         assert_eq!(successes.len(), 3);
 
-        // Success #0 (read) carries no file changes; #1 (edit) uses the
-        // primary filediff; #2 (apply_patch) falls back to the `diff` string.
         let mut state = MappingState::new();
         let n_diffs: Vec<usize> = successes
             .iter()
             .map(|t| {
                 let updates = to_updates(&dto::SessionEvent::ToolSuccess(t.clone()), &mut state);
-                // Release 0.3.2: [ToolCall, ToolCallUpdate] for these
-                // success-first sequences.
                 assert!(matches!(&updates[0], acp::SessionUpdate::ToolCall(_)));
                 let acp::SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
                     panic!("expected a tool_call update")
@@ -4107,7 +3512,6 @@ mod tests {
         );
         assert_eq!(state.retry_meta(), Some(&serde_json::json!(obj)));
 
-        // step.started clears the pending retry (official: meta → null).
         let started = dto::SessionEvent::StepStarted(dto::StepStarted {
             session: dto::SessionRef {
                 sessionID: "ses_x".into(),
@@ -4128,7 +3532,6 @@ mod tests {
             Some(&serde_json::Value::Null)
         );
         assert_eq!(state.retry_meta(), None, "pending retry cleared");
-        // A second step.started pushes nothing (nothing pending).
         assert!(to_updates(&started, &mut state).is_empty());
     }
 
@@ -4181,7 +3584,6 @@ mod tests {
             obj.get("error").and_then(|e| e.get("message")),
             Some(&serde_json::json!("Nothing to compact yet"))
         );
-        // The tolerant ended event also maps to a meta push.
         let ended = dto::SessionEvent::CompactionEnded(dto::CompactionEnded {
             sessionID: "ses_x".into(),
             reason: None,
@@ -4201,12 +3603,6 @@ mod tests {
         );
     }
 
-    /// Issue #3: with `session.compaction` advertised, the compaction events
-    /// map to the NATIVE updates — started → `compaction_update`
-    /// (in_progress), delta → `compaction_summary_chunk`, ended → completed
-    /// with the summary (the authoritative replacement), failed → failed
-    /// with the error message — all sharing ONE compaction id per cycle,
-    /// never reused across cycles.
     #[test]
     fn advertised_client_gets_native_compaction_updates() {
         let mut state = MappingState::new().with_compaction(true);
@@ -4232,7 +3628,6 @@ mod tests {
         ));
         let id = compaction_id(&updates[0]);
 
-        // Summary fragments append to the same entity.
         let delta = dto::SessionEvent::CompactionDelta(dto::CompactionDelta {
             sessionID: "ses_x".into(),
             text: "## Objective\n".into(),
@@ -4244,8 +3639,6 @@ mod tests {
         assert_eq!(chunk.compaction_id.0.to_string(), id);
         assert!(matches!(&chunk.content, acp::ContentBlock::Text(t) if t.text == "## Objective\n"));
 
-        // The terminal completed update carries the full summary on the
-        // same id (patch semantics: authoritative replacement).
         let ended = dto::SessionEvent::CompactionEnded(dto::CompactionEnded {
             sessionID: "ses_x".into(),
             reason: Some("manual".into()),
@@ -4263,8 +3656,6 @@ mod tests {
             matches!(&summary[0], acp::ContentBlock::Text(t) if t.text == "## Objective\n- ship it")
         );
 
-        // A failure without a seen started (auto compaction) still maps,
-        // carrying the provider's message.
         let failed = dto::SessionEvent::CompactionFailed(dto::CompactionFailed {
             sessionID: "ses_x".into(),
             reason: Some("auto".into()),
@@ -4286,9 +3677,6 @@ mod tests {
         );
     }
 
-    /// Issue #3: the empty ended text (native provider compaction) omits
-    /// the summary field instead of sending an empty replacement, and the
-    /// delta lane is dropped entirely for non-advertised clients.
     #[test]
     fn native_compaction_omits_empty_summary_and_drops_unadvertised_delta() {
         let mut state = MappingState::new().with_compaction(true);
@@ -4312,8 +3700,6 @@ mod tests {
         assert!(to_updates(&delta, &mut fallback).is_empty());
     }
 
-    /// Issue #3: child sessions keep the legacy marker even for advertised
-    /// clients (official parity), and child summary chunks surface nothing.
     #[test]
     fn interrupted_compaction_clears_partial_summary_and_closes_once() {
         let mut state = MappingState::new().with_compaction(true);
@@ -4381,8 +3767,6 @@ mod tests {
         assert!(updates.is_empty());
     }
 
-    // ================== Release 0.6.0: native subagent sessions ==================
-
     fn child_track(id: &str, title: &str) -> ChildTrack {
         let mut t = ChildTrack::new(id, title);
         t.parent_call = Some(format!("call_task_{id}"));
@@ -4398,9 +3782,6 @@ mod tests {
             .expect("subagent_session_info present")
     }
 
-    /// Child tool events map with PLAIN ids (no `${child}:` namespace) and
-    /// count one transcript entry per call; the parent card gets a
-    /// title-prefixed content line per tool boundary.
     #[test]
     fn child_events_map_to_plain_ids_and_count_entries() {
         let mut state = MappingState::new();
@@ -4415,7 +3796,6 @@ mod tests {
         let acp::SessionUpdate::ToolCall(c) = &updates[0] else {
             panic!("expected the initial tool_call declaration")
         };
-        // PLAIN ids — the child session is addressed by the notification.
         assert_eq!(c.tool_call_id.0.as_ref(), "call_c1");
         assert_eq!(c.title, "grep");
         assert_eq!(
@@ -4434,7 +3814,6 @@ mod tests {
         assert_eq!(t.text, "Explore the repo: grep");
         assert_eq!(track.entries, 1, "one tool call entry");
 
-        // called → richer label (name + first string arg).
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: tool_ref("ses_child_1", "msg_c1", "call_c1"),
             input: serde_json::json!({ "pattern": "**/*.rs" }),
@@ -4456,7 +3835,6 @@ mod tests {
         assert_eq!(t.text, "Explore the repo: grep **/*.rs");
         assert_eq!(track.entries, 1, "same call id counts once");
 
-        // A second call: new entry + the line list keeps both (cap 6).
         let started2 = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_child_1", "msg_c2", "call_c2"),
             name: "read".into(),
@@ -4469,7 +3847,6 @@ mod tests {
             "started + called + started2 lines"
         );
 
-        // The card line list wraps at MAX_CARD_LINES.
         for i in 0..8 {
             let ev = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
                 base: tool_ref("ses_child_1", "msg_c2", &format!("call_more_{i}")),
@@ -4480,8 +3857,6 @@ mod tests {
         assert_eq!(track.card_content().len(), MAX_CARD_LINES);
     }
 
-    /// The child's user prompt (inbox, user item) → user chunk addressed to
-    /// the child session; text/reasoning chunks count per assistant message.
     #[test]
     fn child_prompt_and_text_chunks_address_the_child_and_count_entries() {
         let mut state = MappingState::new();
@@ -4512,7 +3887,6 @@ mod tests {
         );
         assert_eq!(track.entries, 1, "the user prompt is one entry");
 
-        // Many deltas of the SAME assistant message count once.
         for _ in 0..3 {
             let ev = dto::SessionEvent::ReasoningDelta(dto::TextDelta {
                 base: dto::OrdinalRef {
@@ -4546,7 +3920,6 @@ mod tests {
         assert_eq!(track.entries, 3);
     }
 
-    /// The replayed-message entry math mirrors the live counting.
     #[test]
     fn count_entry_records_matches_live_slice_math() {
         let record = |kind: &str, tools: usize| crate::dto::MessageRecord {
@@ -4581,7 +3954,6 @@ mod tests {
             reason: None,
             error: None,
         };
-        // 1 user + 2 assistants (one with 2 tool parts) = 1 + 2 + 2 = 5.
         let records = vec![
             record("user", 0),
             record("assistant", 2),
@@ -4591,9 +3963,6 @@ mod tests {
         assert_eq!(count_entry_records(&records), 5);
     }
 
-    /// Pairing via the `session.created` FIFO queue: the spawner call is
-    /// registered from its input events; the child's `session.created` pairs
-    /// with the OLDEST unpaired call and produces the open announce meta.
     #[test]
     fn tracker_pairs_created_child_with_oldest_spawner_call() {
         let mut tracker = SubagentTracker::default();
@@ -4603,7 +3972,6 @@ mod tests {
         });
         let out = track_event(&mut tracker, &started, "ses_parent");
         assert!(out.announce.is_none() && out.complete.is_none());
-        // A second spawner call inside the SAME turn (parallel subagents).
         let started2 = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_parent", "msg_p", "call_task_2"),
             name: "task".into(),
@@ -4643,18 +4011,13 @@ mod tests {
         assert_eq!(tracker.call_child("call_task_1"), Some("ses_child_a"));
         assert_eq!(tracker.call_child("call_task_2"), Some("ses_child_b"));
 
-        // Duplicate session.created for an already-paired child: no re-announce.
         let out = track_event(&mut tracker, &created2, "ses_parent");
         assert!(out.announce.is_none() && out.complete.is_none());
     }
 
-    /// Continuation: the spawner call's input carries `sessionID` — paired
-    /// DIRECTLY with no `session.created`; the announce re-slices from the
-    /// accumulated entry count.
     #[test]
     fn tracker_pairs_continuation_via_input_session_id() {
         let mut tracker = SubagentTracker::default();
-        // Turn 1: created-pairing.
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_parent", "msg_p", "call_task_1"),
             name: "subagent".into(),
@@ -4667,7 +4030,6 @@ mod tests {
             ..Default::default()
         });
         let _ = track_event(&mut tracker, &created, "ses_parent");
-        // Simulate a full turn-1 child stream: prompt + one tool call.
         tracker
             .child_mut("ses_child")
             .unwrap()
@@ -4678,7 +4040,6 @@ mod tests {
             .record_tool("call_c1");
         assert_eq!(tracker.child("ses_child").unwrap().entries, 2);
 
-        // Turn 2 continuation: called carries sessionID; NO session.created.
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: tool_ref("ses_parent", "msg_p2", "call_task_2"),
             input: serde_json::json!({
@@ -4698,10 +4059,6 @@ mod tests {
             Some(&serde_json::json!(2)),
             "the re-slice starts at the accumulated entry count"
         );
-        // The child run's own end settles the card: the closed slice covers
-        // the run's entries (prompt + both tool calls). The spawner terminal
-        // after a settled card produces nothing further (the mapped terminal
-        // update still lands with its content; the settle's meta is sticky).
         tracker
             .child_mut("ses_child")
             .unwrap()
@@ -4731,14 +4088,9 @@ mod tests {
         );
     }
 
-    /// The progress-metadata linkage (`metadata.sessionID` on the parent's
-    /// spawner call) pairs DIRECTLY — the fallback when the queue is empty
-    /// or the pairing signal arrives late.
     #[test]
     fn tracker_pairs_via_progress_metadata() {
         let mut tracker = SubagentTracker::default();
-        // No input.started observed (e.g. mid-turn attach): the progress
-        // linkage still pairs.
         let progress = dto::SessionEvent::ToolProgress(dto::ToolProgress {
             base: tool_ref("ses_parent", "msg_p", "call_task_1"),
             metadata: Some(dto::ToolProgressMeta {
@@ -4754,11 +4106,8 @@ mod tests {
             ("ses_child", "call_task_1")
         );
         assert!(meta.contains_key(SUBAGENT_META_KEY));
-        // Idempotent: the same linkage again does not re-announce.
         let out = track_event(&mut tracker, &progress, "ses_parent");
         assert!(out.announce.is_none());
-        // A child's OWN tool progress (metadata {}) or other sessions'
-        // events never pair.
         let child_progress = dto::SessionEvent::ToolProgress(dto::ToolProgress {
             base: tool_ref("ses_child", "msg_c", "call_c1"),
             metadata: Some(dto::ToolProgressMeta::default()),
@@ -4783,8 +4132,6 @@ mod tests {
         );
     }
 
-    /// A spawner call that dies without a child is retired — a later child
-    /// creation must not pair with the dead call.
     #[test]
     fn tracker_retires_unpaired_calls_on_terminal() {
         let mut tracker = SubagentTracker::default();
@@ -4821,8 +4168,6 @@ mod tests {
         assert!(tracker.call_child("call_dead").is_none());
     }
 
-    /// The full 0.6.0 subagent fixture (live 2.0.21 capture): pairing via
-    /// session.created, meta announce, child-id content, completion meta.
     fn decode_native_fixture() -> Vec<dto::SessionEvent> {
         let raw = include_str!("../../tests/fixtures/subagent-native.sse.jsonl");
         let mut events = Vec::new();
@@ -4840,9 +4185,6 @@ mod tests {
         events
     }
 
-    /// Drive the captured live turn through the native machinery: the
-    /// pairing, the announce, child-id updates, card lines, and the
-    /// child-end settlements all fall out of the real event order.
     #[test]
     fn native_fixture_drives_pairing_announce_and_completion() {
         let events = decode_native_fixture();
@@ -4865,7 +4207,6 @@ mod tests {
             let sid = event_session_id(ev);
             if sid == Some(child) {
                 if let Some(track) = tracker.child_mut(child) {
-                    // Unpaired children buffer; paired ones map.
                     if track.parent_call.is_some() {
                         let (updates, card) = to_child_updates(ev, &mut child_state, track);
                         child_updates += updates.len();
@@ -4878,9 +4219,6 @@ mod tests {
                 }
             }
         }
-        // Two spawner turns (fresh + continuation) → two announces; each
-        // run's own end (the child's execution.succeeded, which precedes
-        // the spawner terminal on the wire) settles the card once.
         assert_eq!(announces.len(), 2, "fresh + continuation announce");
         assert_eq!(settles.len(), 2, "one settlement per run");
         assert!(
@@ -4930,11 +4268,6 @@ mod tests {
         );
     }
 
-    /// Issue #18: a dispatch-time spawner terminal (the child still running
-    /// — opencode 2.4.5's background job model) holds the card at
-    /// in_progress; the child's own end — here via its `subagent` job's
-    /// terminal status — settles it, and the settle addresses the call the
-    /// current run's open slice was announced on.
     #[test]
     fn job_terminal_settles_a_card_held_by_a_dispatch_time_terminal() {
         let mut tracker = SubagentTracker::default();
@@ -4951,7 +4284,6 @@ mod tests {
         });
         let _ = track_event(&mut tracker, &created, "ses_parent");
 
-        // The dispatch-time success: the child has NOT ended → hold.
         let dispatch = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
             base: tool_ref("ses_parent", "msg_p", "call_task_1"),
             content: None,
@@ -4966,7 +4298,6 @@ mod tests {
         );
         assert!(out.complete.is_none() && out.settle.is_none());
 
-        // The child job's terminal status settles the open card.
         let job = dto::SessionEvent::JobUpdated(dto::JobUpdated {
             info: dto::JobInfo {
                 id: "job_1".into(),
@@ -4980,18 +4311,12 @@ mod tests {
         assert_eq!(settle.call_id, "call_task_1");
         assert_eq!(settle.child_id, "ses_child");
         assert_eq!(settle.end, ChildEnd::Succeeded);
-        // Idempotent: a second terminal observation settles nothing.
         let out = track_event(&mut tracker, &job, "ses_parent");
         assert!(out.settle.is_none(), "the first end observation wins");
-        // The spawner terminal after a settled card produces nothing.
         let out = track_event(&mut tracker, &dispatch, "ses_parent");
         assert!(out.complete.is_none() && out.settle.is_none() && out.hold_terminal.is_none());
     }
 
-    /// The shell tool's `tool.progress` metadata echoes the CALLING
-    /// session's own id — the linkage must never pair the parent with
-    /// itself (which would let the parent's execution terminal settle the
-    /// shell call as if it were a subagent card).
     #[test]
     fn progress_metadata_naming_the_parent_itself_never_pairs() {
         let mut tracker = SubagentTracker::default();
@@ -5010,7 +4335,6 @@ mod tests {
         });
         let out = track_event(&mut tracker, &progress, "ses_parent");
         assert!(out.announce.is_none(), "no self-pairing");
-        // And the parent's own execution terminal settles nothing.
         let done = dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
             sessionID: "ses_parent".into(),
         });
@@ -5018,8 +4342,6 @@ mod tests {
         assert!(out.settle.is_none() && out.complete.is_none());
     }
 
-    /// The full 0.6.0 fixture through the PARENT mapping: the spawner cards
-    /// declare with the dispatch `description` as title (not the tool name).
     #[test]
     fn native_fixture_spawner_cards_declare_description_title() {
         let mut state = MappingState::new();
@@ -5033,8 +4355,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The two spawner calls (fresh + continuation) declare with their
-        // descriptions; the child tool calls with their tool names.
         let spawner_titles: Vec<&str> = declares
             .iter()
             .filter(|(id, _)| id.starts_with("call_"))
@@ -5050,10 +4370,6 @@ mod tests {
         );
     }
 
-    /// Release 0.7.1: the spawner declaration is deferred from
-    /// `input.started` to `input.ended` (the input must arrive before the
-    /// description title exists), with Pending + the raw JSON input on the
-    /// declaration — and no tool-name flash beforehand.
     #[test]
     fn spawner_declares_description_at_input_ended() {
         let mut state = MappingState::new();
@@ -5061,8 +4377,6 @@ mod tests {
             base: tool_ref("ses_p", "msg_p", "call_spawn"),
             name: "subagent".into(),
         });
-        // input.started emits NOTHING for a spawner (non-spawner tools
-        // declare here — covered by the other mapping tests).
         assert_eq!(to_updates(&started, &mut state).len(), 0);
 
         let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
@@ -5078,15 +4392,12 @@ mod tests {
         assert_eq!(c.tool_call_id.0.as_ref(), "call_spawn");
         assert_eq!(c.status, acp::ToolCallStatus::Pending);
         assert_eq!(c.title, "Read and report README.md");
-        // The raw JSON input rides the declaration (the input.ended arm
-        // passes the raw text through verbatim).
         assert!(c.raw_input.as_ref().is_some());
         let SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
             panic!("second emission must be the raw_input update")
         };
         assert!(u.fields.raw_input.is_some(), "raw input update follows");
 
-        // called: in-progress update, no re-declaration.
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: tool_ref("ses_p", "msg_p", "call_spawn"),
             input: serde_json::json!({"agent": "explorer", "description": "Read and report README.md"}),
@@ -5098,9 +4409,6 @@ mod tests {
             if u.fields.status == Some(acp::ToolCallStatus::InProgress)));
     }
 
-    /// The `task` alias gets the same treatment; long descriptions are
-    /// truncated to 80 chars + "…" at char boundaries (never a mid-char
-    /// split on non-ASCII input).
     #[test]
     fn spawner_task_alias_truncates_long_description_char_boundary_safe() {
         let mut state = MappingState::new();
@@ -5121,10 +4429,8 @@ mod tests {
         assert_eq!(c.title.chars().count(), 81, "80 chars + the ellipsis");
         assert!(c.title.ends_with('…'));
 
-        // Multi-byte (Chinese) description: byte slicing would split a char;
-        // the char-boundary truncation must not.
         let mut state = MappingState::new();
-        let chinese = "描述".repeat(60); // 120 chars, 240 bytes
+        let chinese = "描述".repeat(60);
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_p", "msg_p", "call_task_2"),
             name: "task".into(),
@@ -5142,9 +4448,6 @@ mod tests {
         assert!(c.title.is_char_boundary(c.title.len()), "no mid-char split");
     }
 
-    /// Fallback chain: a missing, empty, or whitespace-only `description`
-    /// falls back to the tool name ("subagent"/"task" — the pre-0.7.1
-    /// title).
     #[test]
     fn spawner_blank_description_falls_back_to_tool_name() {
         for (text, name, expected) in [
@@ -5182,8 +4485,6 @@ mod tests {
         }
     }
 
-    /// `input.ended` skipped entirely: `called` introduces with the same
-    /// description title (the input is on hand there).
     #[test]
     fn spawner_called_introduces_description_when_ended_missed() {
         let mut state = MappingState::new();
@@ -5205,13 +4506,8 @@ mod tests {
         assert_eq!(c.status, acp::ToolCallStatus::InProgress);
     }
 
-    /// A spawner's TERMINAL update stays consistent with the declared card
-    /// title: when the server metadata carries a `title`, a spawner uses
-    /// the description-derived title instead; non-spawner tools keep the
-    /// server title (e.g. the edited file's name).
     #[test]
     fn spawner_terminal_title_syncs_to_description_when_metadata_title_present() {
-        // Spawner: metadata.title present → replaced by the description.
         let mut state = MappingState::new();
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_p", "msg_p", "call_spawn"),
@@ -5238,7 +4534,6 @@ mod tests {
         };
         assert_eq!(u.fields.title.as_deref(), Some("Read the repo"));
 
-        // Non-spawner: metadata.title passes through untouched.
         let mut state = MappingState::new();
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_p", "msg_p", "call_edit"),
@@ -5275,11 +4570,9 @@ mod tests {
             finish: None,
             tokens: None,
         });
-        // No ACP update for step failures (v1 has no per-step surface)…
         let mut state = MappingState::new();
         assert!(to_updates(&event, &mut state).is_empty());
         assert_eq!(event_session_id(&event), Some("ses_x"));
-        // …but the taxonomy is exposed for the agent layer to log.
         let outcome = step_failed_outcome(&event).expect("step outcome");
         assert!(
             matches!(outcome, TurnEnd::AuthRequired { .. }),

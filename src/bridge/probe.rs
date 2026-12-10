@@ -1,39 +1,27 @@
-//! Startup probe: one lightweight `GET /api/config` before serving, so
-//! misconfiguration fails fast with a *classified* message — a stale
-//! service.json (server moved/restarted) reads differently from a dead
-//! network or rejected credentials.
-
 use thiserror::Error;
 
 use crate::opencode::api::{ApiError, OpencodeClient};
 
-/// Classified probe failure (user-facing Display).
 #[derive(Debug, Error)]
 pub enum ProbeError {
-    /// TCP/DNS-level failure: nothing answered on the socket.
     #[error("cannot reach the opencode server at {url}: {detail}")]
     Unreachable { url: String, detail: String },
-    /// The server answered but rejected the credentials.
     #[error("the opencode server at {url} rejected the credentials (HTTP {status}): {detail}")]
     Auth {
         url: String,
         status: u16,
         detail: String,
     },
-    /// The server answered with another HTTP error.
     #[error("the opencode server at {url} answered HTTP {status}: {detail}")]
     Http {
         url: String,
         status: u16,
         detail: String,
     },
-    /// Anything else (bad URL, decode failure).
     #[error("connection probe failed at {url}: {detail}")]
     Other { url: String, detail: String },
 }
 
-/// Classify an [`ApiError`] from the probe call. Pure, so the
-/// stale-service-file vs dead-network distinction is unit-testable.
 pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
     match err {
         ApiError::Transport { source, .. } if source.is_connect() => ProbeError::Unreachable {
@@ -57,7 +45,6 @@ pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
     }
 }
 
-/// Probe the server once. `url` is the user-facing base URL (for messages).
 pub async fn probe_server(client: &OpencodeClient, url: &str) -> Result<(), ProbeError> {
     client
         .config()
@@ -73,7 +60,6 @@ mod tests {
 
     #[test]
     fn transport_error_is_unreachable() {
-        // A real transport error: connection refused on a closed local port.
         let rt = tokio::runtime::Runtime::new().expect("rt");
         let err: ApiError = rt.block_on(async {
             let e = reqwest::Client::new()

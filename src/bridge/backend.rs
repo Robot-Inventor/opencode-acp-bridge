@@ -17,31 +17,23 @@ use crate::bridge::supervisor::Supervisor;
 use crate::dto::{Location, SessionCreateRequest};
 use crate::opencode::api::{ApiError, OpencodeClient};
 
-/// Backend for one opencode server; the connection supervisor owns the
-/// client (resolve / probe / auto-start) and hands out cheap clones.
 pub struct HttpBackend {
     conn: Arc<Supervisor>,
 }
 
 impl HttpBackend {
-    /// Resolve the connection at initialize; the daemon auto-starts when the
-    /// connection mode allows it (default service-file setup, or nothing
-    /// configured — never for `--attach` / `OPENCODE_URL`).
     pub fn for_mode(mode: ConnectMode) -> Self {
         Self {
             conn: Arc::new(Supervisor::new(mode)),
         }
     }
 
-    /// Pin a pre-established client: never resolve, never start anything
-    /// (in-process integration tests against a server they manage).
     pub fn new(client: OpencodeClient) -> Self {
         Self {
             conn: Arc::new(Supervisor::pinned(client)),
         }
     }
 
-    /// The current client snapshot (`None` until the first successful probe).
     pub fn client(&self) -> Option<OpencodeClient> {
         self.conn.client()
     }
@@ -56,7 +48,6 @@ impl HttpBackend {
         op(self.conn.client().expect("OpenCode connection is ready")).await
     }
 
-    /// Run one API operation with connection recovery (see type docs).
     async fn call<T, F, Fut>(&self, op: F) -> Result<T, anyhow::Error>
     where
         F: Fn(OpencodeClient) -> Fut + Send + 'static,
@@ -89,7 +80,6 @@ impl HttpBackend {
     }
 }
 
-/// Whether the error means "the request never reached the server".
 fn is_connect_failure(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<ApiError>(),
@@ -420,10 +410,6 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    // Wave 6a tail (authorized this wave): the session-management + catalog
-    // overrides — live wire calls mirroring the trait's default-unavailable
-    // contract, now in production.
-
     fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
         let client = self.client();
         let directory = directory.to_string();
@@ -452,7 +438,6 @@ impl OpenCodeBackend for HttpBackend {
         cursor: Option<&str>,
     ) -> BoxFuture<'_, Result<SessionList, anyhow::Error>> {
         let directory = directory.map(str::to_string);
-        // ACP cursor is opaque — forward it as the wire `next` token.
         let cursor = cursor.map(|c| crate::dto::Cursor {
             previous: None,
             next: Some(c.to_string()),
@@ -500,9 +485,6 @@ impl OpenCodeBackend for HttpBackend {
         session_id: &str,
     ) -> BoxFuture<'_, Result<crate::dto::SessionInfo, anyhow::Error>> {
         let session_id = session_id.to_string();
-        // Fork at the latest boundary (`before: null`): the ACP fork request
-        // has no boundary field, so the new session copies the full
-        // transcript up to now.
         Box::pin(self.call(move |client| {
             let session_id = session_id.clone();
             async move { Ok(client.fork(&session_id, None).await?) }
@@ -532,10 +514,6 @@ impl OpenCodeBackend for HttpBackend {
             }
         }))
     }
-
-    // Release 0.3.0: config-options support — the model catalog, the session
-    // record (authoritative agent/model for load/resume) and the model
-    // switch wire (the model config-option resolution).
 
     fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<crate::dto::ModelInfo>>> {
         let client = self.client();
@@ -614,9 +592,6 @@ mod tests {
 
     const SERVER_ERROR: &str = "boom";
 
-    /// An op whose first call really fails to connect (the client points at
-    /// a dead port) and whose later calls succeed without any HTTP — models
-    /// a prompt POST around a server restart.
     fn flaky_op(
         calls: Arc<AtomicUsize>,
     ) -> impl Fn(OpencodeClient) -> BoxFuture<'static, Result<(), anyhow::Error>> + Send + 'static
@@ -643,8 +618,6 @@ mod tests {
         }
     }
 
-    /// A service file whose port is guaranteed dead, so the first real call
-    /// fails to connect deterministically.
     fn env_with_dead_service_file(tag: &str) -> crate::bridge::config::MapEnv {
         let home = temp_home(tag);
         write_service_file(&home, r#"{"port":1,"password":"pw"}"#);
@@ -653,11 +626,6 @@ mod tests {
 
     #[tokio::test]
     async fn connect_failure_restarts_the_server_and_retries_once() {
-        // The resolution probe says OK (the fake decouples probing from the
-        // real client), so the supervisor adopts a client aimed at the dead
-        // port; the real call fails to connect and the recovery path restarts
-        // the daemon. Probes: adopt → current → cfg → start current → start
-        // cfg → registration.
         let reg = registration("http://127.0.0.1:48111", "reg-pw");
         let io = FakeIo::new(
             env_with_dead_service_file("call-dead-retry"),
@@ -692,8 +660,6 @@ mod tests {
 
     #[tokio::test]
     async fn non_connect_errors_are_not_retried() {
-        // An HTTP error means the request REACHED the server — retrying
-        // could double-deliver it (e.g. a prompt).
         let io = FakeIo::new(
             env_with_service_file(temp_home("call-http")),
             &[FakeProbe::Ok],

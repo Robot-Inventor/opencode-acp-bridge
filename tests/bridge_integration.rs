@@ -1,18 +1,6 @@
-//! Wave 2 (Lane C) integration tests. Both are opt-in via `BRIDGE_IT=1`.
 //! Run with `--test-threads=1`: parallel runs interfere on the shared
 //! scratch server (concurrent session churn can trigger instance reloads
 //! that drop other tests' sessions).
-//! (same gate as Lane A's `integration_lane_a_flow` in src/opencode/api.rs)
-//! and need the scratch 2.0.21 server on 127.0.0.1:47779 with auth
-//! `opencode:test123` — restart it per the recipe at the end of
-//! docs/opencode-api.md if it is down. NEVER touch 127.0.0.1:44041 / 34568.
-//!
-//! - [`lane_c_duplex_e2e`]: in-process — real [`HttpBackend`] + the acp crate
-//!   as the client role over a duplex channel, driving the whole
-//!   initialize → newSession → prompt → loadSession → delete lifecycle.
-//! - [`binary_stdio_smoke`]: the compiled binary under `--attach`, fed one
-//!   `initialize` over stdio and expected to answer then exit on stdin EOF —
-//!   proves `main()` really assembles.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,7 +27,6 @@ const SCRATCH_PASSWORD: &str = "test123";
 const SESSION_DIR: &str = "/tmp/opencode/it-laneC";
 const PROMPT_TEXT: &str =
     "Use the write tool to create it-e2e.txt with content: e2e ok. Then reply done.";
-/// The scratch server's known-working model (docs/opencode-api.md).
 const MODEL_ID: &str = "GLM-5.3-astra";
 const MODEL_PROVIDER: &str = "astra";
 
@@ -47,8 +34,6 @@ fn it_enabled() -> bool {
     std::env::var("BRIDGE_IT").as_deref() == Ok("1")
 }
 
-/// Lane A accepts both the session dir and the project root for write-tool
-/// files; so do we.
 fn artifact_content(dir: &str) -> String {
     std::fs::read_to_string(format!("{dir}/it-e2e.txt"))
         .or_else(|_| std::fs::read_to_string("/tmp/opencode/it-e2e.txt"))
@@ -65,10 +50,6 @@ fn remove_artifacts(dir: &str) {
         }
     }
 }
-
-// ============================================================
-// In-process E2E: real backend + acp client over a duplex channel
-// ============================================================
 
 #[tokio::test]
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
@@ -119,14 +100,12 @@ async fn lane_c_duplex_e2e() {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
-                // 1. initialize — the agent must advertise session/load.
                 let init = cx
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
                     .await?;
                 assert!(init.agent_capabilities.load_session);
 
-                // 2. newSession — ACP session id passes the opencode id through.
                 let ns = cx
                     .send_request(NewSessionRequest::new(SESSION_DIR))
                     .block_task()
@@ -138,8 +117,6 @@ async fn lane_c_duplex_e2e() {
                     sid.0
                 );
 
-                // The ACP newSession surface carries no model — set it on the
-                // wire directly (trait contract).
                 client
                     .set_model(
                         &sid.0,
@@ -152,8 +129,6 @@ async fn lane_c_duplex_e2e() {
                     .await
                     .expect("set_model on scratch");
 
-                // 3. prompt — the turn streams as session/update notifications
-                //    and the prompt response only arrives at end_turn.
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new(PROMPT_TEXT))],
@@ -163,19 +138,14 @@ async fn lane_c_duplex_e2e() {
                     .expect("live turn did not finish within 120s")?;
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-                // 4. loadSession — replay the persisted history (notifications
-                //    arrive BEFORE the response; sequential ordering).
                 let replayed_before = all_updates.lock().expect("updates lock").len();
                 let load = cx
                     .send_request(LoadSessionRequest::new(sid.0.clone(), SESSION_DIR))
                     .block_task()
                     .await?;
-                // Wave 6b+: load responses carry SessionModeState (agent catalog
-                // filtered to primary/all + non-hidden).
                 let modes = load.modes.expect("modes present since wave 6b");
                 assert!(!modes.available_modes.is_empty());
 
-                // 5. cleanup the opencode session.
                 client
                     .delete_session(sid.0.as_ref())
                     .await
@@ -191,7 +161,6 @@ async fn lane_c_duplex_e2e() {
     let updates = all_updates.lock().expect("updates lock");
     let (live, replayed) = updates.split_at(replayed_before);
 
-    // ---- live turn: complete tool call WITH a diff, plus agent text ----
     let mut saw_completed_diff = false;
     let mut saw_agent_chunk = false;
     for n in live {
@@ -225,7 +194,6 @@ async fn lane_c_duplex_e2e() {
         "file was really written"
     );
 
-    // ---- replay: full persisted history on the SAME session ----
     assert!(
         replayed
             .iter()
@@ -255,14 +223,6 @@ async fn lane_c_duplex_e2e() {
 
     remove_artifacts(SESSION_DIR);
 }
-
-// ============================================================
-// Wave 6a E2E: session/list + resume + delete + commands push
-// ============================================================
-
-/// The Wave 6a/b E2E surface now lives on the production [`HttpBackend`]
-/// (list/commands/delete/set-agent landed Wave 6b); no test-local wrapper
-/// needed.
 
 #[tokio::test]
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
@@ -312,7 +272,6 @@ async fn wave6a_session_management_e2e() {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
-                // 1. initialize — the session-management ring is advertised.
                 let init = cx
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
@@ -323,8 +282,6 @@ async fn wave6a_session_management_e2e() {
                     "list/delete/resume advertised: {sc:?}"
                 );
 
-                // 2. newSession → initial available_commands_update push
-                //    (non-empty: the scratch server has slash commands).
                 let ns = cx
                     .send_request(NewSessionRequest::new(SESSION_DIR))
                     .block_task()
@@ -369,8 +326,6 @@ async fn wave6a_session_management_e2e() {
                     "opencode commands carry no input schema"
                 );
 
-                // 3. Give the session real history (a live turn), so a
-                //    broken resume that replays would be observable.
                 client
                     .set_model(
                         &sid.0,
@@ -393,8 +348,6 @@ async fn wave6a_session_management_e2e() {
                     .expect("live turn did not finish within 120s")?;
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-                // 3b. session/list with the cwd filter sees the session,
-                //     with an ISO 8601 UTC updatedAt from the wire time.
                 let list = cx
                     .send_request(
                         acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
@@ -414,23 +367,18 @@ async fn wave6a_session_management_e2e() {
                     );
                 }
 
-                // 4. resume — zero replay. Only the resume's own commands
-                //    push may arrive after the response.
                 let before = all_updates.lock().expect("updates lock").len();
                 let resume = cx
                     .send_request(acp::ResumeSessionRequest::new(sid.clone(), SESSION_DIR))
                     .block_task()
                     .await?;
-                // Wave 6b: the resume carries the mode state — the default
-                // agent (this session's turn ran as orchestrator) and the
-                // filtered catalog of the scratch server.
                 let modes = resume.modes.expect("resume carries the mode state");
                 assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
                 assert!(
                     !modes.available_modes.is_empty(),
                     "scratch catalog: orchestrator + build"
                 );
-                tokio::time::sleep(Duration::from_millis(250)).await; // stray replay would land by now
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 let tail: Vec<_> = all_updates.lock().expect("updates lock")[before..].to_vec();
                 for n in &tail {
                     assert!(
@@ -440,7 +388,6 @@ async fn wave6a_session_management_e2e() {
                     );
                 }
 
-                // 5. delete — empty response; the session vanishes from list.
                 let _ = cx
                     .send_request(acp::DeleteSessionRequest::new(sid.clone()))
                     .block_task()
@@ -462,7 +409,6 @@ async fn wave6a_session_management_e2e() {
         .await;
 
     agent_task.abort();
-    // Belt and braces: never leave the scratch session behind.
     if let Ok(env) = client.list_sessions(Some(SESSION_DIR), None).await {
         for s in env.data {
             if s.id.starts_with("ses_") {
@@ -473,9 +419,6 @@ async fn wave6a_session_management_e2e() {
     outcome.expect("wave 6a client run ok");
 }
 
-/// Wave 6b E2E: the mode surface end to end — filtered catalog on
-/// newSession, set_mode → wire switch + one `current_mode_update`, a real
-/// turn with the own-switch SSE echo suppressed, switch back, cleanup.
 #[tokio::test]
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
 async fn wave6b_modes_e2e() {
@@ -528,9 +471,6 @@ async fn wave6b_modes_e2e() {
                     .block_task()
                     .await?;
 
-                // 1. newSession → mode state: the 2.0.21 default agent and
-                //    the FILTERED catalog (orchestrator + build on the
-                //    scratch server; subagents/hidden never appear).
                 let ns = cx.send_request(NewSessionRequest::new(SESSION_DIR)).block_task().await?;
                 let sid = ns.session_id.clone();
                 let modes = ns.modes.expect("newSession carries the mode state");
@@ -545,8 +485,6 @@ async fn wave6b_modes_e2e() {
                     "subagents must not surface as modes: {ids:?}"
                 );
 
-                // 2. set_mode → build: empty response, then ONE
-                //    current_mode_update{build} for this session.
                 let _ = cx
                     .send_request(acp::SetSessionModeRequest::new(sid.clone(), "build"))
                     .block_task()
@@ -569,10 +507,6 @@ async fn wave6b_modes_e2e() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
 
-                // 3. A real turn running as build. The server's own-switch
-                //    echo (`session.agent.selected{build}`) must NOT yield a
-                //    second current_mode_update — the tracked value already
-                //    says build.
                 client
                     .set_model(
                         &sid.0,
@@ -592,7 +526,6 @@ async fn wave6b_modes_e2e() {
                     .await
                     .expect("live turn did not finish within 120s")?;
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
-                // Let a stray echo (or a step.started desync) land.
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let mode_update_count = all_updates
                     .lock().expect("updates lock")
@@ -604,7 +537,6 @@ async fn wave6b_modes_e2e() {
                     "own-switch SSE echo suppressed — exactly one mode update"
                 );
 
-                // 4. Switch back — the update round-trips again.
                 let _ = cx
                     .send_request(acp::SetSessionModeRequest::new(sid.clone(), "orchestrator"))
                     .block_task()
@@ -627,7 +559,6 @@ async fn wave6b_modes_e2e() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
 
-                // 5. Cleanup via the ACP surface itself.
                 let _ = cx
                     .send_request(acp::DeleteSessionRequest::new(sid.clone()))
                     .block_task()
@@ -638,7 +569,6 @@ async fn wave6b_modes_e2e() {
         .await;
 
     agent_task.abort();
-    // Belt and braces: never leave the scratch session behind.
     if let Ok(env) = client.list_sessions(Some(SESSION_DIR), None).await {
         for s in env.data {
             if s.id.starts_with("ses_") {
@@ -648,10 +578,6 @@ async fn wave6b_modes_e2e() {
     }
     outcome.expect("wave 6b client run ok");
 }
-
-// ============================================================
-// Subprocess smoke: the real binary over stdio
-// ============================================================
 
 #[tokio::test]
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
@@ -666,7 +592,7 @@ async fn binary_stdio_smoke() {
         .env("OPENCODE_PASSWORD", SCRATCH_PASSWORD)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit()) // probe/server logs visible on failure
+        .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn the bridge binary");
@@ -675,7 +601,6 @@ async fn binary_stdio_smoke() {
     let mut stdout_lines =
         tokio::io::BufReader::new(child.stdout.take().expect("child stdout")).lines();
 
-    // A minimal ACP v1 initialize (line-delimited JSON-RPC).
     let initialize =
         b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n";
     stdin.write_all(initialize).await.expect("write initialize");
@@ -703,7 +628,6 @@ async fn binary_stdio_smoke() {
         "{resp}"
     );
 
-    // stdin EOF must shut the server down gracefully.
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
@@ -711,13 +635,6 @@ async fn binary_stdio_smoke() {
         .expect("wait for the bridge");
     assert!(status.success(), "clean exit after stdin EOF: {status:?}");
 }
-
-// ============================================================
-// Wave 3 E2E: live permission loop — the fixture project's
-// `[permission] bash = "ask"` rule routes bash asks to the ACP
-// client, whose reply unblocks the turn (contract verified in
-// docs/opencode-api.md "Permission loop").
-// ============================================================
 
 const FIXTURE_DIR: &str = "/tmp/opencode/acp-fixture-project";
 const PERM_PROMPT: &str = "Use the bash tool now to run: echo perm-e2e-ok";
@@ -730,8 +647,6 @@ async fn wave3_permission_loop_e2e() {
         return;
     }
 
-    // Make the bridge's tracing visible for live diagnosis (main() wires
-    // this in production; the in-process harness needs it here).
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -772,7 +687,6 @@ async fn wave3_permission_loop_e2e() {
                             responder: Responder<acp::RequestPermissionResponse>,
                             _cx: ConnectionTo<Agent>| {
                     seen_asks.lock().expect("asks lock").push(req);
-                    // Reply "once" — official routing: selected once → allow once.
                     responder.respond(acp::RequestPermissionResponse::new(
                         acp::RequestPermissionOutcome::Selected(
                             acp::SelectedPermissionOutcome::new("once"),
@@ -821,8 +735,6 @@ async fn wave3_permission_loop_e2e() {
                     .await
                     .expect("set_model on scratch");
 
-                // The turn pauses on the bash ask; the "once" reply from the
-                // request handler above unblocks it.
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new(PERM_PROMPT))],
@@ -854,7 +766,6 @@ async fn wave3_permission_loop_e2e() {
     agent_task.abort();
     outcome.expect("wave3 client run ok");
 
-    // ---- the ask reached the client with the official shape ----
     let asks = seen_asks.lock().expect("asks lock");
     assert_eq!(
         asks.len(),
@@ -901,7 +812,6 @@ async fn wave3_permission_loop_e2e() {
         "cached bash input reaches the client: {raw}"
     );
 
-    // ---- the reply really unblocked the turn: the asked tool completed ----
     let updates = all_updates.lock().expect("updates lock");
     assert!(
         updates.iter().any(|n| matches!(
@@ -914,9 +824,6 @@ async fn wave3_permission_loop_e2e() {
         updates.len()
     );
 }
-// ---------------------------------------------------------------------------
-// Wave 4: child-session projection (#48232)
-// ---------------------------------------------------------------------------
 
 const SUBAGENT_PROMPT: &str = "Use the subagent tool with agent \"explorer\" and description \
      \"Find markdown files in project\" to find all markdown files in this project directory. \
@@ -925,10 +832,6 @@ const SUBAGENT_PROMPT: &str = "Use the subagent tool with agent \"explorer\" and
 #[tokio::test]
 #[ignore = "requires BRIDGE_IT=1, the scratch server, and the subagent tool (OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS)"]
 async fn wave4_child_projection_e2e() {
-    // Release 0.6.0: NATIVE subagent mode — the parent's spawner call
-    // announces `_meta.subagent_session_info` (the open slice), child
-    // events stream to the CHILD's own session id with plain tool ids, and
-    // the spawner's terminal update closes the slice.
     if !it_enabled() {
         eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
@@ -941,7 +844,6 @@ async fn wave4_child_projection_e2e() {
         .with_env_filter(filter)
         .try_init();
 
-    // Idempotent fixture content: give the explorer child something to find.
     std::fs::write(
         format!("{FIXTURE_DIR}/notes-a.md"),
         "# Notes A\nwave4 fixture\n",
@@ -977,9 +879,6 @@ async fn wave4_child_projection_e2e() {
     let outcome: Result<(), AcpError> = Client
         .v1()
         .name("bridge-it-wave4")
-        // A child bash ask (fixture rule bash=ask) must not hang the turn:
-        // auto-allow once. The ask→reply routing to the child sessionID is
-        // unit-tested; here it only must not deadlock the projection.
         .on_receive_request(
             async move |req: acp::RequestPermissionRequest,
                         responder: Responder<acp::RequestPermissionResponse>,
@@ -1073,9 +972,6 @@ async fn wave4_child_projection_e2e() {
         .filter(|n| &*n.session_id.0 == sid.as_str())
         .collect();
 
-    // 1. Release 0.6.0 native subagents: the parent spawned a subagent —
-    //    the announce (`tool_call_update` carrying `_meta.subagent_session_info`
-    //    with the open slice) lands on the parent BEFORE any child traffic.
     let announce_idx = parent_updates
         .iter()
         .position(|n| {
@@ -1101,8 +997,6 @@ async fn wave4_child_projection_e2e() {
         child_sid.starts_with("ses_"),
         "the meta carries a real child session id: {child_sid}"
     );
-    // Release 0.9.0: the parent also announces the child SESSION — the
-    // `subagent_update` Zed needs to create the thread behind the card.
     let child_announce_idx = parent_updates
         .iter()
         .position(|n| {
@@ -1114,8 +1008,6 @@ async fn wave4_child_projection_e2e() {
         })
         .expect("the child-session announce on the parent stream");
 
-    // 2. Child events are addressed to the CHILD session (Zed routes them
-    //    into the embedded subagent transcript) and use PLAIN tool ids.
     let child_updates: Vec<&SessionNotification> = updates
         .iter()
         .filter(|n| &*n.session_id.0 == child_sid)
@@ -1138,9 +1030,6 @@ async fn wave4_child_projection_e2e() {
         "the child's task prompt projects as its user message"
     );
 
-    // 3. Completion: the spawner's terminal update on the parent closes the
-    //    slice (message_end_index set, same session_id) and carries the
-    //    final output.
     let completion = parent_updates
         .iter()
         .find(|n| {
@@ -1166,8 +1055,6 @@ async fn wave4_child_projection_e2e() {
         .expect("the closed slice has an end");
     assert!(end >= start, "slice covers the child transcript");
 
-    // 4. The parent's own stream keeps parent content only; the announce
-    //    preceded the first child-addressed notification.
     let first_child_idx = updates
         .iter()
         .position(|n| &*n.session_id.0 == child_sid)
@@ -1188,12 +1075,6 @@ async fn wave4_child_projection_e2e() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Wave 5: aft dialect — live validation against an aft-active server
-// ---------------------------------------------------------------------------
-
-/// 1×1 PNG (70 bytes): the smallest file that makes aft's hoisted `read`
-/// emit a data-URI file part.
 const PIXEL_PNG: [u8; 70] = [
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
     0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80, 15, 0, 4,
@@ -1221,8 +1102,6 @@ enum TurnOutcome {
     Failed(String),
 }
 
-/// One image-read turn through the given service; returns the collected
-/// session notifications and how the turn ended.
 async fn run_image_read_turn(
     svc: Arc<AgentService>,
     client: OpencodeClient,
@@ -1363,7 +1242,6 @@ async fn wave5_aft_image_passthrough_e2e() {
         .await
         .unwrap_or_else(|e| panic!("aft server {url} unreachable: {e}"));
 
-    // ---- phase 1: aft adaptation ON — the image reaches the ACP client ----
     let http_backend = Arc::new(HttpBackend::new(client.clone()));
     let svc = Arc::new(AgentService::new(
         http_backend.clone() as Arc<dyn OpenCodeBackend>
@@ -1437,7 +1315,6 @@ async fn wave5_aft_image_passthrough_e2e() {
         census(&updates).join("\n  ")
     );
 
-    // ---- phase 2: --no-aft — the image block is dropped ----
     let svc = Arc::new(
         AgentService::new(http_backend.clone() as Arc<dyn OpenCodeBackend>).with_no_aft(true),
     );
@@ -1457,10 +1334,6 @@ async fn wave5_aft_image_passthrough_e2e() {
 
     std::fs::remove_dir_all(&png_dir).expect("remove .aft-e2e");
 }
-
-// ---------------------------------------------------------------------------
-// Wave 5.5: files[] structured diff rung — live apply_patch turn on scratch
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires BRIDGE_IT=1 (scratch opencode)"]
@@ -1576,8 +1449,6 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
     let updates = all_updates.lock().expect("updates lock").clone();
     assert!(!updates.is_empty(), "no session updates collected");
 
-    // ② rung: apply_patch diff blocks come from files[].filePath (absolute,
-    // not inferred from the Index: header), type=add forces old_text=None.
     let mut saw_diff = false;
     for n in &updates {
         let SessionUpdate::ToolCallUpdate(u) = &n.update else {

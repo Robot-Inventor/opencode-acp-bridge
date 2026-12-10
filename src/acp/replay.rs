@@ -25,22 +25,11 @@ use super::updates::{compaction_marker, single_diff_location, tool_result_blocks
 /// closed-slice end index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayChildMeta {
-    /// The spawner tool call id on the parent (the replayed `Part::Tool` id).
     pub call_id: String,
-    /// The child session id.
     pub session_id: String,
-    /// Total transcript entries of the child; the closed slice's
-    /// `message_end_index` is `entries - 1` (Zed's inclusive convention).
     pub entries: usize,
 }
 
-/// Build the full ACP transcript for a session's persisted messages.
-/// `no_aft` — see [`MappingState::with_no_aft`]: replays drop File/image
-/// passthrough (diffs stay — dialect-neutral). `children` — the child
-/// metas for the parent's spawner calls (see [`ReplayChildMeta`]); this
-/// function keeps PARENT content only — child history is NOT inlined here.
-/// `load_session` announces children (`subagent_update`) and replays their
-/// own transcripts separately.
 pub fn replay_updates(
     records: &[MessageRecord],
     no_aft: bool,
@@ -97,7 +86,6 @@ pub fn replay_updates(
                     }
                 }
             }
-            // Execution bookkeeping records — nothing to show the client.
             "idle" | "model-switched" => continue,
             other => {
                 tracing::debug!(kind = other, "skipping unhandled message record kind");
@@ -120,8 +108,6 @@ fn user_message_chunks(record: &MessageRecord) -> Vec<SessionUpdate> {
                 .message_id(record.id.as_str()),
         ));
     }
-    // Release 0.7.2: restore the @-attachment chips — one ResourceLink
-    // chunk per file, SAME message id.
     for file in record.files.iter().flatten() {
         if let Some(update) = user_file_link(file, &record.id) {
             out.push(update);
@@ -130,10 +116,6 @@ fn user_message_chunks(record: &MessageRecord) -> Vec<SessionUpdate> {
     out
 }
 
-/// One user-message attachment → an ACP `ResourceLink` user chunk (link
-/// semantics — the bridge never decodes the base64 `data`). `None` when the
-/// file carries no usable uri (missing source / empty uri): a link without
-/// a target is worse than no link.
 pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<SessionUpdate> {
     let uri = file.source.as_ref().and_then(|s| s.uri.as_deref())?;
     if uri.is_empty() {
@@ -189,7 +171,6 @@ fn compaction_replay_update(record: &MessageRecord, supported: bool) -> Option<S
         } else {
             compaction_replay_marker(record)
         }),
-        // Running (interrupted) compactions replay nothing.
         _ => None,
     }
 }
@@ -221,8 +202,6 @@ fn assistant_part(
         )],
         Part::Reasoning { text, .. } => vec![SessionUpdate::AgentThoughtChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone()))).message_id(
-                // Release 0.8.5: official `${messageId}:reasoning:${ordinal}`
-                // — the ordinal counts reasoning parts within the message.
                 agent_client_protocol::v1::schema::MessageId::new(format!(
                     "{message_id}:reasoning:{}",
                     reasoning_ordinal.unwrap_or(0)
@@ -239,12 +218,6 @@ fn assistant_part(
     }
 }
 
-/// A persisted tool part becomes an initial `pending` `ToolCall` (ACP requires
-/// the call to exist before it can be updated) followed by the terminal update
-/// matching the persisted state. `child` — the subagent meta for a spawner
-/// call (Release 0.6.0): both the declaration and the terminal update carry
-/// `_meta.subagent_session_info` so Zed's view-creation scan discovers the
-/// child and shows the completed slice.
 fn tool_part(
     id: &str,
     name: &str,
@@ -255,8 +228,6 @@ fn tool_part(
 ) -> Vec<SessionUpdate> {
     let mut out = Vec::new();
 
-    // The opening `ToolCall` — mirrors `session.tool.input.started` in the
-    // live path (title = tool name).
     let title_for_call = match state {
         ToolState::Completed { metadata, .. } => metadata
             .as_ref()
@@ -281,8 +252,6 @@ fn tool_part(
     out.push(SessionUpdate::ToolCall(call));
 
     match state {
-        // Input streamed but the turn ended before the call actually ran —
-        // the pending `ToolCall` above is the whole story.
         ToolState::Streaming { .. } => {}
 
         ToolState::Running { .. } => out.push(tool_update(
@@ -300,9 +269,6 @@ fn tool_part(
                 blocks = tool_result_blocks(&[], &Some(meta.clone()), no_aft, cwd);
             }
             let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
-            // Release 0.8.2: single-diff results attach the file location
-            // so Zed's diff card header becomes clickable ("Go to File"),
-            // live-path parity.
             if let Some(loc) = single_diff_location(&blocks) {
                 fields = fields.locations(vec![loc]);
             }
@@ -319,12 +285,6 @@ fn tool_part(
             input,
             ..
         } => {
-            // Release 0.8.9: live-path parity — official
-            // `errorToolUpdate`: the payload parts map like success content
-            // (diffs included), then the error message is ALWAYS appended
-            // as a text block; rawOutput is the completion metadata plus
-            // the error message (nulls dropped); kind/locations ride the
-            // failed update and the shell command becomes the title.
             let message = error
                 .message
                 .clone()
@@ -392,7 +352,6 @@ fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdat
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id.to_string(), fields))
 }
 
-/// `tool_update` with the replayed subagent meta attached (if any).
 fn tool_update_meta(
     tool_call_id: &str,
     fields: ToolCallUpdateFields,
@@ -435,23 +394,18 @@ mod tests {
     fn replay_orders_history_and_maps_transcript() {
         let updates = replay_updates(&fixture_records(), false, false, &[], false, None);
 
-        // 1. Chronological order: the OLDEST user message comes first.
         let first = &updates[0];
         let SessionUpdate::UserMessageChunk(_c) = first else {
             panic!("replay must start with the oldest user message, got {first:?}");
         };
         assert!(text_of(first).unwrap().contains("ls -la"));
 
-        // 2. Three user messages survive (the two older ones + the write-tool
-        //    one); idle/model-switched records are skipped entirely.
         let user_count = updates
             .iter()
             .filter(|u| matches!(u, SessionUpdate::UserMessageChunk(_)))
             .count();
         assert_eq!(user_count, 3, "idle/model-switched must be skipped");
 
-        // 3. The write-tool turn: reasoning → pending tool call → completed
-        //    update with text + diff.
         let tool_idx = updates
             .iter()
             .position(|u| matches!(u, SessionUpdate::ToolCall(t) if t.tool_call_id.0.as_ref() == "call_9663d4974690464f98d40e7c"))
@@ -463,7 +417,6 @@ mod tests {
             call.title, "hello-acp-test.txt",
             "completed metadata title wins"
         );
-        // The assistant message that owns the tool call streams out first.
         let thought_before = &updates[tool_idx - 1];
         assert!(matches!(
             thought_before,
@@ -487,8 +440,6 @@ mod tests {
         assert_eq!(d.path.to_string_lossy(), "/tmp/opencode/hello-acp-test.txt");
         assert_eq!(d.old_text, None);
         assert_eq!(d.new_text, "bridge test line\n");
-        // Single diff ⇒ the replayed completion resolves the file location
-        // too (live-path parity: the clickable "Go to File" header).
         let locs = update
             .fields
             .locations
@@ -499,13 +450,11 @@ mod tests {
         assert_eq!(loc.path, PathBuf::from("/tmp/opencode/hello-acp-test.txt"));
         assert_eq!(loc.line, None, "line semantics unverified — path only");
 
-        // 4. Final assistant text.
         let last = updates.last().unwrap();
         let SessionUpdate::AgentMessageChunk(c) = last else {
             panic!("last update is text")
         };
         assert_eq!(text_of(last).unwrap(), "done");
-        // The two assistant messages keep their persisted ids.
         assert_eq!(
             c.message_id.as_ref().map(|m| &*m.0),
             Some("msg_0fac22cb7001wso3ZZF1AWkVXt")
@@ -514,8 +463,6 @@ mod tests {
 
     #[test]
     fn streaming_and_running_states_map_without_terminal_update() {
-        // Streaming: raw input stays a raw JSON string (matches ToolInputEnded
-        // semantics in the live path).
         let streaming = replay_updates(
             &[record_with_tool(ToolState::Streaming {
                 input: r#"{"x":1}"#.into(),
@@ -535,7 +482,6 @@ mod tests {
             Some(serde_json::Value::String(r#"{"x":1}"#.into()))
         );
 
-        // Running: pending call + in-progress update.
         let running = replay_updates(
             &[record_with_tool(ToolState::Running {
                 input: serde_json::json!({"x": 1}),
@@ -554,10 +500,6 @@ mod tests {
         assert_eq!(u.fields.status, Some(ToolCallStatus::InProgress));
     }
 
-    /// Release 0.8.9: the replayed failure state matches the LIVE
-    /// `errorToolUpdate` for the same payload — kind/locations/rawOutput
-    /// ride the failed update, the error message is ALWAYS appended as a
-    /// text block (official fallback text when the wire carried none).
     #[test]
     fn error_state_replays_like_the_live_error_tool_update() {
         fn error_record(
@@ -580,8 +522,6 @@ mod tests {
             }
             r
         }
-        // The same payload through BOTH paths — the terminal updates must
-        // agree on every failure-relevant field.
         type Case = (
             &'static str,
             serde_json::Value,
@@ -589,12 +529,11 @@ mod tests {
             Option<Vec<dto::ToolContent>>,
             Option<dto::ToolMetadata>,
             Option<acp::ToolKind>,
-            Vec<String>,       // expected locations
-            Vec<String>,       // expected texts (replay blocks)
-            serde_json::Value, // expected rawOutput
+            Vec<String>,
+            Vec<String>,
+            serde_json::Value,
         );
         let cases: Vec<Case> = vec![
-            // (a) bash, no message → fallback text; locations = the cwd.
             (
                 "bash",
                 serde_json::json!({}),
@@ -609,7 +548,6 @@ mod tests {
                 vec!["Tool execution failed".to_string()],
                 serde_json::json!({"error": "Tool execution failed"}),
             ),
-            // (b) edit with output + metadata → kind/locations/raw all live.
             (
                 "edit",
                 serde_json::json!({"path": "src/foo.ts"}),
@@ -631,7 +569,6 @@ mod tests {
             ),
         ];
         for (name, input, error, content, metadata, kind, locs, texts, raw) in cases {
-            // REPLAY path: declaration + failed update.
             let rec = error_record(
                 name,
                 input.clone(),
@@ -678,7 +615,6 @@ mod tests {
                 serde_json::to_value(&u.fields.raw_output).unwrap_or_default(),
                 raw
             );
-            // The LIVE path maps the same payload identically.
             let mut lstate = crate::acp::updates::MappingState::new().with_cwd("/home/dev/proj");
             let base = dto::ToolRef {
                 sessionID: "ses_x".into(),
@@ -751,9 +687,6 @@ mod tests {
     #[test]
     fn reasoning_gets_the_official_suffixed_message_id() {
         let updates = replay_updates(&fixture_records(), false, false, &[], false, None);
-        // Release 0.8.5: the official `${messageId}:reasoning:${ordinal}`
-        // format (live wire + replay counter) — TEXT chunks keep the bare
-        // assistant message id.
         let ids: Vec<String> = updates
             .iter()
             .filter_map(|u| match u {
@@ -769,8 +702,6 @@ mod tests {
                 .all(|id| id.contains(":reasoning:") && id.starts_with("msg_")),
             "thought chunks carry the suffixed official id, got {ids:?}"
         );
-        // The write-tool assistant message's thought rides the expected
-        // exact id (replay ordinals count reasoning parts per message).
         assert!(
             ids.iter()
                 .any(|id| id == "msg_0fac20b1a001EggNXWtAEmLWrL:reasoning:0")
@@ -815,11 +746,6 @@ mod tests {
         r
     }
 
-    // ==================== Release 0.6.0: replay child metas ====================
-
-    /// A matched child attaches `_meta.subagent_session_info` to BOTH the
-    /// replayed spawner declaration and its terminal update — the closed
-    /// slice {session_id, 0, entries}.
     #[test]
     fn spawner_replay_carries_subagent_meta() {
         let records = [spawner_record(ToolState::Completed {
@@ -836,8 +762,6 @@ mod tests {
         }];
         let updates = replay_updates(&records, false, false, &children, false, None);
         assert_eq!(updates.len(), 2, "declaration + terminal");
-        // Declaration carries the meta (the view-creation scan reads it HERE
-        // to discover + load the child).
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")
         };
@@ -847,7 +771,6 @@ mod tests {
         assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
         assert_eq!(info["message_start_index"], serde_json::json!(0));
         assert_eq!(info["message_end_index"], serde_json::json!(4));
-        // Terminal update carries the same closed slice + the final output.
         let SessionUpdate::ToolCallUpdate(update) = &updates[1] else {
             panic!("terminal update expected")
         };
@@ -870,15 +793,6 @@ mod tests {
         }
     }
 
-    /// Release 0.7.2: a user record with `files` replays as the text chunk
-    /// followed by ONE ResourceLink chunk per file — same message id (Zed
-    /// merges adjacent chunks by messageId into one user message). Files
-    /// without a usable uri (missing source / empty uri) project nothing.
-    /// Release 0.8.1 (`--show-synthetic`): `kind: "synthetic"` records
-    /// (system-injected messages — background bash completions, subagent-
-    /// completion notifications) replay as user chunks ONLY with the flag.
-    /// Default off: skipped, matching the live listener. User records are
-    /// unaffected either way.
     #[test]
     fn synthetic_records_skip_by_default_and_replay_with_flag() {
         let synthetic = MessageRecord {
@@ -922,7 +836,6 @@ mod tests {
         };
         let records = [synthetic, user];
 
-        // Flag off (default): only the user record renders.
         let off = replay_updates(&records, false, false, &[], false, None);
         assert_eq!(off.len(), 1, "synthetic skipped with the flag off");
         let SessionUpdate::UserMessageChunk(chunk) = &off[0] else {
@@ -930,8 +843,6 @@ mod tests {
         };
         assert!(matches!(&chunk.content, ContentBlock::Text(t) if t.text == "a real prompt"));
 
-        // Flag on: BOTH render as user chunks (records replay newest-first:
-        // the synthetic record is older, so it comes second).
         let on = replay_updates(&records, false, false, &[], true, None);
         assert_eq!(on.len(), 2, "synthetic renders with the flag on");
         let SessionUpdate::UserMessageChunk(user_chunk) = &on[0] else {
@@ -982,8 +893,6 @@ mod tests {
         };
         let updates = replay_updates(&[record], false, false, &[], false, None);
 
-        // Text first, then exactly ONE link chunk (the two degenerate files
-        // project nothing).
         assert_eq!(updates.len(), 2, "text + one usable link");
         let SessionUpdate::UserMessageChunk(text_chunk) = &updates[0] else {
             panic!("first update is the text chunk");
@@ -1010,12 +919,6 @@ mod tests {
         }
     }
 
-    /// Issue #3: completed/failed compaction records replay as native
-    /// `compaction_update`s for advertised clients — `compactionId` is the
-    /// record's own `msg_` id, the summary rides `summary`, failures carry
-    /// the error message — at their timeline position. Running records
-    /// (interrupted compactions) project nothing. Non-advertised clients
-    /// get the legacy `_meta["opencode/compaction"]` marker instead.
     #[test]
     fn compaction_records_replay_natively_or_as_marker() {
         fn record(json: serde_json::Value) -> MessageRecord {
@@ -1049,11 +952,8 @@ mod tests {
             "id": "msg_u",
             "text": "continue"
         }));
-        // Newest-first wire order: the completed compaction sits between
-        // the two user messages.
         let records = [user, completed, failed, running];
 
-        // Advertised: native updates, chronological, running skipped.
         let updates = replay_updates(&records, false, true, &[], false, None);
         assert_eq!(updates.len(), 3, "user + completed + failed (no running)");
         let positions: Vec<String> = updates
@@ -1090,8 +990,6 @@ mod tests {
             Some("summary did not match")
         );
 
-        // Non-advertised: the legacy marker on the same ids (indices 0-1;
-        // the trailing update is the user chunk).
         let updates = replay_updates(&records, false, false, &[], false, None);
         assert_eq!(updates.len(), 3, "user + two markers (no running)");
         for update in [&updates[0], &updates[1]] {
@@ -1131,9 +1029,6 @@ mod tests {
         );
     }
 
-    /// The live 2.0.21 wire shape (captured 2026-10-03): the record carries
-    /// the base64 `data` — the bridge does NOT decode it (serde skips the
-    /// unknown field) and replays only the link fields.
     #[test]
     fn user_record_decodes_files_and_skips_base64_data() {
         let raw = r#"{"id":"msg_att","time":{"created":0,"updated":0},
@@ -1152,8 +1047,6 @@ mod tests {
             Some("file:///tmp/acr-attach/notes.txt")
         );
 
-        // The decoded record replays as text + link, like the live user saw
-        // before reload.
         let updates = replay_updates(&[rec], false, false, &[], false, None);
         assert_eq!(updates.len(), 2, "text chunk + resource link chunk");
         let SessionUpdate::UserMessageChunk(c) = &updates[1] else {
@@ -1163,10 +1056,6 @@ mod tests {
         assert_eq!(c.message_id.as_ref().map(|m| m.0.as_ref()), Some("msg_att"));
     }
 
-    /// The echo may omit `name` entirely (openapi `Prompt.FileAttachment`:
-    /// optional; the 2.4.6 server omits it for inline entries and names
-    /// `file://` echoes itself). The chip label then falls back to the uri
-    /// basename, and to the generic "file" when the uri has no basename.
     #[test]
     fn attachment_without_name_falls_back_to_uri_basename() {
         let named_by_server = AttachmentFile {
@@ -1203,8 +1092,6 @@ mod tests {
         assert_eq!(link.name, "file");
     }
 
-    /// Unmatched calls carry no meta; an EMPTY child list replays the parent
-    /// content only (the pre-0.6.0 shape).
     #[test]
     fn unmatching_child_pairs_leave_the_replay_plain() {
         let records = [spawner_record(ToolState::Completed {
@@ -1212,7 +1099,6 @@ mod tests {
             content: None,
             metadata: None,
         })];
-        // Different call id → no meta.
         let wrong = [ReplayChildMeta {
             call_id: "call_other".into(),
             session_id: "ses_child_1".into(),
@@ -1223,7 +1109,6 @@ mod tests {
             panic!("declaration expected")
         };
         assert!(call.meta.is_none(), "unmatched call stays plain");
-        // Empty children → plain too.
         let updates = replay_updates(&records, false, false, &[], false, None);
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")

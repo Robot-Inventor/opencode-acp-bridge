@@ -1,18 +1,3 @@
-//! [`Supervisor`] — owns the bridge's one connection to the opencode server:
-//! resolve (`~/.config/opencode/service.json` / `OPENCODE_URL` / `--attach`),
-//! probe, and — when the server is not running and the connection source
-//! allows it — start the shared daemon (`opencode serve --service`, the same
-//! command the official SDK's `ensure()` uses) and adopt its registration.
-//!
-//! The supervisor starts every connection attempt lazily: the bridge serves
-//! ACP immediately and runs the first resolve+probe+start at `initialize`,
-//! so a failed startup reaches the ACP client as a classified error instead
-//! of a silent process exit. Later connect-level failures re-run the same
-//! flow and the caller retries the original call once (see `backend.rs`).
-//!
-//! All effects (env, filesystem, process spawn, HTTP probe) go through
-//! [`SupervisorIo`], so every path is unit-testable without a live server.
-
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -28,63 +13,34 @@ use super::config::{ConfigError, ConnectionConfig, EnvLike, RealEnv, resolve_con
 use super::probe::{ProbeError, probe_server};
 use crate::opencode::api::{ApiError, OpencodeClient};
 
-/// Send + 'static boxed future (the supervisor is shared across tasks).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// How often the start wait loop checks the daemon's registration.
 const START_POLL_INTERVAL: Duration = Duration::from_millis(300);
-/// Longest the bridge waits for a spawned daemon to become reachable
-/// (`opencode` cold start is ~8 s — the budget leaves generous headroom).
 const START_BUDGET: Duration = Duration::from_secs(30);
 
-/// The shared daemon's registration file shape
-/// (`$XDG_STATE_HOME/opencode/service.json`, default `~/.local/state` —
-/// the same paths on every platform; this is the file opencode's own
-/// `discover()` reads to find and authenticate to the server).
 #[derive(Debug, Clone)]
 pub struct Registration {
-    /// Where the registration was read from (for messages and logs).
     pub path: String,
-    /// Server root, e.g. `http://127.0.0.1:28894` (never with `/api`).
     pub url: String,
-    /// The daemon's password; optional on the wire — when absent the
-    /// resolved config's password is the fallback.
     pub password: Option<String>,
 }
 
-/// Failure to bring the connection up; every message is user-facing (the
-/// initialize error and per-call recovery errors both carry it verbatim).
 #[derive(Debug, Clone, Error)]
 pub enum SupervisorError {
-    /// The server is unreachable (or the setup is unusable) and no start
-    /// attempt was made — disallowed for this source, or unnecessary
-    /// (credentials rejected, broken config, unreachable pinned client).
     #[error("{message}")]
     Unavailable { message: String },
-    /// A start attempt ran and failed. `probe` is why the server was judged
-    /// down; `attempt` is what the start attempt itself reported.
     #[error("{probe}; tried starting one (`opencode serve --service`) but: {attempt}")]
     StartFailed { probe: String, attempt: String },
 }
 
-/// The injectable effects boundary: everything the supervisor does that a
-/// unit test must control (env, registration file, daemon spawn, probe).
 pub trait SupervisorIo: Send + Sync {
-    /// Environment access (env vars + home dir) for connection resolution.
     fn env(&self) -> &dyn EnvLike;
-    /// Read the daemon registration; `None` = absent or unreadable.
     fn read_registration(&self) -> Option<Registration>;
-    /// Spawn `opencode serve --service`, detached (the daemon outlives the
-    /// bridge — it is the shared server). `Err` carries the user-facing reason.
     fn spawn_daemon(&self) -> Result<(), String>;
-    /// Probe a candidate connection (`GET /api/config` with basic auth).
     fn probe(&self, url: &str, password: &str) -> BoxFuture<'_, Result<(), ProbeError>>;
-    /// (poll interval, give-up budget) for the start wait loop.
     fn start_timing(&self) -> (Duration, Duration);
 }
 
-/// The production effects: real env, real filesystem, real daemon spawn,
-/// real HTTP probe.
 pub struct RealSupervisorIo;
 
 impl SupervisorIo for RealSupervisorIo {
@@ -119,8 +75,6 @@ fn registration_path(env: &dyn EnvLike) -> Option<PathBuf> {
     Some(root.join("opencode").join("service.json"))
 }
 
-/// The registration file's wire shape (`{url, password, pid, version}` —
-/// the discovery contract; unknown fields are ignored).
 #[derive(Debug, Deserialize)]
 struct RegistrationFile {
     url: String,
@@ -167,7 +121,6 @@ fn spawn_daemon() -> Result<(), String> {
         .map_err(|e| format!("could not start `{}`: {e}", path.display()))
 }
 
-/// Probe a candidate connection: build a client and run the startup probe.
 async fn probe_candidate(url: String, password: String) -> Result<(), ProbeError> {
     let client = OpencodeClient::new(&url, &password).map_err(|e| match e {
         ApiError::BadBase { given, detail } => ProbeError::Other {
@@ -182,36 +135,24 @@ async fn probe_candidate(url: String, password: String) -> Result<(), ProbeError
     probe_server(&client, &url).await
 }
 
-/// One established connection: the client plus its config (the config is
-/// what probing and messages need — the client keeps only wire state).
 #[derive(Debug, Clone)]
 struct ActiveConnection {
     config: ConnectionConfig,
     client: OpencodeClient,
 }
 
-/// Owns the bridge's connection (see module docs). `initialize` and every
-/// recovered backend call funnel through [`Self::ensure_ready`].
 pub struct Supervisor {
-    /// How to resolve the connection; `None` pins a fixed client and never
-    /// resolves or starts anything.
     mode: Option<ConnectMode>,
     io: Box<dyn SupervisorIo>,
     state: RwLock<Option<ActiveConnection>>,
-    /// Single-flight for start attempts: concurrent callers wait for the
-    /// in-flight attempt instead of spawning competing daemons.
     start_lock: tokio::sync::Mutex<Option<Result<(), SupervisorError>>>,
 }
 
 impl Supervisor {
-    /// Production supervisor: resolve per the connection mode; auto-start is
-    /// allowed for the default (service-file) setup only.
     pub fn new(mode: ConnectMode) -> Self {
         Self::with_io(mode, Box::new(RealSupervisorIo))
     }
 
-    /// Pin a pre-established client: never resolve, never start (in-process
-    /// tests and e2e against a server they manage themselves).
     pub fn pinned(client: OpencodeClient) -> Self {
         let config = ConnectionConfig {
             base_url: client.base_url().to_string(),
@@ -226,7 +167,6 @@ impl Supervisor {
         }
     }
 
-    /// Supervisor with injected effects (unit tests).
     pub fn with_io(mode: ConnectMode, io: Box<dyn SupervisorIo>) -> Self {
         Self {
             mode: Some(mode),
@@ -236,7 +176,6 @@ impl Supervisor {
         }
     }
 
-    /// Snapshot of the current client (`OpencodeClient` is cheap to clone).
     pub fn client(&self) -> Option<OpencodeClient> {
         self.state
             .read()
@@ -245,14 +184,6 @@ impl Supervisor {
             .map(|c| c.client.clone())
     }
 
-    /// Bring the connection up. Idempotent and concurrent-safe:
-    ///
-    /// 1. an established connection that still answers wins immediately;
-    /// 2. a resolution that probes OK is adopted;
-    /// 3. an unreachable resolution triggers a start attempt when the source
-    ///    allows it (default service-file setup, or nothing configured);
-    /// 4. credentials/status failures and broken configs are terminal —
-    ///    a started daemon cannot fix them.
     pub async fn ensure_ready(&self) -> Result<(), SupervisorError> {
         let mut attempt = match self.start_lock.try_lock() {
             Ok(lock) => lock,
@@ -319,16 +250,12 @@ impl Supervisor {
                 }
                 Err(e) => self.start_if_allowed(&cfg, e, deadline).await,
             },
-            // Nothing on disk or env — the freshly started daemon (which needs
-            // no configuration) is the only possible connection; the default
-            // mode always allows the attempt.
             Err(ConfigError::NoConfig { .. }) => {
                 let probe = "no opencode connection is configured \
                      (no ~/.config/opencode/service.json, no OPENCODE_URL)"
                     .to_string();
                 self.run_start_attempt(None, probe, deadline).await
             }
-            // Present-but-broken file, or missing password: terminal.
             Err(e) => Err(SupervisorError::Unavailable {
                 message: e.to_string(),
             }),
@@ -339,7 +266,6 @@ impl Supervisor {
         self.state.read().expect("state lock").clone()
     }
 
-    /// Establish the connection state (client built from the config).
     fn adopt(&self, cfg: ConnectionConfig) -> Result<(), SupervisorError> {
         let client = OpencodeClient::new(&cfg.base_url, &cfg.password).map_err(|e| {
             SupervisorError::Unavailable {
@@ -376,17 +302,12 @@ impl Supervisor {
             .await
     }
 
-    /// One start attempt: spawn the daemon, poll its registration until the
-    /// budget runs out, adopt the registered connection. Single-flight —
-    /// concurrent callers wait, then find the connection established (or
-    /// share this failure).
     async fn run_start_attempt(
         &self,
         cfg: Option<ConnectionConfig>,
         mut probe: String,
         deadline: Instant,
     ) -> Result<(), SupervisorError> {
-        // A caller that waited on the lock may find the work already done.
         if let Some(conn) = self.current() {
             if self
                 .io
@@ -452,7 +373,6 @@ impl Supervisor {
                             source: format!("{} (registration)", reg.path),
                         });
                     }
-                    // The daemon is still settling; keep polling until the budget.
                     Ok(Err(ProbeError::Unreachable { .. })) | Err(_) => {}
                     Ok(Err(e)) => {
                         return Err(SupervisorError::StartFailed {
@@ -478,8 +398,6 @@ impl Supervisor {
     }
 }
 
-/// Injectable fakes + fixture helpers shared by the bridge-lane tests (the
-/// supervisor here; the backend's recovery wrapper in `backend.rs`).
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -490,7 +408,6 @@ pub(crate) mod test_support {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A fresh isolated home dir per test (cargo runs tests in parallel).
     pub(crate) fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("acp-bridge-sup-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -505,7 +422,6 @@ pub(crate) mod test_support {
         std::fs::write(&path, json).expect("write service.json");
     }
 
-    /// What the next probe call answers (the last outcome repeats).
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub(crate) enum FakeProbe {
         Ok,
@@ -518,7 +434,6 @@ pub(crate) mod test_support {
         probes: Mutex<VecDeque<FakeProbe>>,
         spawn_outcomes: Mutex<VecDeque<Result<(), String>>>,
         pub(crate) spawn_calls: Arc<AtomicUsize>,
-        /// Registration that appears when the daemon "starts".
         registration_on_spawn: Option<Registration>,
         registration: Mutex<Option<Registration>>,
         timing: (Duration, Duration),

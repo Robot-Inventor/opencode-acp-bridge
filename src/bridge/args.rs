@@ -1,11 +1,3 @@
-//! Command-line argument parsing — hand-rolled over `std::env::args()`
-//! (deliberately no clap: the surface is three flags).
-//!
-//! Parsing is a pure function over the argument iterator, so every branch is
-//! unit-testable. Connection *resolution* (env vars, service.json) lives in
-//! [`super::config`]; this module only decides *how* to connect.
-
-/// `--help` output.
 pub const USAGE: &str = "\
 opencode-acp-bridge — ACP agent bridging Zed (and any ACP client) to a shared
 opencode server over its HTTP API.
@@ -49,7 +41,6 @@ the shared background daemon) and waits up to 30 s for it to register. An
 --attach or OPENCODE_URL target is never started. A connection or start
 failure is reported to the client as an initialize error instead of exiting.";
 
-/// The three connection modes, shown when nothing is configured.
 pub const CONNECTION_EXAMPLES: &str = "\
   1) service registration file (default, no flags):
        opencode-acp-bridge
@@ -61,72 +52,37 @@ pub const CONNECTION_EXAMPLES: &str = "\
   3) environment variables (used when the service file is absent):
        OPENCODE_URL=http://127.0.0.1:44041 OPENCODE_PASSWORD=<password> opencode-acp-bridge";
 
-/// Which connection source to use (decided by the flags alone).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectMode {
-    /// `--attach <url>`: the explicit URL; the password must come from env.
     ExplicitUrl(String),
-    /// No `--attach` (the default): try the service file first, then fall
-    /// back to `OPENCODE_URL` (+ password env) when the file is absent.
     Default,
 }
 
-/// Result of parsing the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseOutcome {
-    /// Serve with this connection mode and option flags.
     Run(RunOptions),
-    /// `--version` was requested.
     Version,
-    /// `--help` was requested.
     Help,
-    /// Usage error; the message is already user-facing (includes a --help hint).
     Error(String),
 }
 
-/// Runtime options extracted from the command line (everything except the
-/// connection mode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
-    /// How to reach the opencode server.
     pub mode: ConnectMode,
-    /// `--no-aft`: disable the aft hoist adaptations (File/image content
-    /// passthrough in tool results; see `USAGE`).
     pub no_aft: bool,
-    /// `--zed-git-add`: turn-scoped staging of the agent's tool writes
-    /// (Release 0.7.0; see `USAGE`). Off by default — zero staging behavior
-    /// when off.
     pub zed_git_add: bool,
-    /// `--show-synthetic`: render system-injected ('synthetic') inbox
-    /// messages as user chunks, live and on replay (Release 0.8.1; see
-    /// `USAGE`). Off by default. Whatever the flag, synthetic/compaction/
-    /// move items NEVER trigger turn-scoped staging.
     pub show_synthetic: bool,
-    /// `--shell-terminal`: mount the display-only terminal card for
-    /// bash/shell calls (Release 0.8.6; see `USAGE`). Off by default.
     pub shell_terminal: bool,
 }
 
-/// Parse the argument list (argv[0] included, like `std::env::args()`).
-///
-/// Rules:
-/// - `--help` / `--version` win immediately (first one seen).
-/// - `--attach <url>`: the next token, when it does not start with `-`, is the
-///   URL; otherwise (next flag or end of args) `--attach` is treated as bare.
-/// - `--no-aft` / `--zed-git-add` / `--show-synthetic` / `--shell-terminal`:
-///   boolean flags, may appear anywhere; rejected when repeated.
-/// - any other token is a usage error; a repeated `--attach` is a usage error.
 pub fn parse_args<I>(args: I) -> ParseOutcome
 where
     I: IntoIterator<Item = String>,
 {
     let mut iter = args.into_iter();
-    let _prog = iter.next(); // argv[0]: program name
+    let _prog = iter.next();
     let rest: Vec<String> = iter.collect();
 
-    // None = not seen; Some(Some(url)) = --attach with URL; Some(None) = bare
-    // (--attach without a URL — a usage error, deferred so --help/--version
-    // tokens elsewhere in the line still win).
     let mut attach: Option<Option<String>> = None;
     let mut no_aft = false;
     let mut zed_git_add = false;
@@ -176,12 +132,10 @@ where
                         "duplicate --attach (run with --help for usage)".to_string(),
                     );
                 }
-                // A following token that does not start with `-` is the URL;
-                // anything else (next flag, end of args) means the bare form.
                 match rest.get(i + 1) {
                     Some(next) if !next.starts_with('-') => {
                         attach = Some(Some(next.clone()));
-                        i += 1; // consume the URL token
+                        i += 1;
                     }
                     _ => attach = Some(None),
                 }
@@ -226,7 +180,6 @@ mod tests {
     fn help_and_version_win_over_everything() {
         assert_eq!(parse(&["prog", "--help"]), ParseOutcome::Help);
         assert_eq!(parse(&["prog", "--version"]), ParseOutcome::Version);
-        // Even when combined with --attach arguments.
         assert_eq!(
             parse(&["prog", "--attach", "http://x", "--help"]),
             ParseOutcome::Help
@@ -260,7 +213,6 @@ mod tests {
             }
             other => panic!("expected Error, got {other:?}"),
         }
-        // Help/version still win over the deferred bare-attach error.
         assert_eq!(parse(&["prog", "--attach", "--help"]), ParseOutcome::Help);
         assert_eq!(
             parse(&["prog", "--attach", "--version"]),
@@ -284,7 +236,6 @@ mod tests {
 
     #[test]
     fn no_aft_flag_composes_with_any_attach_form() {
-        // Bare --no-aft.
         assert_eq!(
             parse(&["prog", "--no-aft"]),
             ParseOutcome::Run(RunOptions {
@@ -295,7 +246,6 @@ mod tests {
                 shell_terminal: false,
             })
         );
-        // With an explicit URL, in either order.
         assert_eq!(
             parse(&["prog", "--no-aft", "--attach", "http://127.0.0.1:44041"]),
             ParseOutcome::Run(RunOptions {
@@ -306,8 +256,6 @@ mod tests {
                 shell_terminal: false,
             })
         );
-        // Bare --attach followed by --no-aft: the deferred usage error
-        // (help/version tokens would still win).
         match parse(&["prog", "--attach", "--no-aft"]) {
             ParseOutcome::Error(msg) => {
                 assert!(msg.contains("--attach requires a URL"), "got {msg}")
@@ -352,7 +300,6 @@ mod tests {
                 shell_terminal: false,
             })
         );
-        // Release 0.8.1: --show-synthetic composes with --zed-git-add.
         assert_eq!(
             parse(&["prog", "--show-synthetic", "--zed-git-add"]),
             ParseOutcome::Run(RunOptions {
@@ -375,7 +322,6 @@ mod tests {
 
     #[test]
     fn shell_terminal_parses_and_rejects_duplicates() {
-        // Release 0.8.6: bare --shell-terminal opts the terminal card in.
         assert_eq!(
             parse(&["prog", "--shell-terminal"]),
             ParseOutcome::Run(RunOptions {
@@ -386,7 +332,6 @@ mod tests {
                 shell_terminal: true,
             })
         );
-        // Composes with the other boolean flags.
         assert_eq!(
             parse(&["prog", "--shell-terminal", "--no-aft"]),
             ParseOutcome::Run(RunOptions {
@@ -397,7 +342,6 @@ mod tests {
                 shell_terminal: true,
             })
         );
-        // Repeated → usage error, like the other flags.
         match parse(&["prog", "--shell-terminal", "--shell-terminal"]) {
             ParseOutcome::Error(msg) => assert!(msg.contains("duplicate"), "got {msg}"),
             other => panic!("expected Error, got {other:?}"),

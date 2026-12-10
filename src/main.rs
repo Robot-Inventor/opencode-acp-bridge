@@ -1,10 +1,3 @@
-//! opencode-acp-bridge — ACP agent that bridges Zed (and any ACP client) to a
-//! shared opencode server over its HTTP API.
-//!
-//! Binary entry point: parse args → serve the ACP agent on stdio. The
-//! connection (resolve → probe → daemon auto-start) is established at
-//! `initialize` — the first client-visible moment — so a failed startup
-//! reaches the client as a classified error instead of a silent exit.
 //! **stdout is the JSON-RPC channel — all logging goes to stderr.**
 
 use std::process::ExitCode;
@@ -38,9 +31,6 @@ async fn main() -> ExitCode {
 async fn run(opts: RunOptions) -> ExitCode {
     init_tracing();
 
-    // The connection supervisor owns resolve / probe / auto-start; serving
-    // starts immediately (millisecond startup) and the first connection
-    // attempt runs when the client sends `initialize`.
     let backend: Arc<dyn OpenCodeBackend> = Arc::new(HttpBackend::for_mode(opts.mode));
     let service = Arc::new(
         AgentService::new(backend)
@@ -50,7 +40,6 @@ async fn run(opts: RunOptions) -> ExitCode {
             .with_shell_terminal(opts.shell_terminal),
     );
 
-    // Runs until the stdio connection closes (stdin EOF → clean exit).
     match service.serve(Stdio::new()).await {
         Ok(()) => {
             tracing::info!("stdio connection closed, exiting");
@@ -63,8 +52,6 @@ async fn run(opts: RunOptions) -> ExitCode {
     }
 }
 
-/// Logs go to **stderr** only — stdout is the JSON-RPC channel and must stay
-/// byte-clean. Level from `RUST_LOG`, default `info`.
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
