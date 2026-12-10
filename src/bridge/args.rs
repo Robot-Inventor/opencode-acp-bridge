@@ -54,6 +54,7 @@ pub const CONNECTION_EXAMPLES: &str = "\
   1) service registration file (default, no flags):
        opencode-acp-bridge
      — reads ~/.config/opencode/service.json ({\"port\", \"password\", \"hostname\"});
+       uses the OpenCode service default when port is omitted;
        falls back to OPENCODE_URL (see 3) when the file is absent
   2) explicit URL + password env:
        OPENCODE_PASSWORD=<password> opencode-acp-bridge --attach http://127.0.0.1:44041

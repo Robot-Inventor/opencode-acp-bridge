@@ -173,10 +173,15 @@ fn resolve_from_env(env: &dyn EnvLike) -> Result<ConnectionConfig, ConfigError> 
 /// writes for its clients.
 #[derive(Debug, Deserialize)]
 struct ServiceFile {
+    #[serde(default = "default_service_port")]
     port: u16,
     password: String,
     #[serde(default, alias = "host")]
     hostname: Option<String>,
+}
+
+fn default_service_port() -> u16 {
+    if cfg!(windows) { 28894 } else { 49374 }
 }
 
 /// What the service-file lookup produced. The `Default` mode falls back to
@@ -424,10 +429,9 @@ mod tests {
             "no env fallback for a corrupt file:\n{msg}"
         );
 
-        // Wrong shape (valid JSON, missing port) is equally fatal.
-        write_service_file(&home, r#"{"password":"pw"}"#);
+        write_service_file(&home, r#"{"port":null,"password":"pw"}"#);
         let err2 = resolve_config(&ConnectMode::Default, &env).expect_err("bad shape must surface");
-        assert!(err2.to_string().contains("missing field `port`"), "{err2}");
+        assert!(matches!(err2, ConfigError::ServiceFileJson { .. }));
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
@@ -476,13 +480,18 @@ mod tests {
     }
 
     #[test]
-    fn service_file_bad_shape_reports_the_missing_field() {
-        let home = temp_home("badshape");
+    fn service_file_without_port_uses_the_platform_default() {
+        let home = temp_home("noport");
         write_service_file(&home, r#"{"password":"pw"}"#);
         let env = MapEnv::new([], Some(home.clone()));
-        let err = resolve_config(&ConnectMode::Default, &env).expect_err("no port");
-        let msg = err.to_string();
-        assert!(msg.contains("missing field `port`"), "{msg}");
+        let result = resolve_config(&ConnectMode::Default, &env);
         std::fs::remove_dir_all(&home).expect("cleanup");
+
+        let expected_url = if cfg!(windows) {
+            "http://127.0.0.1:28894"
+        } else {
+            "http://127.0.0.1:49374"
+        };
+        assert_eq!(result.expect("resolves").base_url, expected_url);
     }
 }

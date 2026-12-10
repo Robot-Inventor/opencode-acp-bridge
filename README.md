@@ -81,7 +81,7 @@ To pin a specific server instead, pass the URL and password explicitly:
 
 | Mode | Server URL | Password |
 | --- | --- | --- |
-| default (no flags) | `~/.config/opencode/service.json` — `{port, password, hostname}`, with `0.0.0.0` mapped to `127.0.0.1`; if the file is absent, the `OPENCODE_URL` env var | from the file, or the `OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD` env |
+| default (no flags) | `~/.config/opencode/service.json` — `{port, password, hostname}`, with `0.0.0.0` mapped to `127.0.0.1`. If `port` is omitted, the OpenCode service default is used (`28894` on Windows, `49374` on macOS/Linux). If the file is absent, the `OPENCODE_URL` env var is used. | from the file, or the `OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD` env |
 | `--attach <url>` | the given URL | `OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD` env (required) |
 | `OPENCODE_URL` env | the given URL (fallback when no service file exists) | same env vars |
 
