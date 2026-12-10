@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
 use crate::acp::agent::basename_of;
 use crate::dto::{AttachmentFile, MessageRecord, Part, ToolState};
 
-use super::updates::{single_diff_location, tool_result_blocks};
+use super::updates::{compaction_marker, single_diff_location, tool_result_blocks};
 
 /// Release 0.6.0: a child (subagent) session matched to ONE replayed
 /// spawner tool call of the parent — the replay attaches
@@ -44,6 +44,7 @@ pub struct ReplayChildMeta {
 pub fn replay_updates(
     records: &[MessageRecord],
     no_aft: bool,
+    compaction_supported: bool,
     children: &[ReplayChildMeta],
     show_synthetic: bool,
     cwd: Option<&str>,
@@ -63,6 +64,14 @@ pub fn replay_updates(
             "synthetic" => {
                 if show_synthetic {
                     out.extend(user_message_chunks(record));
+                }
+            }
+            // Issue #3: completed/failed compactions replay as one
+            // update/marker at their timeline position (running is skipped —
+            // official parity); see `compaction_replay_update`.
+            "compaction" => {
+                if let Some(update) = compaction_replay_update(record, compaction_supported) {
+                    out.push(update);
                 }
             }
             "assistant" => {
@@ -145,6 +154,56 @@ pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<
     Some(SessionUpdate::UserMessageChunk(
         ContentChunk::new(ContentBlock::ResourceLink(link)).message_id(message_id),
     ))
+}
+
+/// Issue #3: one persisted `kind: "compaction"` record → its replay update.
+/// Official parity: only completed and failed compactions replay (a lingering
+/// `running` record — an interrupted compaction — projects nothing, saving
+/// the client from an eternally in-progress entity). Advertised clients get
+/// the native `compaction_update` (`compactionId` = the record's own `msg_`
+/// id, the summary riding the `summary` field); others get the legacy
+/// `_meta["opencode/compaction"]` marker.
+fn compaction_replay_update(record: &MessageRecord, supported: bool) -> Option<SessionUpdate> {
+    use agent_client_protocol::v1::schema::{CompactionStatus, CompactionUpdate};
+
+    match record.status.as_deref() {
+        Some("completed") => {
+            if supported {
+                let mut update =
+                    CompactionUpdate::new(record.id.clone(), CompactionStatus::Completed);
+                if let Some(text) = record.summary.as_deref().filter(|t| !t.is_empty()) {
+                    update = update
+                        .summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
+                }
+                Some(SessionUpdate::CompactionUpdate(update))
+            } else {
+                Some(compaction_replay_marker(record))
+            }
+        }
+        Some("failed") => Some(if supported {
+            let mut update = CompactionUpdate::new(record.id.clone(), CompactionStatus::Failed);
+            if let Some(message) = record.error.as_ref().and_then(|e| e.message.as_deref()) {
+                update = update.error(message.to_string());
+            }
+            SessionUpdate::CompactionUpdate(update)
+        } else {
+            compaction_replay_marker(record)
+        }),
+        // Running (interrupted) compactions replay nothing.
+        _ => None,
+    }
+}
+
+/// The legacy marker for a replayed compaction record: the same
+/// `_meta["opencode/compaction"]` shape as the live path, with the record's
+/// status vocabulary (`completed` / `failed` — the official marker values).
+fn compaction_replay_marker(record: &MessageRecord) -> SessionUpdate {
+    compaction_marker(
+        record.status.as_deref().unwrap_or_default(),
+        Some(&record.id),
+        record.reason.as_ref(),
+        record.error.as_ref(),
+    )
 }
 
 fn assistant_part(
@@ -371,7 +430,7 @@ mod tests {
 
     #[test]
     fn replay_orders_history_and_maps_transcript() {
-        let updates = replay_updates(&fixture_records(), false, &[], false, None);
+        let updates = replay_updates(&fixture_records(), false, false, &[], false, None);
 
         // 1. Chronological order: the OLDEST user message comes first.
         let first = &updates[0];
@@ -459,6 +518,7 @@ mod tests {
                 input: r#"{"x":1}"#.into(),
             })],
             false,
+            false,
             &[],
             false,
             None,
@@ -478,6 +538,7 @@ mod tests {
                 input: serde_json::json!({"x": 1}),
                 metadata: None,
             })],
+            false,
             false,
             &[],
             false,
@@ -575,7 +636,7 @@ mod tests {
                 content.clone(),
                 metadata.clone(),
             );
-            let updates = replay_updates(&[rec], false, &[], false, Some("/home/dev/proj"));
+            let updates = replay_updates(&[rec], false, false, &[], false, Some("/home/dev/proj"));
             assert_eq!(updates.len(), 2, "declaration + failed update");
             let SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
                 panic!("failed update expected")
@@ -686,7 +747,7 @@ mod tests {
 
     #[test]
     fn reasoning_gets_the_official_suffixed_message_id() {
-        let updates = replay_updates(&fixture_records(), false, &[], false, None);
+        let updates = replay_updates(&fixture_records(), false, false, &[], false, None);
         // Release 0.8.5: the official `${messageId}:reasoning:${ordinal}`
         // format (live wire + replay counter) — TEXT chunks keep the bare
         // assistant message id.
@@ -733,6 +794,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         }
     }
 
@@ -766,7 +831,7 @@ mod tests {
             session_id: "ses_child_1".into(),
             entries: 5,
         }];
-        let updates = replay_updates(&records, false, &children, false, None);
+        let updates = replay_updates(&records, false, false, &children, false, None);
         assert_eq!(updates.len(), 2, "declaration + terminal");
         // Declaration carries the meta (the view-creation scan reads it HERE
         // to discover + load the child).
@@ -829,6 +894,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
         let user = MessageRecord {
             kind: "user".into(),
@@ -843,11 +912,15 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
         let records = [synthetic, user];
 
         // Flag off (default): only the user record renders.
-        let off = replay_updates(&records, false, &[], false, None);
+        let off = replay_updates(&records, false, false, &[], false, None);
         assert_eq!(off.len(), 1, "synthetic skipped with the flag off");
         let SessionUpdate::UserMessageChunk(chunk) = &off[0] else {
             panic!("the single update is the user text chunk");
@@ -856,7 +929,7 @@ mod tests {
 
         // Flag on: BOTH render as user chunks (records replay newest-first:
         // the synthetic record is older, so it comes second).
-        let on = replay_updates(&records, false, &[], true, None);
+        let on = replay_updates(&records, false, false, &[], true, None);
         assert_eq!(on.len(), 2, "synthetic renders with the flag on");
         let SessionUpdate::UserMessageChunk(user_chunk) = &on[0] else {
             panic!("first update is the user text chunk");
@@ -899,8 +972,12 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
-        let updates = replay_updates(&[record], false, &[], false, None);
+        let updates = replay_updates(&[record], false, false, &[], false, None);
 
         // Text first, then exactly ONE link chunk (the two degenerate files
         // project nothing).
@@ -930,6 +1007,127 @@ mod tests {
         }
     }
 
+    /// Issue #3: completed/failed compaction records replay as native
+    /// `compaction_update`s for advertised clients — `compactionId` is the
+    /// record's own `msg_` id, the summary rides `summary`, failures carry
+    /// the error message — at their timeline position. Running records
+    /// (interrupted compactions) project nothing. Non-advertised clients
+    /// get the legacy `_meta["opencode/compaction"]` marker instead.
+    #[test]
+    fn compaction_records_replay_natively_or_as_marker() {
+        fn record(json: serde_json::Value) -> MessageRecord {
+            serde_json::from_value(json).expect("record decodes")
+        }
+        let completed = record(serde_json::json!({
+            "type": "compaction",
+            "id": "msg_cmp_done",
+            "status": "completed",
+            "reason": "manual",
+            "summary": "## Objective\n- ship it",
+            "recent": ""
+        }));
+        let failed = record(serde_json::json!({
+            "type": "compaction",
+            "id": "msg_cmp_fail",
+            "status": "failed",
+            "reason": "auto",
+            "error": {"type": "compaction.failed", "message": "summary did not match"}
+        }));
+        let running = record(serde_json::json!({
+            "type": "compaction",
+            "id": "msg_cmp_run",
+            "status": "running",
+            "reason": "manual",
+            "summary": "",
+            "recent": ""
+        }));
+        let user = record(serde_json::json!({
+            "type": "user",
+            "id": "msg_u",
+            "text": "continue"
+        }));
+        // Newest-first wire order: the completed compaction sits between
+        // the two user messages.
+        let records = [user, completed, failed, running];
+
+        // Advertised: native updates, chronological, running skipped.
+        let updates = replay_updates(&records, false, true, &[], false, None);
+        assert_eq!(updates.len(), 3, "user + completed + failed (no running)");
+        let positions: Vec<String> = updates
+            .iter()
+            .filter_map(|u| match u {
+                SessionUpdate::CompactionUpdate(c) => Some(c.compaction_id.0.to_string()),
+                SessionUpdate::UserMessageChunk(_) => Some("user".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            vec![
+                "msg_cmp_fail".to_string(),
+                "msg_cmp_done".to_string(),
+                "user".to_string()
+            ],
+            "compactions replay at their timeline position on the record ids"
+        );
+        let SessionUpdate::CompactionUpdate(done) = &updates[1] else {
+            panic!("expected the completed compaction update");
+        };
+        assert_eq!(done.status, acp::CompactionStatus::Completed);
+        let summary = done.summary.value().expect("summary present");
+        assert!(
+            matches!(&summary[0], ContentBlock::Text(t) if t.text == "## Objective\n- ship it")
+        );
+        let SessionUpdate::CompactionUpdate(fail) = &updates[0] else {
+            panic!("expected the failed compaction update");
+        };
+        assert_eq!(fail.status, acp::CompactionStatus::Failed);
+        assert_eq!(
+            fail.error.value().map(String::as_str),
+            Some("summary did not match")
+        );
+
+        // Non-advertised: the legacy marker on the same ids (indices 0-1;
+        // the trailing update is the user chunk).
+        let updates = replay_updates(&records, false, false, &[], false, None);
+        assert_eq!(updates.len(), 3, "user + two markers (no running)");
+        for update in [&updates[0], &updates[1]] {
+            let SessionUpdate::SessionInfoUpdate(info) = update else {
+                panic!("expected the marker session_info_update, got {update:?}");
+            };
+            let obj = info
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("opencode/compaction"))
+                .and_then(|v| v.as_object())
+                .expect("compaction marker");
+            assert!(
+                obj.get("status")
+                    .is_some_and(|s| s == "completed" || s == "failed"),
+                "marker carries the record's status vocabulary"
+            );
+            assert!(
+                obj.get("messageId")
+                    .is_some_and(|m| m == "msg_cmp_done" || m == "msg_cmp_fail"),
+                "marker rides the record id"
+            );
+        }
+        let failed_marker = &updates[0];
+        let SessionUpdate::SessionInfoUpdate(info) = failed_marker else {
+            panic!("marker expected");
+        };
+        let obj = info
+            .meta
+            .as_ref()
+            .unwrap()
+            .get("opencode/compaction")
+            .unwrap();
+        assert_eq!(
+            obj.get("error").and_then(|e| e.get("message")),
+            Some(&serde_json::json!("summary did not match"))
+        );
+    }
+
     /// The live 2.0.21 wire shape (captured 2026-10-03): the record carries
     /// the base64 `data` — the bridge does NOT decode it (serde skips the
     /// unknown field) and replays only the link fields.
@@ -953,7 +1151,7 @@ mod tests {
 
         // The decoded record replays as text + link, like the live user saw
         // before reload.
-        let updates = replay_updates(&[rec], false, &[], false, None);
+        let updates = replay_updates(&[rec], false, false, &[], false, None);
         assert_eq!(updates.len(), 2, "text chunk + resource link chunk");
         let SessionUpdate::UserMessageChunk(c) = &updates[1] else {
             panic!()
@@ -1017,13 +1215,13 @@ mod tests {
             session_id: "ses_child_1".into(),
             entries: 5,
         }];
-        let updates = replay_updates(&records, false, &wrong, false, None);
+        let updates = replay_updates(&records, false, false, &wrong, false, None);
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")
         };
         assert!(call.meta.is_none(), "unmatched call stays plain");
         // Empty children → plain too.
-        let updates = replay_updates(&records, false, &[], false, None);
+        let updates = replay_updates(&records, false, false, &[], false, None);
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")
         };

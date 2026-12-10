@@ -389,6 +389,13 @@ pub struct AgentService {
     /// request. Gates `subagent_update` announcements — clients without it
     /// keep the legacy `_meta.subagent_session_info` card only.
     subagent_supported: AtomicBool,
+    /// Issue #3: whether the client declared the ACP v1 `session.compaction`
+    /// capability in its initialize request. Gates the native
+    /// `compaction_update` / `compaction_summary_chunk` updates (spec: MUST
+    /// NOT be sent without the advertisement, live OR replay) — clients
+    /// without it keep the legacy `_meta["opencode/compaction"]` marker.
+    /// Child sessions always keep the marker (official parity).
+    compaction_supported: AtomicBool,
 }
 
 /// Release 0.9.0: one child session discovered for `session/load` — its
@@ -464,6 +471,8 @@ struct SessionEntry {
     /// was loaded as a CHILD (subagent) session. A child's own prompt must
     /// NEVER trigger staging; its edits accumulate under the ROOT session.
     parent_id: Option<String>,
+    is_known_root: bool,
+    open_compaction: Arc<Mutex<Option<String>>>,
     /// Release 0.9.0: the last pushed `available_commands` list — the
     /// change gate for watch-driven republishes (a push only goes out when
     /// the freshly built list differs). `None` until the first push.
@@ -531,6 +540,7 @@ impl AgentService {
             config_options_supported: AtomicBool::new(false),
             form_elicitation_supported: AtomicBool::new(false),
             subagent_supported: AtomicBool::new(false),
+            compaction_supported: AtomicBool::new(false),
         }
     }
 
@@ -913,6 +923,19 @@ impl AgentService {
         self.subagent_supported
             .store(subagent_supported, Ordering::SeqCst);
         tracing::debug!(subagent_supported, "initialize: subagents capability");
+        // Issue #3: the ACP v1 compaction opt-in. The native
+        // `compaction_update` / `compaction_summary_chunk` updates (live AND
+        // replay) require `clientCapabilities.session.compaction`; Zed
+        // (≥1.25.2) and JetBrains advertise it.
+        let compaction_supported = req
+            .client_capabilities
+            .session
+            .as_ref()
+            .and_then(|s| s.compaction.as_ref())
+            .is_some();
+        self.compaction_supported
+            .store(compaction_supported, Ordering::SeqCst);
+        tracing::debug!(compaction_supported, "initialize: compaction capability");
         let info = acp::Implementation::new(
             "opencode-acp-bridge",
             concat!("opencode ", env!("CARGO_PKG_VERSION")),
@@ -1000,6 +1023,8 @@ impl AgentService {
                 // A brand-new session is a ROOT by construction — the ACP
                 // client never creates subagent (child) sessions.
                 parent_id: None,
+                is_known_root: true,
+                open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
@@ -1152,6 +1177,8 @@ impl AgentService {
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
+                is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
+                open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
@@ -1624,6 +1651,8 @@ impl AgentService {
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: info.parentID.clone(),
+                is_known_root: info.parentID.is_none(),
+                open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
@@ -1679,6 +1708,9 @@ impl AgentService {
         // 0.9.0 also announces each child session with `subagent_update` and
         // replays its history, so the card can be opened. Best-effort: a
         // failure or an ambiguous match degrades to parent-only replay.
+        let session_info = self.backend.get_session(&req.session_id.0).await
+            .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed"))
+            .ok();
         let children = self.discover_children(&req.session_id.0, &records).await;
         let child_metas: Vec<replay::ReplayChildMeta> = children
             .iter()
@@ -1700,6 +1732,13 @@ impl AgentService {
         for update in replay::replay_updates(
             &records,
             self.no_aft,
+            // Issue #3: compaction records replay natively only for
+            // capability-advertised clients (spec gates replay too); child
+            // histories below always pass `false` (marker parity).
+            self.compaction_supported.load(Ordering::SeqCst)
+                && session_info
+                    .as_ref()
+                    .is_some_and(|info| info.parentID.is_none()),
             &child_metas,
             self.show_synthetic,
             Some(req.cwd.to_string_lossy().as_ref()),
@@ -1720,6 +1759,9 @@ impl AgentService {
                 for update in replay::replay_updates(
                     &child.records,
                     self.no_aft,
+                    // Issue #3: child compactions always keep the marker
+                    // (official parity — see `to_child_updates`).
+                    false,
                     &[],
                     self.show_synthetic,
                     Some(req.cwd.to_string_lossy().as_ref()),
@@ -1739,13 +1781,6 @@ impl AgentService {
         // Release 0.3.0: the session record's agent/model are authoritative
         // (post-switch state); failures/absent fields fall back to the
         // message/catalog data (never fails the lifecycle).
-        let session_info = match self.backend.get_session(&req.session_id.0).await {
-            Ok(info) => Some(info),
-            Err(e) => {
-                tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed (agent/model fall back to messages/catalog)");
-                None
-            }
-        };
         let models = if self.config_options_supported.load(Ordering::SeqCst) {
             self.backend.list_models().await
         } else {
@@ -1780,6 +1815,8 @@ impl AgentService {
                 local_inbox_id: Mutex::new(None),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
+                is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
+                open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
@@ -2149,7 +2186,11 @@ impl AgentService {
             .with_no_aft(self.no_aft)
             .with_cwd(entry.cwd.clone())
             .with_shell_terminal(self.shell_terminal)
+            .with_compaction(
+                entry.is_known_root && self.compaction_supported.load(Ordering::SeqCst),
+            )
             .with_terminal_registry(Arc::clone(&terminal_registry));
+        state.open_compaction = Arc::clone(&entry.open_compaction);
         // Release 0.6.0: per-CHILD mapping states (fresh per turn — a
         // child's call ids are unique per child session, so each turn's
         // declarations are its own). The pairing tracker + the persistent
@@ -2250,6 +2291,15 @@ impl AgentService {
                                             event
                                         }
                                         _ => {
+                                            if entry.cancel.load(Ordering::Acquire) {
+                                                draining = true;
+                                                drain_deadline =
+                                                    std::time::Instant::now() + self.drain_window;
+                                                continue;
+                                            }
+                                            if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
+                                                cx.send_notification(acp::SessionNotification::new(req.session_id.clone(), update))?;
+                                            }
                                             entry.active_jobs.lock().expect("jobs lock").clear();
                                             tracing::info!(session = %req.session_id, "turn ended (end_turn)");
                                             return responder.respond(
@@ -2284,11 +2334,19 @@ impl AgentService {
                     }
                 }
             };
-            let event_sid = updates::event_session_id(&event).map(str::to_string);
             if !draining && entry.cancel.load(Ordering::Acquire) {
                 draining = true;
                 drain_deadline = std::time::Instant::now() + self.drain_window;
             }
+            if matches!(event, dto::SessionEvent::StreamDisconnected) {
+                if !draining && state.has_open_compaction() {
+                    empty_job_checks = 0;
+                    job_poll_deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                }
+                continue;
+            }
+            let event_sid = updates::event_session_id(&event).map(str::to_string);
 
             // ---------- session filter ----------
             // `session.created` owns its own handling: children of THIS
@@ -2743,17 +2801,37 @@ impl AgentService {
             // — the cancel already won, the response is Cancelled either way.
             if draining && updates::stop_update(&event).is_some() {
                 self.wait_for_background_cancel(&entry).await;
-                self.abandon_open_tools(&req, &state, &cx)?;
+                self.abandon_open_tools(&req, &mut state, &cx)?;
                 return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
             }
-            match updates::stop_update(&event) {
+            if draining
+                && matches!(&event, dto::SessionEvent::CompactionFailed(_))
+                && let Some(update) = state.settle_compaction(acp::CompactionStatus::Cancelled)
+            {
+                cx.send_notification(acp::SessionNotification::new(
+                    req.session_id.clone(),
+                    update,
+                ))?;
+                continue;
+            }
+            let outcome = updates::stop_update(&event);
+            if outcome.is_some()
+                && !matches!(outcome, Some(updates::TurnEnd::Cancelled))
+                && let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed)
+            {
+                cx.send_notification(acp::SessionNotification::new(
+                    req.session_id.clone(),
+                    update,
+                ))?;
+            }
+            match outcome {
                 Some(updates::TurnEnd::EndTurn) => {}
                 Some(updates::TurnEnd::Cancelled) => {
                     // `session.execution.interrupted` (official cancellation
                     // path) or an `aborted`-kind failure.
                     tracing::info!(session = %req.session_id, "turn cancelled (interrupted)");
                     self.wait_for_background_cancel(&entry).await;
-                    self.abandon_open_tools(&req, &state, &cx)?;
+                    self.abandon_open_tools(&req, &mut state, &cx)?;
                     return responder
                         .respond(self.stop_response(acp::StopReason::Cancelled, &state));
                 }
@@ -2884,10 +2962,16 @@ impl AgentService {
         // drain window elapsed. Both end cancelled when draining.
         if draining {
             self.wait_for_background_cancel(&entry).await;
-            self.abandon_open_tools(&req, &state, &cx)?;
+            self.abandon_open_tools(&req, &mut state, &cx)?;
             return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
         }
         tracing::warn!(session = %req.session_id, "event stream ended without a terminal event");
+        if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
+            cx.send_notification(acp::SessionNotification::new(
+                req.session_id.clone(),
+                update,
+            ))?;
+        }
         responder.respond_with_internal_error(
             "event stream ended before the execution completed".to_string(),
         )
@@ -3474,9 +3558,15 @@ impl AgentService {
     fn abandon_open_tools(
         self: &Arc<Self>,
         req: &acp::PromptRequest,
-        state: &updates::MappingState,
+        state: &mut updates::MappingState,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
+        if let Some(update) = state.settle_compaction(acp::CompactionStatus::Cancelled) {
+            cx.send_notification(acp::SessionNotification::new(
+                req.session_id.clone(),
+                update,
+            ))?;
+        }
         for update in state.abandon_open_tools() {
             cx.send_notification(acp::SessionNotification::new(
                 req.session_id.clone(),
@@ -4098,6 +4188,9 @@ impl AgentService {
         // (never registered sessions) and gate them on the PARENT's turn.
         let mut child_parents: HashMap<String, (String, String)> = HashMap::new();
         while let Some(event) = stream.next().await {
+            if matches!(event, dto::SessionEvent::StreamDisconnected) {
+                continue;
+            }
             if !self
                 .handle_background_event(&event, &mut projectors, &mut child_parents, &cx)
                 .await
@@ -4493,7 +4586,17 @@ impl AgentService {
                 | dto::SessionEvent::ExecutionFailed(_)
                 | dto::SessionEvent::ExecutionInterrupted(_)
         ) {
-            projectors.remove(&session_id);
+            if let Some(mut state) = projectors.remove(&session_id) {
+                let status = match updates::stop_update(event) {
+                    Some(updates::TurnEnd::Cancelled) => acp::CompactionStatus::Cancelled,
+                    _ => acp::CompactionStatus::Failed,
+                };
+                if let Some(update) = state.settle_compaction(status) {
+                    return cx
+                        .send_notification(acp::SessionNotification::new(session_id, update))
+                        .is_ok();
+                }
+            }
             return true;
         }
 
@@ -4508,7 +4611,11 @@ impl AgentService {
                 .with_no_aft(self.no_aft)
                 .with_cwd(entry.cwd.clone())
                 .with_shell_terminal(self.shell_terminal)
+                .with_compaction(
+                    entry.is_known_root && self.compaction_supported.load(Ordering::SeqCst),
+                )
         });
+        state.open_compaction = Arc::clone(&entry.open_compaction);
         // Release 0.8.0 (`--zed-git-add`): REMOTE turns' step snapshot diffs
         // join the session's pending set too (staged on the session's next
         // user prompt — local or remote).
@@ -4708,6 +4815,9 @@ impl AgentService {
                 .with_no_aft(self.no_aft)
                 .with_cwd(entry.cwd.clone())
                 .with_shell_terminal(self.shell_terminal)
+                .with_compaction(
+                    entry.is_known_root && self.compaction_supported.load(Ordering::SeqCst),
+                )
         });
         // Release 0.7.1: with the spawner declaration deferred to
         // `tool.input.ended`, a pairing landing before the input stream ends
@@ -9838,6 +9948,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
         let user_msg = dto::MessageRecord {
             kind: "user".into(),
@@ -9852,6 +9966,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
         backend.set_messages(vec![spawner_call, user_msg]); // newest-first
         // The load path fetches the parent's records AND the child's
@@ -10018,6 +10136,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
         // Newest-first: a continuation to the OLDEST child, the surviving
         // spawn for the NEWEST child (the middle child's creating call was
@@ -10063,6 +10185,10 @@ mod tests {
                 cost: None,
                 tokens: None,
                 time: None,
+                status: None,
+                summary: None,
+                reason: None,
+                error: None,
             },
             dto::MessageRecord {
                 kind: "user".into(),
@@ -10077,6 +10203,10 @@ mod tests {
                 cost: None,
                 tokens: None,
                 time: None,
+                status: None,
+                summary: None,
+                reason: None,
+                error: None,
             },
         ]);
         let child = |id: &str, title: &str, created: u64| dto::SessionInfo {
@@ -10207,6 +10337,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         }]);
         let child = |id: &str, created: i64| dto::SessionInfo {
             id: id.into(),
@@ -11557,6 +11691,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         }
     }
 
@@ -11704,6 +11842,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         }
     }
 
@@ -14705,6 +14847,7 @@ mod tests {
                     sessionID: "ses_mock_1".into(),
                     inputID: Some("msg_compact".into()),
                     reason: Some("requested".into()),
+                    text: None,
                 }));
                 backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                     sessionID: "ses_mock_1".into(),

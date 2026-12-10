@@ -201,6 +201,15 @@ All of these are off by default:
   through the server's command endpoint, a skill id attaches the skill via
   the prompt's structured `skills[]` field and keeps the typed text verbatim,
   anything else falls back to a plain prompt.
+- **Native compaction entries** — clients that advertise ACP v1
+  `session.compaction` get compaction as a
+  first-class timeline entity: `compaction_update` progress with the summary
+  streamed as `compaction_summary_chunk` while it is generated, then the
+  completed update carrying the retained summary (or `failed` with the
+  server's error). `session/load` replays each completed/failed compaction
+  at its position in the history. Clients without the capability keep the
+  legacy `_meta["opencode/compaction"]` marker, and child sessions always
+  use the marker (official parity).
 - **Forms** — opencode's `question` tool surfaces as an ACP elicitation form
   card (single/multi-select options and custom answers); answers route back
   to the server, Decline/Cancel cancel the form, and forms the client cannot

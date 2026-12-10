@@ -595,6 +595,18 @@ pub struct MessageRecord {
     pub tokens: Option<Usage>,
     #[serde(default)]
     pub time: Option<Value>,
+    // compaction (issue #3): `kind: "compaction"` records discriminate on
+    // `status` (running/completed/failed); `summary` is the retained
+    // summary text (completed only). The message's own `id` serves as the
+    // replayed compaction's `compactionId`.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub error: Option<StructuredError>,
 }
 
 /// One user-message attachment entry (`files[]` on user message records and
@@ -1170,8 +1182,11 @@ pub struct CompactionStarted {
     pub inputID: Option<String>,
 }
 
-/// Payload of a `session.compaction.ended` event. Wire-unknown (only
-/// started/failed captured); all fields tolerant.
+/// Payload of a `session.compaction.ended` event. Wire shape per the
+/// 2.0.21/2.4.6 server schemas: `{sessionID, reason, model?, text, recent?,
+/// cost?, tokens?}` — `text` is the retained, user-displayable summary (empty
+/// for native provider compaction). Only `text` is decoded; the rest is
+/// tolerated and ignored.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionEnded {
     pub sessionID: String,
@@ -1179,6 +1194,21 @@ pub struct CompactionEnded {
     pub reason: Option<String>,
     #[serde(default)]
     pub inputID: Option<String>,
+    /// The retained summary (issue #3 — feeds the ACP `compaction_update`
+    /// `summary` field when the client advertised `session.compaction`).
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+/// Payload of the ephemeral `session.compaction.delta` event
+/// (`{sessionID, text}`): one streamed fragment of the summary being
+/// generated. Present in both the 2.0.21 and 2.4.6 schemas; never decoded
+/// before issue #3.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompactionDelta {
+    pub sessionID: String,
+    #[serde(default)]
+    pub text: String,
 }
 
 /// Payload of a `session.compaction.failed` event (wire-captured in
@@ -1344,6 +1374,7 @@ pub struct SessionModelSelected {
 /// reply and is deliberately ignored by the mapping layer.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
+    StreamDisconnected,
     // turn lifecycle
     ExecutionStarted(SessionRef),
     ExecutionSucceeded(SessionRef),
@@ -1388,8 +1419,11 @@ pub enum SessionEvent {
     RetryScheduled(RetryScheduled),
     /// `session.compaction.started` — compaction of the session began.
     CompactionStarted(CompactionStarted),
-    /// `session.compaction.ended` — compaction finished (payload shape
-    /// unobserved on the wire; tolerant decode).
+    /// `session.compaction.delta` — a streamed fragment of the summary the
+    /// compaction is generating (ephemeral; never persisted).
+    CompactionDelta(CompactionDelta),
+    /// `session.compaction.ended` — compaction finished; carries the
+    /// retained summary text.
     CompactionEnded(CompactionEnded),
     /// `session.compaction.failed` — compaction could not run.
     CompactionFailed(CompactionFailed),
@@ -1500,6 +1534,7 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
         "session.step.failed" => parse(kind, data).map(SessionEvent::StepFailed),
         "session.retry.scheduled" => parse(kind, data).map(SessionEvent::RetryScheduled),
         "session.compaction.started" => parse(kind, data).map(SessionEvent::CompactionStarted),
+        "session.compaction.delta" => parse(kind, data).map(SessionEvent::CompactionDelta),
         "session.compaction.ended" => parse(kind, data).map(SessionEvent::CompactionEnded),
         "session.compaction.failed" => parse(kind, data).map(SessionEvent::CompactionFailed),
         "model.updated" => parse(kind, data).map(SessionEvent::ModelUpdated),
@@ -1970,6 +2005,101 @@ mod tests {
             raw.contains("session.execution.succeeded"),
             "compact run ends the turn"
         );
+    }
+
+    /// Issue #3: `session.compaction.delta` (streamed summary fragment) and
+    /// the ended event's retained `text` decode per the 2.0.21/2.4.6 server
+    /// schemas (`ended`: `{sessionID, reason, model?, text, recent?, …}`).
+    #[test]
+    fn decode_compaction_delta_and_ended_text() {
+        let delta: SessionEvent = decode_event(
+            "session.compaction.delta",
+            &serde_json::json!({
+                "sessionID": "ses_x",
+                "text": "## Objective\n- ship it"
+            }),
+        )
+        .expect("delta decodes");
+        let SessionEvent::CompactionDelta(d) = delta else {
+            panic!("wrong variant");
+        };
+        assert_eq!(d.sessionID, "ses_x");
+        assert!(d.text.contains("## Objective"));
+
+        let ended: SessionEvent = decode_event(
+            "session.compaction.ended",
+            &serde_json::json!({
+                "sessionID": "ses_x",
+                "reason": "manual",
+                "text": "## Objective\n- ship it",
+                "recent": "kept verbatim",
+                "cost": 0.01,
+                "tokens": {"input": 10, "output": 5}
+            }),
+        )
+        .expect("ended decodes");
+        let SessionEvent::CompactionEnded(e) = ended else {
+            panic!("wrong variant");
+        };
+        assert_eq!(e.text.as_deref(), Some("## Objective\n- ship it"));
+
+        // Tolerant: an ended frame without the optional lanes (native
+        // provider compaction carries empty text) still decodes.
+        let bare: SessionEvent = decode_event(
+            "session.compaction.ended",
+            &serde_json::json!({ "sessionID": "ses_x", "text": "" }),
+        )
+        .expect("bare ended decodes");
+        let SessionEvent::CompactionEnded(e) = bare else {
+            panic!("wrong variant");
+        };
+        assert_eq!(e.text.as_deref(), Some(""));
+    }
+
+    /// Issue #3: `kind: "compaction"` message records decode with their
+    /// `status` / `summary` / `error` lanes (the replay source).
+    #[test]
+    fn decode_compaction_message_records() {
+        let completed: MessageRecord = serde_json::from_value(serde_json::json!({
+            "type": "compaction",
+            "id": "msg_cmp_1",
+            "status": "completed",
+            "reason": "manual",
+            "summary": "## Objective\n- ship it",
+            "recent": ""
+        }))
+        .expect("completed record decodes");
+        assert_eq!(completed.status.as_deref(), Some("completed"));
+        assert_eq!(completed.id, "msg_cmp_1");
+        assert_eq!(
+            completed.summary.as_deref(),
+            Some("## Objective\n- ship it")
+        );
+
+        let failed: MessageRecord = serde_json::from_value(serde_json::json!({
+            "type": "compaction",
+            "id": "msg_cmp_2",
+            "status": "failed",
+            "reason": "auto",
+            "error": {"type": "compaction.unavailable", "message": "Nothing to compact yet"}
+        }))
+        .expect("failed record decodes");
+        assert_eq!(
+            failed.error.as_ref().and_then(|e| e.message.as_deref()),
+            Some("Nothing to compact yet")
+        );
+
+        // Non-compaction records keep their tolerant shape (the new lanes
+        // stay None).
+        let user: MessageRecord = serde_json::from_value(serde_json::json!({
+            "type": "user",
+            "id": "msg_u",
+            "text": "hi"
+        }))
+        .expect("user record decodes");
+        assert_eq!(user.status, None);
+        assert_eq!(user.summary, None);
+        assert!(user.error.is_none());
     }
 
     /// The persisted tool part must expose the diff-fix data source.

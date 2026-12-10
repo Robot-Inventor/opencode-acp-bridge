@@ -199,11 +199,17 @@ pub(crate) async fn event_stream_with(
                         }
                         Some(Err(e)) => {
                             warn!(error = %e, "event stream error, reconnecting");
-                            (State::Connect { attempt: 1 }, None)
+                            (
+                                State::Connect { attempt: 1 },
+                                Some(SessionEvent::StreamDisconnected),
+                            )
                         }
                         None => {
                             warn!("event stream closed, reconnecting");
-                            (State::Connect { attempt: 1 }, None)
+                            (
+                                State::Connect { attempt: 1 },
+                                Some(SessionEvent::StreamDisconnected),
+                            )
                         }
                     },
                 };
@@ -225,6 +231,7 @@ mod tests {
 
     fn event_kind(ev: &SessionEvent) -> &'static str {
         match ev {
+            StreamDisconnected => "stream.disconnected",
             ExecutionStarted(_) => "session.execution.started",
             ExecutionSucceeded(_) => "session.execution.succeeded",
             ExecutionFailed(_) => "session.execution.failed",
@@ -236,6 +243,7 @@ mod tests {
             StepFailed(_) => "session.step.failed",
             RetryScheduled(_) => "session.retry.scheduled",
             CompactionStarted(_) => "session.compaction.started",
+            CompactionDelta(_) => "session.compaction.delta",
             CompactionEnded(_) => "session.compaction.ended",
             CompactionFailed(_) => "session.compaction.failed",
             ModelUpdated(_) => "model.updated",

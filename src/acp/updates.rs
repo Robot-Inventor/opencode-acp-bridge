@@ -17,10 +17,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, Cost, ErrorStopReason, IdleStateUpdate, IdleStopReason,
-    ImageContent, MessageId, RunningStateUpdate, SessionInfoUpdate, SessionUpdate, StateUpdate,
-    SubagentUpdate, Terminal, TerminalId, TextContent, ToolCall, ToolCallContent, ToolCallLocation,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
+    CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, Cost,
+    ErrorStopReason, IdleStateUpdate, IdleStopReason, ImageContent, MessageId, RunningStateUpdate,
+    SessionInfoUpdate, SessionUpdate, StateUpdate, SubagentUpdate, Terminal, TerminalId,
+    TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use tokio::sync::oneshot;
 
@@ -93,6 +94,15 @@ pub struct MappingState {
     /// `usage.updated` carries CUMULATIVE sessions totals, useless for the
     /// context gauge; `None` until the first step boundary.
     pub last_step_used: Option<u64>,
+    /// Issue #3: whether the client advertised the ACP v1 `session.compaction`
+    /// capability in its initialize request. Gates the NATIVE
+    /// `compaction_update` / `compaction_summary_chunk` updates — without it
+    /// the compaction events keep the legacy `_meta["opencode/compaction"]`
+    /// marker (the official adapter's fallback; ACP forbids the native
+    /// updates to a client that did not advertise). Child sessions always
+    /// keep the marker (official parity — see `to_child_updates`).
+    compaction_supported: bool,
+    pub(super) open_compaction: Arc<Mutex<Option<String>>>,
 }
 
 /// Release 0.8.5: one shell tool call's terminal streaming state, shared
@@ -231,6 +241,58 @@ impl MappingState {
     pub fn with_shell_terminal(mut self, shell_terminal: bool) -> Self {
         self.shell_terminal = shell_terminal;
         self
+    }
+
+    /// Builder: issue #3 — the client advertised `session.compaction`
+    /// (native compaction updates allowed; see [`MappingState`]).
+    pub fn with_compaction(mut self, compaction_supported: bool) -> Self {
+        self.compaction_supported = compaction_supported;
+        self
+    }
+
+    /// Issue #3: the compaction id to keep reporting this cycle — the open
+    /// id when one exists (started already seen), a freshly generated one
+    /// otherwise (delta/terminal first, e.g. a listener that attached
+    /// mid-compaction). The id stays open until the terminal event takes it.
+    fn open_compaction_id(&self, wire_id: Option<&String>) -> String {
+        let mut open = self.open_compaction.lock().expect("compaction lock");
+        open.get_or_insert_with(|| wire_id.cloned().unwrap_or_else(Self::new_compaction_id))
+            .clone()
+    }
+
+    /// Issue #3: consume the open compaction id (the terminal event closes
+    /// the cycle so the next started generates a fresh id); generate one
+    /// when the started event was never seen.
+    pub(super) fn has_open_compaction(&self) -> bool {
+        self.open_compaction
+            .lock()
+            .expect("compaction lock")
+            .is_some()
+    }
+
+    fn take_compaction_id(&self, wire_id: Option<&String>) -> (String, bool) {
+        let open = self.open_compaction.lock().expect("compaction lock").take();
+        let had_progress = open.is_some();
+        let id = open
+            .or_else(|| wire_id.cloned())
+            .unwrap_or_else(Self::new_compaction_id);
+        (id, had_progress)
+    }
+
+    fn new_compaction_id() -> String {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!("cmp-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(super) fn settle_compaction(&mut self, status: CompactionStatus) -> Option<SessionUpdate> {
+        let id = self
+            .open_compaction
+            .lock()
+            .expect("compaction lock")
+            .take()?;
+        Some(SessionUpdate::CompactionUpdate(
+            CompactionUpdate::new(id, status).summary(Vec::new()),
+        ))
     }
 
     /// The parsed input of a tool call, if seen this turn (`tool.input.ended`
@@ -420,49 +482,85 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             })
         }
         dto::SessionEvent::CompactionStarted(c) => {
-            let mut obj = serde_json::Map::new();
-            obj.insert("status".into(), "started".into());
-            if let Some(input) = &c.inputID {
-                obj.insert("messageId".into(), input.clone().into());
+            // Issue #3: capability-advertised clients get the native
+            // `compaction_update` (spec: the updates MUST NOT go to a client
+            // that did not advertise `session.compaction`); others keep the
+            // legacy marker.
+            if state.compaction_supported {
+                let id = state.open_compaction_id(c.inputID.as_ref());
+                vec![SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                    id,
+                    CompactionStatus::InProgress,
+                ))]
+            } else {
+                vec![compaction_marker(
+                    "started",
+                    c.inputID.as_ref(),
+                    c.reason.as_ref(),
+                    None,
+                )]
             }
-            if let Some(reason) = &c.reason {
-                obj.insert("reason".into(), reason.clone().into());
+        }
+        dto::SessionEvent::CompactionDelta(d) => {
+            // Issue #3: streamed summary fragments → `compaction_summary_chunk`
+            // (native only; the marker vocabulary has no chunk analog, so
+            // non-advertised clients drop them). A delta without a seen
+            // `started` (listener attached mid-compaction) mints the id.
+            if state.compaction_supported && !d.text.is_empty() {
+                let id = state.open_compaction_id(None);
+                vec![SessionUpdate::CompactionSummaryChunk(
+                    CompactionSummaryChunk::new(
+                        id,
+                        ContentBlock::Text(TextContent::new(d.text.clone())),
+                    ),
+                )]
+            } else {
+                vec![]
             }
-            vec![info_update_with_meta(
-                "opencode/compaction",
-                &serde_json::Value::Object(obj),
-            )]
         }
         dto::SessionEvent::CompactionEnded(c) => {
-            let mut obj = serde_json::Map::new();
-            obj.insert("status".into(), "ended".into());
-            if let Some(input) = &c.inputID {
-                obj.insert("messageId".into(), input.clone().into());
+            if state.compaction_supported {
+                let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
+                let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
+                // The summary REPLACES any chunked content (authoritative
+                // patch semantics); native provider compaction carries no
+                // user-displayable text, and the spec says to omit the field
+                // then.
+                if let Some(text) = c.text.as_deref().filter(|t| !t.is_empty()) {
+                    update = update
+                        .summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
+                } else if had_progress {
+                    update = update.summary(Vec::new());
+                }
+                vec![SessionUpdate::CompactionUpdate(update)]
+            } else {
+                vec![compaction_marker(
+                    "ended",
+                    c.inputID.as_ref(),
+                    c.reason.as_ref(),
+                    None,
+                )]
             }
-            if let Some(reason) = &c.reason {
-                obj.insert("reason".into(), reason.clone().into());
-            }
-            vec![info_update_with_meta(
-                "opencode/compaction",
-                &serde_json::Value::Object(obj),
-            )]
         }
         dto::SessionEvent::CompactionFailed(c) => {
-            let mut obj = serde_json::Map::new();
-            obj.insert("status".into(), "failed".into());
-            if let Some(input) = &c.inputID {
-                obj.insert("messageId".into(), input.clone().into());
+            if state.compaction_supported {
+                let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
+                let mut update = CompactionUpdate::new(id, CompactionStatus::Failed);
+                if had_progress {
+                    update = update.summary(Vec::new());
+                }
+                if let Some(message) = c.error.as_ref().and_then(|e| e.message.as_deref()) {
+                    update = update.error(message.to_string());
+                }
+                vec![SessionUpdate::CompactionUpdate(update)]
+            } else {
+                vec![compaction_marker(
+                    "failed",
+                    c.inputID.as_ref(),
+                    c.reason.as_ref(),
+                    c.error.as_ref(),
+                )]
             }
-            if let Some(reason) = &c.reason {
-                obj.insert("reason".into(), reason.clone().into());
-            }
-            if let Some(err) = &c.error {
-                obj.insert("error".into(), error_value(err));
-            }
-            vec![info_update_with_meta(
-                "opencode/compaction",
-                &serde_json::Value::Object(obj),
-            )]
         }
 
         // ---------- steps ----------
@@ -1347,6 +1445,40 @@ pub fn to_child_updates(
             }
             (updates, card)
         }
+        dto::SessionEvent::CompactionStarted(c) => {
+            // Issue #3: child sessions keep the legacy marker even for
+            // capability-advertised clients (official parity).
+            (
+                vec![compaction_marker(
+                    "started",
+                    c.inputID.as_ref(),
+                    c.reason.as_ref(),
+                    None,
+                )],
+                None,
+            )
+        }
+        dto::SessionEvent::CompactionEnded(c) => (
+            vec![compaction_marker(
+                "ended",
+                c.inputID.as_ref(),
+                c.reason.as_ref(),
+                None,
+            )],
+            None,
+        ),
+        dto::SessionEvent::CompactionFailed(c) => (
+            vec![compaction_marker(
+                "failed",
+                c.inputID.as_ref(),
+                c.reason.as_ref(),
+                c.error.as_ref(),
+            )],
+            None,
+        ),
+        // Summary chunks have no marker analog; child compaction progress
+        // is simply not surfaced.
+        dto::SessionEvent::CompactionDelta(_) => (vec![], None),
         other => (to_updates(other, state), None),
     }
 }
@@ -1809,6 +1941,26 @@ fn info_update_with_meta(key: &str, value: &serde_json::Value) -> SessionUpdate 
     SessionUpdate::SessionInfoUpdate(update)
 }
 
+pub(super) fn compaction_marker(
+    status: &str,
+    input_id: Option<&String>,
+    reason: Option<&String>,
+    error: Option<&dto::StructuredError>,
+) -> SessionUpdate {
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".into(), status.into());
+    if let Some(input) = input_id {
+        obj.insert("messageId".into(), input.clone().into());
+    }
+    if let Some(reason) = reason {
+        obj.insert("reason".into(), reason.clone().into());
+    }
+    if let Some(err) = error {
+        obj.insert("error".into(), error_value(err));
+    }
+    info_update_with_meta("opencode/compaction", &serde_json::Value::Object(obj))
+}
+
 /// StructuredError → JSON object (for `_meta` error fields).
 fn error_value(err: &dto::StructuredError) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
@@ -1892,6 +2044,7 @@ pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
 /// or `None` for events without one (`SessionCreated`).
 pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
     match event {
+        dto::SessionEvent::StreamDisconnected => None,
         dto::SessionEvent::ExecutionStarted(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionSucceeded(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionInterrupted(r) => Some(&r.sessionID),
@@ -1917,6 +2070,7 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         dto::SessionEvent::StepFailed(s) => Some(&s.session.sessionID),
         dto::SessionEvent::RetryScheduled(r) => Some(&r.sessionID),
         dto::SessionEvent::CompactionStarted(c) => Some(&c.sessionID),
+        dto::SessionEvent::CompactionDelta(c) => Some(&c.sessionID),
         dto::SessionEvent::CompactionEnded(c) => Some(&c.sessionID),
         dto::SessionEvent::CompactionFailed(c) => Some(&c.sessionID),
         dto::SessionEvent::ModelUpdated(_) | dto::SessionEvent::ProviderUpdated(_) => None,
@@ -3989,6 +4143,7 @@ mod tests {
             sessionID: "ses_x".into(),
             reason: None,
             inputID: None,
+            text: None,
         });
         let updates = to_updates(&ended, &mut state);
         let acp::SessionUpdate::SessionInfoUpdate(info) = &updates[0] else {
@@ -4001,6 +4156,186 @@ mod tests {
                 .and_then(|v| v.get("status")),
             Some(&serde_json::json!("ended"))
         );
+    }
+
+    /// Issue #3: with `session.compaction` advertised, the compaction events
+    /// map to the NATIVE updates — started → `compaction_update`
+    /// (in_progress), delta → `compaction_summary_chunk`, ended → completed
+    /// with the summary (the authoritative replacement), failed → failed
+    /// with the error message — all sharing ONE compaction id per cycle,
+    /// never reused across cycles.
+    #[test]
+    fn advertised_client_gets_native_compaction_updates() {
+        let mut state = MappingState::new().with_compaction(true);
+        let compaction_id = |u: &acp::SessionUpdate| -> String {
+            match u {
+                acp::SessionUpdate::CompactionUpdate(c) => c.compaction_id.0.to_string(),
+                acp::SessionUpdate::CompactionSummaryChunk(c) => c.compaction_id.0.to_string(),
+                other => panic!("expected a compaction update, got {other:?}"),
+            }
+        };
+
+        let started = dto::SessionEvent::CompactionStarted(dto::CompactionStarted {
+            sessionID: "ses_x".into(),
+            reason: Some("manual".into()),
+            recent: Some("".into()),
+            inputID: Some("msg_inbox_1".into()),
+        });
+        let updates = to_updates(&started, &mut state);
+        assert!(matches!(
+            &updates[0],
+            acp::SessionUpdate::CompactionUpdate(c)
+                if c.status == acp::CompactionStatus::InProgress
+        ));
+        let id = compaction_id(&updates[0]);
+
+        // Summary fragments append to the same entity.
+        let delta = dto::SessionEvent::CompactionDelta(dto::CompactionDelta {
+            sessionID: "ses_x".into(),
+            text: "## Objective\n".into(),
+        });
+        let updates = to_updates(&delta, &mut state);
+        let acp::SessionUpdate::CompactionSummaryChunk(chunk) = &updates[0] else {
+            panic!("expected compaction_summary_chunk");
+        };
+        assert_eq!(chunk.compaction_id.0.to_string(), id);
+        assert!(matches!(&chunk.content, acp::ContentBlock::Text(t) if t.text == "## Objective\n"));
+
+        // The terminal completed update carries the full summary on the
+        // same id (patch semantics: authoritative replacement).
+        let ended = dto::SessionEvent::CompactionEnded(dto::CompactionEnded {
+            sessionID: "ses_x".into(),
+            reason: Some("manual".into()),
+            inputID: None,
+            text: Some("## Objective\n- ship it".into()),
+        });
+        let updates = to_updates(&ended, &mut state);
+        let acp::SessionUpdate::CompactionUpdate(c) = &updates[0] else {
+            panic!("expected compaction_update");
+        };
+        assert_eq!(c.status, acp::CompactionStatus::Completed);
+        assert_eq!(c.compaction_id.0.to_string(), id);
+        let summary = c.summary.value().expect("summary present");
+        assert!(
+            matches!(&summary[0], acp::ContentBlock::Text(t) if t.text == "## Objective\n- ship it")
+        );
+
+        // A failure without a seen started (auto compaction) still maps,
+        // carrying the provider's message.
+        let failed = dto::SessionEvent::CompactionFailed(dto::CompactionFailed {
+            sessionID: "ses_x".into(),
+            reason: Some("auto".into()),
+            inputID: None,
+            error: Some(dto::StructuredError {
+                kind: Some("compaction.unavailable".into()),
+                message: Some("Nothing to compact yet".into()),
+            }),
+        });
+        let updates = to_updates(&failed, &mut state);
+        let acp::SessionUpdate::CompactionUpdate(c) = &updates[0] else {
+            panic!("expected compaction_update");
+        };
+        assert_eq!(c.status, acp::CompactionStatus::Failed);
+        assert_ne!(c.compaction_id.0.as_ref(), id);
+        assert_eq!(
+            c.error.value().map(String::as_str),
+            Some("Nothing to compact yet")
+        );
+    }
+
+    /// Issue #3: the empty ended text (native provider compaction) omits
+    /// the summary field instead of sending an empty replacement, and the
+    /// delta lane is dropped entirely for non-advertised clients.
+    #[test]
+    fn native_compaction_omits_empty_summary_and_drops_unadvertised_delta() {
+        let mut state = MappingState::new().with_compaction(true);
+        let ended = dto::SessionEvent::CompactionEnded(dto::CompactionEnded {
+            sessionID: "ses_x".into(),
+            reason: None,
+            inputID: None,
+            text: Some(String::new()),
+        });
+        let updates = to_updates(&ended, &mut state);
+        let acp::SessionUpdate::CompactionUpdate(c) = &updates[0] else {
+            panic!("expected compaction_update");
+        };
+        assert!(c.summary.is_undefined());
+
+        let mut fallback = MappingState::new();
+        let delta = dto::SessionEvent::CompactionDelta(dto::CompactionDelta {
+            sessionID: "ses_x".into(),
+            text: "fragment".into(),
+        });
+        assert!(to_updates(&delta, &mut fallback).is_empty());
+    }
+
+    /// Issue #3: child sessions keep the legacy marker even for advertised
+    /// clients (official parity), and child summary chunks surface nothing.
+    #[test]
+    fn interrupted_compaction_clears_partial_summary_and_closes_once() {
+        let mut state = MappingState::new().with_compaction(true);
+        let delta = dto::SessionEvent::CompactionDelta(dto::CompactionDelta {
+            sessionID: "ses_x".into(),
+            text: "partial".into(),
+        });
+        let updates = to_updates(&delta, &mut state);
+        let SessionUpdate::CompactionSummaryChunk(chunk) = &updates[0] else {
+            panic!("expected a summary chunk");
+        };
+        let late_start = dto::SessionEvent::CompactionStarted(dto::CompactionStarted {
+            sessionID: "ses_x".into(),
+            reason: Some("manual".into()),
+            recent: None,
+            inputID: Some("msg_manual".into()),
+        });
+        let start_updates = to_updates(&late_start, &mut state);
+        assert!(matches!(
+            &start_updates[0],
+            SessionUpdate::CompactionUpdate(update) if update.compaction_id == chunk.compaction_id
+        ));
+        let Some(SessionUpdate::CompactionUpdate(update)) =
+            state.settle_compaction(CompactionStatus::Cancelled)
+        else {
+            panic!("expected a terminal compaction update");
+        };
+        assert_eq!(update.compaction_id, chunk.compaction_id);
+        assert_eq!(update.status, CompactionStatus::Cancelled);
+        assert!(update.summary.value().is_some_and(Vec::is_empty));
+        assert!(
+            state
+                .settle_compaction(CompactionStatus::Cancelled)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn child_compactions_keep_the_marker() {
+        let mut state = MappingState::new().with_compaction(true);
+        let mut track = child_track("ses_child", "Explore");
+        let started = dto::SessionEvent::CompactionStarted(dto::CompactionStarted {
+            sessionID: "ses_child".into(),
+            reason: Some("manual".into()),
+            recent: Some(String::new()),
+            inputID: Some("msg_inbox_child".into()),
+        });
+        let (updates, _) = to_child_updates(&started, &mut state, &mut track);
+        let acp::SessionUpdate::SessionInfoUpdate(info) = &updates[0] else {
+            panic!("expected the marker session_info_update");
+        };
+        let obj = info
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("opencode/compaction"))
+            .and_then(|v| v.as_object())
+            .expect("compaction marker");
+        assert_eq!(obj.get("status"), Some(&serde_json::json!("started")));
+
+        let delta = dto::SessionEvent::CompactionDelta(dto::CompactionDelta {
+            sessionID: "ses_child".into(),
+            text: "fragment".into(),
+        });
+        let (updates, _) = to_child_updates(&delta, &mut state, &mut track);
+        assert!(updates.is_empty());
     }
 
     // ================== Release 0.6.0: native subagent sessions ==================
@@ -4198,6 +4533,10 @@ mod tests {
             cost: None,
             tokens: None,
             time: None,
+            status: None,
+            summary: None,
+            reason: None,
+            error: None,
         };
         // 1 user + 2 assistants (one with 2 tool parts) = 1 + 2 + 2 = 5.
         let records = vec![

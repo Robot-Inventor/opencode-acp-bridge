@@ -282,7 +282,21 @@ The notes above describe the 2.0.21 binary we run; tag v2.0.22
   `_meta["opencode/compaction"] {status,messageId,reason,error?}`;
   `session.retry.scheduled` → `_meta["opencode/retry"]
   {attempt,nextRetryAt,error}` (cleared on next step.started; pending retry
-  folds into PromptResponse `_meta`).
+  folds into PromptResponse `_meta`). Issue #3: a client advertising
+  `session.compaction` instead gets the NATIVE updates —
+  `compaction_update` (started→in_progress, ended→completed with the ended
+  event's `text` as the `summary` replacement, failed→failed with
+  `error.message`), `compaction.delta`→`compaction_summary_chunk` (same id,
+  using the inbox ID when available), replay of `type:"compaction"` records
+  (completed/failed only, `compactionId` = the record id) for advertised
+  clients / markers for the rest; child sessions always keep the marker
+  (official parity).
+
+On the live server, a manual compaction with `openai/gpt-6.2-sol` emitted
+`session.compaction.started` with `inputID`, `session.compaction.delta` with
+`text` fragments, and `session.compaction.ended` with the full `text` and no
+`inputID`. The completed message record used the original `inputID` as its
+`id`, and its `summary` matched the ended event's `text`.
 - **Cancel drain**: cancel → interrupt → forward wind-down ≤5 s → fail every
   still-open tool with error "Cancelled" (abandonTools). `session/close`
   interrupts even an idle session. Permission/form replies are
