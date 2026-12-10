@@ -3707,7 +3707,8 @@ impl AgentService {
             .unwrap_or_default();
         // kind + locations (official `permissionLocations`): preview paths
         // deduped → `tool_locations` → resources minus "*".
-        let name = state.tool_name(&tool_call_id).unwrap_or(&asked.action);
+        let tool_name = state.tool_name(&tool_call_id);
+        let name = tool_name.unwrap_or(&asked.action);
         let input_value = serde_json::Value::Object(input.clone());
         let locations: Vec<acp::ToolCallLocation> = {
             let preview_paths: Vec<String> = previews
@@ -3745,6 +3746,9 @@ impl AgentService {
             .kind(updates::tool_kind(name))
             .raw_input(serde_json::Value::Object(input.clone()))
             .locations(locations);
+        if let Some(name) = tool_name {
+            fields = fields.name(name);
+        }
         if !previews.is_empty() {
             fields = fields.content(Some(previews));
         }

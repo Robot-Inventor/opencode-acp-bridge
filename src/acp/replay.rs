@@ -265,6 +265,9 @@ fn tool_part(
         _ => name.to_string(),
     };
     let mut call = ToolCall::new(id.to_string(), title_for_call);
+    if !name.is_empty() {
+        call = call.name(name);
+    }
     let raw_input = match state {
         ToolState::Streaming { input } => Some(serde_json::Value::String(input.clone())),
         other => other.input().cloned(),

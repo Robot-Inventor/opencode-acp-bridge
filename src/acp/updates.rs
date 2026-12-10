@@ -368,9 +368,15 @@ impl MappingState {
         if !self.introduced_tools.insert(id.to_string()) {
             return None;
         }
+        if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
+            self.open_tool(id);
+        }
         let mut call = ToolCall::new(id.to_string(), title)
             .kind(kind)
             .status(status);
+        if let Some(name) = self.tool_name(id) {
+            call = call.name(name);
+        }
         if let Some(input) = raw_input {
             call = call.raw_input(input);
         }
@@ -1586,7 +1592,20 @@ fn to_tool_updates(
             // ACP convention (mirrors the TS bridge): while input streams, the
             // call is advertised as `pending` with the tool name as title.
             let id = t.base.id.clone();
-            state.tool_titles.insert(id.clone(), t.name.clone());
+            let learned_name = !state.tool_titles.contains_key(&id) && !t.name.is_empty();
+            if learned_name {
+                state.tool_titles.insert(id.clone(), t.name.clone());
+            }
+            if state.is_introduced(&id) {
+                return if learned_name {
+                    vec![tool_update(
+                        &id,
+                        ToolCallUpdateFields::new().name(t.name.clone()),
+                    )]
+                } else {
+                    Vec::new()
+                };
+            }
             state.open_tool(id.clone());
             // Release 0.7.1: a subagent-SPAWNER call's declaration is DEFERRED
             // to `tool.input.ended` — its card title is the dispatch
@@ -3477,6 +3496,36 @@ mod tests {
         assert_eq!(u.tool_call_id.0.as_ref(), "call_c");
         assert_eq!(u.fields.status, Some(acp::ToolCallStatus::Failed));
         assert_eq!(u.fields.title, Some("Cancelled".into()));
+    }
+
+    #[test]
+    fn late_tool_name_is_sent_once_without_resetting_the_call() {
+        let mut state = MappingState::new();
+        let base = tool_ref("ses_x", "msg_x", "call_x");
+        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
+            base: base.clone(),
+            input: serde_json::json!({"command": "echo hi"}),
+            executed: None,
+        });
+        let updates = to_updates(&called, &mut state);
+        let SessionUpdate::ToolCall(call) = &updates[0] else {
+            panic!("expected a tool call declaration")
+        };
+        assert_eq!(call.name, None);
+        assert_eq!(state.abandon_open_tools().len(), 1);
+
+        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+            base,
+            name: "bash".into(),
+        });
+        let updates = to_updates(&started, &mut state);
+        let [SessionUpdate::ToolCallUpdate(update)] = updates.as_slice() else {
+            panic!("expected one tool call update")
+        };
+        assert_eq!(update.fields.name.as_deref(), Some("bash"));
+        assert_eq!(update.fields.title, None);
+        assert_eq!(update.fields.status, None);
+        assert!(to_updates(&started, &mut state).is_empty());
     }
 
     // ================ Release 0.3.2: declare-before-update ================
