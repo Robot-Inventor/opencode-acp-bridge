@@ -320,6 +320,18 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         Box::pin(async { Err(anyhow::anyhow!("get_session not available on this backend")) })
     }
 
+    fn set_session_title(
+        &self,
+        _session_id: &str,
+        _title: &str,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        Box::pin(async {
+            Err(anyhow::anyhow!(
+                "set_session_title not available on this backend"
+            ))
+        })
+    }
+
     /// Release 0.6.0: the child (subagent) sessions of a parent session
     /// (`GET /api/session?parentID=<id>` — verified against the live 2.0.21
     /// server). Used at `session/load` replay time to discover the children
@@ -869,6 +881,15 @@ impl AgentService {
                 },
                 on_receive_request!(),
             )
+            .on_receive_request(
+                {
+                    let svc = Arc::clone(&self);
+                    async move |req: acp::SetSessionTitleRequest, responder, _cx| {
+                        svc.set_session_title(req, responder).await
+                    }
+                },
+                on_receive_request!(),
+            )
             // ---------- resumeSession ----------
             .on_receive_request(
                 {
@@ -1042,6 +1063,7 @@ impl AgentService {
             .session_capabilities(
                 acp::SessionCapabilities::new()
                     .list(acp::SessionListCapabilities::new())
+                    .title(acp::SessionTitleCapabilities::new())
                     .delete(acp::SessionDeleteCapabilities::new())
                     .resume(acp::SessionResumeCapabilities::new())
                     // Release 0.4.0: close (bridge-local cleanup — see the
@@ -1257,6 +1279,41 @@ impl AgentService {
             .collect();
         tracing::info!(sessions = mapped.len(), ?next, "ACP session/list");
         responder.respond(acp::ListSessionsResponse::new(mapped).next_cursor(next))
+    }
+
+    async fn set_session_title(
+        &self,
+        req: acp::SetSessionTitleRequest,
+        responder: Responder<acp::SetSessionTitleResponse>,
+    ) -> Result<(), AcpError> {
+        if req.title.is_empty() {
+            return responder.respond_with_error(AcpError::invalid_params().data(
+                serde_json::json!({
+                    "message": "Title must not be empty"
+                }),
+            ));
+        }
+
+        match self
+            .backend
+            .set_session_title(&req.session_id.0, &req.title)
+            .await
+        {
+            Ok(()) => responder.respond(acp::SetSessionTitleResponse::new(req.title)),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<crate::opencode::api::ApiError>(),
+                    Some(crate::opencode::api::ApiError::Http { status: 404, .. })
+                ) =>
+            {
+                responder.respond_with_error(acp::Error::session_not_found(req.session_id).into())
+            }
+            Err(e) => {
+                tracing::error!(error = %e, session = %req.session_id, "backend set_session_title failed");
+                responder
+                    .respond_with_internal_error(format!("opencode session rename failed: {e}"))
+            }
+        }
     }
 
     /// Wave 6b: the raw agent catalog for a session's directory (the ACP

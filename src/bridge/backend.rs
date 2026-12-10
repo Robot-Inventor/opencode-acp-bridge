@@ -481,6 +481,20 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
+    fn set_session_title(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let session_id = session_id.to_string();
+        let title = title.to_string();
+        Box::pin(self.call(move |client| {
+            let session_id = session_id.clone();
+            let title = title.clone();
+            async move { Ok(client.patch_session(&session_id, Some(&title)).await?) }
+        }))
+    }
+
     fn fork_session(
         &self,
         session_id: &str,
