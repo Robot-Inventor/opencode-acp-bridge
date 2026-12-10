@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, Cost,
     ErrorStopReason, IdleStateUpdate, IdleStopReason, ImageContent, MessageId, RunningStateUpdate,
-    SessionInfoUpdate, SessionUpdate, StateUpdate, SubagentUpdate, Terminal, TerminalId,
-    TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    SessionInfoUpdate, SessionReference, SessionUpdate, StateUpdate, SubagentUpdate, Terminal,
+    TerminalId, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use tokio::sync::oneshot;
@@ -481,6 +481,10 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
 
 pub const SUBAGENT_META_KEY: &str = "subagent_session_info";
 
+pub fn subagent_reference(child_id: &str) -> ToolCallContent {
+    ToolCallContent::Session(SessionReference::new(child_id.to_string()))
+}
+
 pub fn is_spawner_name(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "task" | "subagent")
 }
@@ -726,12 +730,25 @@ impl ChildTrack {
 
 #[derive(Debug, Default)]
 pub struct SubagentTracker {
+    replayed_links: HashMap<String, String>,
     unpaired_calls: VecDeque<String>,
     children: HashMap<String, ChildTrack>,
     call_to_child: HashMap<String, String>,
 }
 
 impl SubagentTracker {
+    pub fn with_replayed_links(links: impl Iterator<Item = (String, String)>) -> Self {
+        Self {
+            replayed_links: links.collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn linked_child(&self, call_id: &str) -> Option<&str> {
+        self.call_child(call_id)
+            .or_else(|| self.replayed_links.get(call_id).map(String::as_str))
+    }
+
     pub fn note_spawner_call(&mut self, call_id: &str) {
         if self.call_to_child.contains_key(call_id)
             || self.unpaired_calls.iter().any(|c| c == call_id)
@@ -870,6 +887,7 @@ impl SubagentTracker {
 #[derive(Debug, Default)]
 pub struct TrackerOutcome {
     pub announce: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
+    pub reference_only: Option<(String, String)>,
     pub complete: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
     pub settle: Option<Settle>,
     pub hold_terminal: Option<String>,
@@ -1072,6 +1090,7 @@ fn pair_announce(
             }
         }
         None => TrackerOutcome {
+            reference_only: Some((child.to_string(), call_id.to_string())),
             settle,
             ..TrackerOutcome::default()
         },

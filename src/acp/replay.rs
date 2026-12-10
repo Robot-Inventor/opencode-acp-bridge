@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
 use crate::acp::agent::basename_of;
 use crate::dto::{AttachmentFile, MessageRecord, Part, ToolState};
 
-use super::updates::{compaction_marker, single_diff_location, tool_result_blocks};
+use super::updates::{compaction_marker, single_diff_location, subagent_reference, tool_result_blocks};
 
 /// Release 0.6.0: a child (subagent) session matched to ONE replayed
 /// spawner tool call of the parent — the replay attaches
@@ -28,6 +28,7 @@ pub struct ReplayChildMeta {
     pub call_id: String,
     pub session_id: String,
     pub entries: usize,
+    pub include_session_reference: bool,
 }
 
 pub fn replay_updates(
@@ -248,6 +249,9 @@ fn tool_part(
     }
     if let Some(child) = child {
         call = call.meta(subagent_meta_of(child));
+        if child.include_session_reference {
+            call.content.push(subagent_reference(&child.session_id));
+        }
     }
     out.push(SessionUpdate::ToolCall(call));
 
@@ -354,9 +358,15 @@ fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdat
 
 fn tool_update_meta(
     tool_call_id: &str,
-    fields: ToolCallUpdateFields,
+    mut fields: ToolCallUpdateFields,
     child: Option<&ReplayChildMeta>,
 ) -> SessionUpdate {
+    if let Some(child) = child
+        && child.include_session_reference
+        && let Some(content) = &mut fields.content
+    {
+        content.push(subagent_reference(&child.session_id));
+    }
     match child {
         Some(child) => SessionUpdate::ToolCallUpdate(
             ToolCallUpdate::new(tool_call_id.to_string(), fields).meta(subagent_meta_of(child)),
@@ -759,6 +769,7 @@ mod tests {
             call_id: "call_task_1".into(),
             session_id: "ses_child_1".into(),
             entries: 5,
+            include_session_reference: false,
         }];
         let updates = replay_updates(&records, false, false, &children, false, None);
         assert_eq!(updates.len(), 2, "declaration + terminal");
@@ -1103,6 +1114,7 @@ mod tests {
             call_id: "call_other".into(),
             session_id: "ses_child_1".into(),
             entries: 5,
+            include_session_reference: false,
         }];
         let updates = replay_updates(&records, false, false, &wrong, false, None);
         let SessionUpdate::ToolCall(call) = &updates[0] else {

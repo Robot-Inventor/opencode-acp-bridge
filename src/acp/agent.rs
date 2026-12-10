@@ -2068,7 +2068,12 @@ impl AgentService {
                 local_inbox_id: Mutex::new(None),
                 remote_inbox: Mutex::default(),
                 inbox_changed: tokio::sync::Notify::new(),
-                subagents: Mutex::new(updates::SubagentTracker::default()),
+                subagents: Mutex::new(updates::SubagentTracker::with_replayed_links(
+                    child_metas
+                        .into_iter()
+                        .filter(|child| child.include_session_reference)
+                        .map(|child| (child.call_id, child.session_id)),
+                )),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
                 is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
                 open_compaction: Default::default(),
@@ -2910,7 +2915,7 @@ impl AgentService {
                         self.announce_subagent(
                             &child_id,
                             &call_id,
-                            meta,
+                            Some(meta),
                             &mut state,
                             &mut child_states,
                             &entry,
@@ -3205,11 +3210,11 @@ impl AgentService {
                 }
             }
 
-            let tracker_outcome = {
+            let mut tracker_outcome = {
                 let mut tracker = entry.subagents.lock().expect("subagents lock");
                 updates::track_event(&mut tracker, &event, parent_sid)
             };
-            if let Some((child_id, call_id, meta)) = tracker_outcome.announce {
+            if let Some((child_id, call_id, meta)) = self.take_card_link(&mut tracker_outcome) {
                 self.announce_subagent(
                     &child_id,
                     &call_id,
@@ -3391,7 +3396,8 @@ impl AgentService {
                         }
                     }
                     self.collect_step_files(parent_sid, &event, &entry);
-                    for update in updates {
+                    for mut update in updates {
+                        self.preserve_subagent_reference(&entry, &mut update);
                         entry.publish_update(&req.session_id, update, &cx)?;
                     }
                 }
@@ -3426,7 +3432,7 @@ impl AgentService {
         self: &Arc<Self>,
         child_id: &str,
         call_id: &str,
-        meta: serde_json::Map<String, serde_json::Value>,
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
         state: &mut updates::MappingState,
         child_states: &mut HashMap<String, updates::MappingState>,
         entry: &Arc<SessionEntry>,
@@ -3462,7 +3468,11 @@ impl AgentService {
         // Zed creates its subagent thread from this update; the legacy card
         // meta alone renders a card with no thread behind it, so the card
         // cannot be opened.
+        let mut fields = acp::ToolCallUpdateFields::new();
         if self.subagent_supported.load(Ordering::SeqCst) {
+            fields.content = Some(vec![updates::subagent_reference(child_id)]);
+        }
+        if fields.content.is_some() && meta.is_some() {
             let title = entry
                 .subagents
                 .lock()
@@ -3473,9 +3483,8 @@ impl AgentService {
                 updates::subagent_announce(child_id, &title, &entry.cwd, true),
             ))?;
         }
-        let update =
-            acp::ToolCallUpdate::new(call_id.to_string(), acp::ToolCallUpdateFields::new())
-                .meta(meta);
+        let mut update = acp::ToolCallUpdate::new(call_id.to_string(), fields);
+        update.meta = meta;
         tracing::info!(
             session = %req.session_id,
             child = %child_id,
@@ -3498,6 +3507,40 @@ impl AgentService {
                 .await?;
         }
         Ok(())
+    }
+
+    fn preserve_subagent_reference(&self, entry: &SessionEntry, update: &mut acp::SessionUpdate) {
+        if !self.subagent_supported.load(Ordering::SeqCst) {
+            return;
+        }
+        let (call_id, content) = match update {
+            acp::SessionUpdate::ToolCall(call) => (&call.tool_call_id, &mut call.content),
+            acp::SessionUpdate::ToolCallUpdate(update) => {
+                let Some(content) = &mut update.fields.content else {
+                    return;
+                };
+                (&update.tool_call_id, content)
+            }
+            _ => return,
+        };
+        let tracker = entry.subagents.lock().expect("subagents lock");
+        if let Some(child_id) = tracker.linked_child(&call_id.0) {
+            content.push(updates::subagent_reference(child_id));
+        }
+    }
+
+    fn take_card_link(
+        &self,
+        outcome: &mut updates::TrackerOutcome,
+    ) -> Option<(String, String, Option<serde_json::Map<String, serde_json::Value>>)> {
+        if let Some((child, call, meta)) = outcome.announce.take() {
+            return Some((child, call, Some(meta)));
+        }
+        outcome
+            .reference_only
+            .take()
+            .filter(|_| self.subagent_supported.load(Ordering::SeqCst))
+            .map(|(child, call)| (child, call, None))
     }
 
     fn settle_subagent_card(
@@ -3571,7 +3614,10 @@ impl AgentService {
             }
             cx.send_notification(acp::SessionNotification::new(child_session.clone(), update))?;
         }
-        if let Some((call_id, content)) = card {
+        if let Some((call_id, mut content)) = card {
+            if self.subagent_supported.load(Ordering::SeqCst) {
+                content.push(updates::subagent_reference(child_id));
+            }
             let update = acp::ToolCallUpdate::new(
                 call_id,
                 acp::ToolCallUpdateFields::new().content(Some(content)),
@@ -4158,6 +4204,7 @@ impl AgentService {
                     call_id: call_id.clone(),
                     session_id: child.id.clone(),
                     entries,
+                    include_session_reference: self.subagent_supported.load(Ordering::SeqCst),
                 })
                 .collect();
             discovered.push(DiscoveredChild {
@@ -4651,7 +4698,7 @@ impl AgentService {
                             &parent_entry,
                             &child_id,
                             &call_id,
-                            meta,
+                            Some(meta),
                             projectors,
                             cx,
                         ) {
@@ -4779,11 +4826,11 @@ impl AgentService {
             return true;
         }
 
-        let tracker_outcome = {
+        let mut tracker_outcome = {
             let mut tracker = entry.subagents.lock().expect("subagents lock");
             updates::track_event(&mut tracker, event, session_id.0.as_ref())
         };
-        if let Some((child_id, call_id, meta)) = tracker_outcome.announce {
+        if let Some((child_id, call_id, meta)) = self.take_card_link(&mut tracker_outcome) {
             if self.background_announce(
                 &session_id,
                 &entry,
@@ -4917,7 +4964,8 @@ impl AgentService {
                 }
             }
         }
-        for update in updates {
+        for mut update in updates {
+            self.preserve_subagent_reference(&entry, &mut update);
             if entry.publish_update(&session_id, update, cx).is_err() {
                 return false;
             }
@@ -5014,7 +5062,7 @@ impl AgentService {
                 return false;
             }
         }
-        if let Some((call_id, content)) = card {
+        if let Some((call_id, mut content)) = card {
             let parent_sid = self
                 .sessions
                 .lock()
@@ -5029,6 +5077,9 @@ impl AgentService {
                     .unwrap_or(false)
             });
             if declared {
+                if self.subagent_supported.load(Ordering::SeqCst) {
+                    content.push(updates::subagent_reference(child_id));
+                }
                 let update = acp::ToolCallUpdate::new(
                     call_id,
                     acp::ToolCallUpdateFields::new().content(Some(content)),
@@ -5055,7 +5106,7 @@ impl AgentService {
         entry: &SessionEntry,
         child_id: &str,
         call_id: &str,
-        meta: serde_json::Map<String, serde_json::Value>,
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
         projectors: &mut HashMap<acp::SessionId, updates::MappingState>,
         cx: &ConnectionTo<Client>,
     ) -> bool {
@@ -5097,7 +5148,11 @@ impl AgentService {
                 }
             }
         }
+        let mut fields = acp::ToolCallUpdateFields::new();
         if self.subagent_supported.load(Ordering::SeqCst) {
+            fields.content = Some(vec![updates::subagent_reference(child_id)]);
+        }
+        if fields.content.is_some() && meta.is_some() {
             let title = entry
                 .subagents
                 .lock()
@@ -5113,9 +5168,8 @@ impl AgentService {
                 return false;
             }
         }
-        let update =
-            acp::ToolCallUpdate::new(call_id.to_string(), acp::ToolCallUpdateFields::new())
-                .meta(meta);
+        let mut update = acp::ToolCallUpdate::new(call_id.to_string(), fields);
+        update.meta = meta;
         cx.send_notification(acp::SessionNotification::new(
             parent_sid.clone(),
             acp::SessionUpdate::ToolCallUpdate(update),
@@ -9277,6 +9331,26 @@ mod tests {
                 executed: Some(false),
             }));
             backend.push(child_created(&parent));
+            let continuation = dto::ToolRef {
+                sessionID: parent.clone(),
+                assistantMessageID: "msg_p1".into(),
+                id: "call_continue".into(),
+            };
+            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: continuation.clone(),
+                name: "task".into(),
+            }));
+            backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                base: continuation.clone(),
+                input: serde_json::json!({"sessionID": "ses_child_1", "prompt": "continue"}),
+                executed: Some(false),
+            }));
+            backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: continuation,
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
             backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
                 inboxID: "msg_in_child".into(),
                 sessionID: Some("ses_child_1".into()),
@@ -9424,6 +9498,33 @@ mod tests {
         assert_eq!(info["message_start_index"], serde_json::json!(0));
         assert_eq!(info["message_end_index"], serde_json::Value::Null);
 
+        let reference = serde_json::json!({"type": "session", "sessionId": "ses_child_1"});
+        let card_contents: Vec<_> = notifications[announce_idx..]
+            .iter()
+            .filter(|n| n.session_id.0.as_ref() == "ses_mock_1")
+            .map(|n| serde_json::to_value(&n.update).unwrap())
+            .filter(|card| card["toolCallId"] == "call_task_1")
+            .filter_map(|card| card["content"].as_array().cloned())
+            .collect();
+        assert_eq!(
+            serde_json::to_value(announce).unwrap()["content"],
+            serde_json::json!([reference]),
+        );
+        assert!(card_contents.iter().all(|content| content.contains(&reference)));
+        assert!(card_contents.contains(&vec![
+            serde_json::json!({"type": "content", "content": {"type": "text", "text": "List the repo: grep"}}),
+            reference.clone(),
+        ]));
+        assert!(
+            notifications[child_announce_idx + 1..].iter().any(|notification| {
+                let wire = serde_json::to_value(notification).unwrap();
+                wire["sessionId"] == "ses_mock_1"
+                    && wire["update"]["toolCallId"] == "call_continue"
+                    && wire["update"]["content"] == serde_json::json!([reference])
+            }),
+            "a contentless continuation links to the child even before it emits output"
+        );
+
         assert!(
             notifications
                 .iter()
@@ -9473,14 +9574,6 @@ mod tests {
                 .any(|n| n.session_id.0.as_ref() == "ses_child_1"
                     && matches!(&n.update, acp::SessionUpdate::UserMessageChunk(_)))
         );
-
-        assert!(notifications.iter().any(|n| {
-            n.session_id.0.as_ref() == "ses_mock_1"
-                && matches!(&n.update, acp::SessionUpdate::ToolCallUpdate(u)
-                    if u.tool_call_id.0.as_ref() == "call_task_1"
-                        && u.fields.content.as_ref().is_some_and(|c| !c.is_empty())
-                        && u.meta.is_none())
-        }));
 
         let completion = notifications
             .iter()
@@ -9735,6 +9828,15 @@ mod tests {
                 .all(|n| !matches!(&n.update, acp::SessionUpdate::SubagentUpdate(_))),
             "subagent_update is capability-gated"
         );
+        assert!(
+            notifications.iter().all(|n| {
+                let wire = serde_json::to_value(n).unwrap();
+                !wire["update"]["content"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["type"] == "session"))
+            }),
+            "session references are capability-gated"
+        );
     }
 
     #[tokio::test]
@@ -9858,7 +9960,9 @@ mod tests {
                 executed: Some(true),
                 state: dto::ToolState::Completed {
                     input: serde_json::json!({ "agent": "explorer" }),
-                    content: None,
+                    content: Some(vec![dto::ToolContent::Text {
+                        text: "child result".into(),
+                    }]),
                     metadata: None,
                 },
                 time: None,
@@ -9956,6 +10060,15 @@ mod tests {
         let acp::SessionUpdate::ToolCall(call) = &n.update else {
             unreachable!()
         };
+        let declaration_idx = notifications
+            .iter()
+            .position(|notification| std::ptr::eq(notification, n))
+            .unwrap();
+        let reference = serde_json::json!({"type": "session", "sessionId": "ses_child_1"});
+        assert_eq!(
+            serde_json::to_value(call).unwrap()["content"],
+            serde_json::json!([reference]),
+        );
         let info = call.meta.as_ref().unwrap()["subagent_session_info"]
             .as_object()
             .unwrap();
@@ -9981,6 +10094,14 @@ mod tests {
             .unwrap();
         assert_eq!(info["message_end_index"], serde_json::json!(2));
 
+        assert_eq!(
+            serde_json::to_value(u).unwrap()["content"],
+            serde_json::json!([
+                {"type": "content", "content": {"type": "text", "text": "child result"}},
+                reference
+            ]),
+        );
+
         let child_announce_idx = notifications
             .iter()
             .position(|n| {
@@ -9997,6 +10118,7 @@ mod tests {
                     )
             })
             .expect("replayed child announced on the parent stream");
+        assert!(child_announce_idx < declaration_idx);
         let acp::SessionUpdate::SubagentUpdate(replayed) =
             &notifications[child_announce_idx].update
         else {
@@ -10021,7 +10143,7 @@ mod tests {
     #[tokio::test]
     async fn load_replay_pairs_continuation_calls_to_existing_child() {
         let backend = MockBackend::new();
-        let spawner = |call_id: &str, input: serde_json::Value| dto::MessageRecord {
+        let spawner = |call_id: &str, state: dto::ToolState| dto::MessageRecord {
             kind: "assistant".into(),
             id: format!("msg_{call_id}"),
             files: None,
@@ -10032,11 +10154,7 @@ mod tests {
                 id: call_id.into(),
                 name: "subagent".into(),
                 executed: Some(true),
-                state: dto::ToolState::Completed {
-                    input,
-                    content: None,
-                    metadata: None,
-                },
+                state,
                 time: None,
             }]),
             finish: Some("tool-calls".into()),
@@ -10052,15 +10170,22 @@ mod tests {
         backend.set_messages(vec![
             spawner(
                 "call_task_2",
-                serde_json::json!({
-                    "agent": "explorer",
-                    "prompt": "continue",
-                    "sessionID": "ses_child_1"
-                }),
+                dto::ToolState::Running {
+                    input: serde_json::json!({
+                        "agent": "explorer",
+                        "prompt": "continue",
+                        "sessionID": "ses_child_1"
+                    }),
+                    metadata: None,
+                },
             ),
             spawner(
                 "call_task_1",
-                serde_json::json!({ "agent": "explorer", "description": "Worker" }),
+                dto::ToolState::Completed {
+                    input: serde_json::json!({ "agent": "explorer", "description": "Worker" }),
+                    content: None,
+                    metadata: None,
+                },
             ),
             dto::MessageRecord {
                 kind: "assistant".into(),
@@ -10141,7 +10266,7 @@ mod tests {
         let (outcome, collected) = run_client(
             svc,
             Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
+            move |backend, collected, cx| async move {
                 let _ = cx
                     .send_request(
                         InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
@@ -10153,6 +10278,30 @@ mod tests {
                 cx.send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
                     .block_task()
                     .await?;
+                wait_for_listener(&backend).await;
+                backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                    base: dto::ToolRef {
+                        sessionID: "ses_mock_1".into(),
+                        assistantMessageID: "msg_call_task_2".into(),
+                        id: "call_task_2".into(),
+                    },
+                    content: Some(vec![dto::ToolContent::Text {
+                        text: "continued".into(),
+                    }]),
+                    metadata: None,
+                    executed: None,
+                }));
+                wait_for(&collected, |notifications| {
+                    notifications.iter().any(|n| {
+                        matches!(
+                            &n.update,
+                            acp::SessionUpdate::ToolCallUpdate(u)
+                                if u.tool_call_id.0.as_ref() == "call_task_2"
+                                    && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                        )
+                    })
+                })
+                .await;
                 Ok(())
             },
         )
@@ -10208,6 +10357,26 @@ mod tests {
             })
             .expect("failed spawner replayed");
         assert!(failed.meta.is_none(), "a failed spawn never claims a child");
+        let completed = notifications
+            .iter()
+            .find_map(|n| match &n.update {
+                acp::SessionUpdate::ToolCallUpdate(u)
+                    if n.session_id.0.as_ref() == "ses_mock_1"
+                        && u.tool_call_id.0.as_ref() == "call_task_2"
+                        && u.fields.status == Some(acp::ToolCallStatus::Completed) =>
+                {
+                    Some(u)
+                }
+                _ => None,
+            })
+            .expect("the loaded card receives its live completion");
+        assert_eq!(
+            serde_json::to_value(completed).unwrap()["content"],
+            serde_json::json!([
+                {"type": "content", "content": {"type": "text", "text": "continued"}},
+                {"type": "session", "sessionId": "ses_child_1"}
+            ]),
+        );
     }
 
     #[tokio::test]
