@@ -20,7 +20,7 @@ use futures_util::{Stream, StreamExt};
 
 use crate::dto;
 
-use super::{replay, updates};
+use super::{cursors, replay, updates};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = dto::SessionEvent> + Send>>;
@@ -281,12 +281,21 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     fn fork_session(
         &self,
         _session_id: &str,
+        _boundary: Option<dto::ForkBoundary>,
     ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>> {
         Box::pin(async {
             Err(anyhow::anyhow!(
                 "fork_session not available on this backend"
             ))
         })
+    }
+
+    fn cursor_messages(
+        &self,
+        session_id: &str,
+        _full_history: bool,
+    ) -> BoxFuture<'_, Result<Vec<dto::MessageRecord>, anyhow::Error>> {
+        self.messages(session_id)
     }
 
     fn agents(
@@ -369,6 +378,7 @@ pub struct AgentService {
     /// without it keep the legacy `_meta["opencode/compaction"]` marker.
     /// Child sessions always keep the marker (official parity).
     compaction_supported: AtomicBool,
+    cursors_supported: AtomicBool,
 }
 
 struct DiscoveredChild {
@@ -402,6 +412,45 @@ struct SessionEntry {
     pushed_commands: Mutex<Option<Vec<acp::AvailableCommand>>>,
     catalog_reload: tokio::sync::Mutex<()>,
     git_add: Mutex<crate::git_add::GitAddState>,
+    cursors: Option<Mutex<cursors::Timeline>>,
+}
+
+impl SessionEntry {
+    fn reset_cursor_timeline(&self) {
+        if let Some(timeline) = &self.cursors {
+            *timeline.lock().expect("cursor timeline lock") = cursors::Timeline::default();
+        }
+    }
+
+    fn publish_update(
+        &self,
+        session: &acp::SessionId,
+        update: acp::SessionUpdate,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        let mut timeline = self
+            .cursors
+            .as_ref()
+            .map(|timeline| timeline.lock().expect("cursor timeline lock"));
+        if let Some(timeline) = timeline.as_mut() {
+            timeline.observe(&update);
+        }
+        cx.send_notification(acp::SessionNotification::new(session.clone(), update))
+    }
+
+    fn publish_cursor(
+        &self,
+        session: &acp::SessionId,
+        cx: &ConnectionTo<Client>,
+        cursor: impl FnOnce(&mut cursors::Timeline) -> Option<acp::SessionUpdate>,
+    ) -> Result<(), AcpError> {
+        if let Some(timeline) = &self.cursors
+            && let Some(update) = cursor(&mut timeline.lock().expect("cursor timeline lock"))
+        {
+            cx.send_notification(acp::SessionNotification::new(session.clone(), update))?;
+        }
+        Ok(())
+    }
 }
 
 struct CompletionProbe {
@@ -597,12 +646,13 @@ impl RemoteInbox {
 
     fn publish_ready(
         &mut self,
+        entry: &SessionEntry,
         session_id: &acp::SessionId,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         for id in self.delivered.clone() {
             if let Some(payload) = self.take_delivered(&id) {
-                publish_inbox_message(&payload, &id, session_id, cx)?;
+                publish_inbox_message(entry, &payload, &id, session_id, cx)?;
             }
         }
         Ok(())
@@ -610,6 +660,7 @@ impl RemoteInbox {
 }
 
 fn publish_inbox_message(
+    entry: &SessionEntry,
     payload: &dto::InboxPayload,
     id: &str,
     session_id: &acp::SessionId,
@@ -618,14 +669,11 @@ fn publish_inbox_message(
     if let Some(text) = &payload.text {
         let chunk = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
             .message_id(id);
-        cx.send_notification(acp::SessionNotification::new(
-            session_id.clone(),
-            acp::SessionUpdate::UserMessageChunk(chunk),
-        ))?;
+        entry.publish_update(session_id, acp::SessionUpdate::UserMessageChunk(chunk), cx)?;
     }
     for file in payload.files.iter().flatten() {
         if let Some(update) = replay::user_file_link(file, id) {
-            cx.send_notification(acp::SessionNotification::new(session_id.clone(), update))?;
+            entry.publish_update(session_id, update, cx)?;
         }
     }
     Ok(())
@@ -659,11 +707,40 @@ impl Drop for InTurnGuard<'_> {
     fn drop(&mut self) {
         let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
         self.entry.in_turn.store(false, Ordering::Release);
-        let _ = inbox.publish_ready(self.session_id, self.cx);
+        let _ = inbox.publish_ready(&self.entry, self.session_id, self.cx);
     }
 }
 
 impl AgentService {
+    async fn publish_live_start(
+        &self,
+        entry: &SessionEntry,
+        session: &acp::SessionId,
+        message: &str,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        let can_start = entry
+            .cursors
+            .as_ref()
+            .is_some_and(|timeline| timeline.lock().expect("cursor timeline lock").can_start());
+        if can_start
+            && let Ok(Ok(records)) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                self.backend.cursor_messages(&session.0, false),
+            )
+            .await
+            && cursors::has_turn_start(&records, message)
+        {
+            entry.publish_cursor(session, cx, |timeline| timeline.before(session, message))?;
+        }
+        Ok(())
+    }
+
+    fn session_compaction_supported(&self, info: Option<&dto::SessionInfo>) -> bool {
+        self.compaction_supported.load(Ordering::SeqCst)
+            && info.is_some_and(|info| info.parentID.is_none())
+    }
+
     pub fn new(backend: Arc<dyn OpenCodeBackend>) -> Self {
         Self {
             backend,
@@ -674,6 +751,7 @@ impl AgentService {
             show_synthetic: false,
             shell_terminal: false,
             config_options_supported: AtomicBool::new(false),
+            cursors_supported: AtomicBool::new(false),
             form_elicitation_supported: AtomicBool::new(false),
             subagent_supported: AtomicBool::new(false),
             compaction_supported: AtomicBool::new(false),
@@ -1022,6 +1100,13 @@ impl AgentService {
             .is_some();
         self.config_options_supported
             .store(config_options_supported, Ordering::SeqCst);
+        self.cursors_supported.store(
+            req.client_capabilities
+                .session
+                .as_ref()
+                .is_some_and(|session| session.cursors.is_some()),
+            Ordering::SeqCst,
+        );
         tracing::debug!(config_options_supported, "initialize: client capabilities");
         let form_elicitation_supported = req
             .client_capabilities
@@ -1158,6 +1243,10 @@ impl AgentService {
                 is_known_root: true,
                 open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                cursors: self
+                    .cursors_supported
+                    .load(Ordering::SeqCst)
+                    .then(Mutex::default),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
             }),
@@ -1309,6 +1398,10 @@ impl AgentService {
                 is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
                 open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                cursors: self
+                    .cursors_supported
+                    .load(Ordering::SeqCst)
+                    .then(Mutex::default),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
             }),
@@ -1704,8 +1797,81 @@ impl AgentService {
                 }),
             ));
         }
-        let info = match self.backend.fork_session(&req.session_id.0).await {
+        let boundary = if let Some(cursor) = &req.cursor_id {
+            // Reject a foreign or malformed cursor before any backend I/O.
+            let Some(target) = cursors::cursor_target(&req.session_id, cursor) else {
+                return responder.respond_with_error(
+                    AcpError::invalid_params()
+                        .data(serde_json::json!({"message": "invalid session cursor"})),
+                );
+            };
+            let records = match self.backend.cursor_messages(&req.session_id.0, true).await {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::warn!(%error, session = %req.session_id, "could not read cursor history");
+                    return responder.respond_with_error(
+                        AcpError::invalid_params().data(
+                            serde_json::json!({"message": "could not resolve session cursor"}),
+                        ),
+                    );
+                }
+            };
+            // Issue #5: classify with the registered session's own
+            // known-root flag — the same value the issuing replay used — so a
+            // transient metadata failure cannot invalidate a live cursor.
+            let registered_root = {
+                let sessions = self.sessions.lock().expect("sessions lock");
+                sessions
+                    .get(&req.session_id)
+                    .map(|entry| entry.is_known_root)
+            };
+            let known_root = match registered_root {
+                Some(known_root) => known_root,
+                None => match self.backend.get_session(&req.session_id.0).await {
+                    Ok(info) => info.parentID.is_none(),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            session = %req.session_id,
+                            "could not verify session for cursor validation"
+                        );
+                        return responder.respond_with_internal_error(
+                            "could not verify the session for cursor validation".to_string(),
+                        );
+                    }
+                },
+            };
+            let compaction_supported =
+                self.compaction_supported.load(Ordering::SeqCst) && known_root;
+            let Some(boundary) =
+                cursors::fork_boundary(target, &records, |records| {
+                    replay::replay_updates(
+                        records,
+                        self.no_aft,
+                        compaction_supported,
+                        &[],
+                        self.show_synthetic,
+                        None,
+                    )
+                })
+            else {
+                return responder.respond_with_error(
+                    AcpError::invalid_params()
+                        .data(serde_json::json!({"message": "invalid session cursor"})),
+                );
+            };
+            Some(boundary)
+        } else {
+            None
+        };
+        let info = match self.backend.fork_session(&req.session_id.0, boundary).await {
             Ok(info) => info,
+            Err(error) if error.is::<dto::ForkBoundaryChanged>() => {
+                return responder.respond_with_error(
+                    AcpError::invalid_params()
+                        .data(serde_json::json!({"message": error.to_string()})),
+                );
+            }
             Err(e) => {
                 tracing::error!(error = %e, session = %req.session_id, "backend fork_session failed");
                 return responder
@@ -1742,6 +1908,10 @@ impl AgentService {
                 is_known_root: info.parentID.is_none(),
                 open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                cursors: self
+                    .cursors_supported
+                    .load(Ordering::SeqCst)
+                    .then(Mutex::default),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
             }),
@@ -1784,7 +1954,22 @@ impl AgentService {
         responder: Responder<acp::LoadSessionResponse>,
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
-        let records = match self.backend.messages(&req.session_id.0).await {
+        let mut timeline = None;
+        let cursor_records = if self.cursors_supported.load(Ordering::SeqCst) {
+            self.backend
+                .cursor_messages(&req.session_id.0, true)
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "could not load cursor history"))
+                .ok()
+        } else {
+            None
+        };
+        let records = match if let Some(records) = cursor_records {
+            timeline = Some(cursors::Timeline::default());
+            Ok(records)
+        } else {
+            self.backend.messages(&req.session_id.0).await
+        } {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(error = %e, session = %req.session_id, "load: messages fetch failed");
@@ -1809,17 +1994,22 @@ impl AgentService {
                 ))?;
             }
         }
-        for update in replay::replay_updates(
-            &records,
-            self.no_aft,
-            self.compaction_supported.load(Ordering::SeqCst)
-                && session_info
-                    .as_ref()
-                    .is_some_and(|info| info.parentID.is_none()),
-            &child_metas,
-            self.show_synthetic,
-            Some(req.cwd.to_string_lossy().as_ref()),
-        ) {
+        let project = |records: &[dto::MessageRecord]| {
+            replay::replay_updates(
+                records,
+                self.no_aft,
+                self.session_compaction_supported(session_info.as_ref()),
+                &child_metas,
+                self.show_synthetic,
+                Some(req.cwd.to_string_lossy().as_ref()),
+            )
+        };
+        let updates = if let Some(timeline) = &mut timeline {
+            timeline.replay(&req.session_id, &records, project)
+        } else {
+            project(&records)
+        };
+        for update in updates {
             cx.send_notification(acp::SessionNotification::new(
                 req.session_id.clone(),
                 update,
@@ -1883,6 +2073,7 @@ impl AgentService {
                 is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
                 open_compaction: Default::default(),
                 git_add: Mutex::new(crate::git_add::GitAddState::default()),
+                cursors: timeline.map(Mutex::new),
                 pushed_commands: Mutex::new(None),
                 catalog_reload: tokio::sync::Mutex::new(()),
             }),
@@ -2291,7 +2482,7 @@ impl AgentService {
             .remote_inbox
             .lock()
             .expect("remote inbox lock")
-            .publish_ready(&req.session_id, &cx)?;
+            .publish_ready(&entry, &req.session_id, &cx)?;
         // Release 0.8.5: slash-command routing — official
         // `detectSlashCommand` + catalog. `/compact` is a builtin; a listed
         // command runs as a command; an advertised skill id (Release 0.9.0)
@@ -2426,6 +2617,7 @@ impl AgentService {
         }
         *entry.local_inbox_id.lock().expect("inbox lock") = inbox_id.clone();
         let mut execution_observed = false;
+        let mut first_delivery = false;
         let mut own_delivery = false;
         let mut detached_delivered = false;
         let mut completed_record = None;
@@ -2611,7 +2803,9 @@ impl AgentService {
                 if detached {
                     break;
                 }
+                entry.reset_cursor_timeline();
                 execution_observed = false;
+                first_delivery = false;
                 own_delivery = false;
                 completed_record = None;
                 if !draining && state.has_open_compaction() {
@@ -2638,10 +2832,20 @@ impl AgentService {
                     }
                     dto::SessionEvent::ExecutionStarted(_) => {
                         execution_observed = true;
+                        first_delivery = true;
                         own_delivery = false;
                         completed_record = None;
                     }
                     dto::SessionEvent::InboxDelivered(delivery) => {
+                        if std::mem::take(&mut first_delivery) {
+                            self.publish_live_start(
+                                &entry,
+                                &req.session_id,
+                                &delivery.inboxID,
+                                &cx,
+                            )
+                            .await?;
+                        }
                         if inbox_id.as_deref() == Some(delivery.inboxID.as_str()) {
                             own_delivery = true;
                             if !cancelled_during_submit {
@@ -2653,8 +2857,10 @@ impl AgentService {
                         }
                     }
                     _ if outcome.is_some() => {
-                        completed_record =
-                            terminal_record.filter(|_| execution_observed && own_delivery);
+                        completed_record = terminal_record
+                            .as_ref()
+                            .filter(|_| execution_observed && own_delivery)
+                            .cloned();
                         execution_observed = false;
                         own_delivery = false;
                     }
@@ -3056,6 +3262,14 @@ impl AgentService {
             }
 
             if event_sid.as_deref() == Some(parent_sid)
+                && let Some(terminal) = terminal_record.as_deref()
+            {
+                entry.publish_cursor(&req.session_id, &cx, |timeline| {
+                    timeline.end(&req.session_id, terminal)
+                })?;
+            }
+
+            if event_sid.as_deref() == Some(parent_sid)
                 && outcome.is_some()
                 && (draining || !matches!(outcome, Some(updates::TurnEnd::EndTurn)))
             {
@@ -3178,10 +3392,7 @@ impl AgentService {
                     }
                     self.collect_step_files(parent_sid, &event, &entry);
                     for update in updates {
-                        cx.send_notification(acp::SessionNotification::new(
-                            req.session_id.clone(),
-                            update,
-                        ))?;
+                        entry.publish_update(&req.session_id, update, &cx)?;
                     }
                 }
             }
@@ -3386,7 +3597,7 @@ impl AgentService {
                 {
                     let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
                     if let Some(payload) = inbox.take_delivered(id) {
-                        return publish_inbox_message(&payload, id, session_id, cx);
+                        return publish_inbox_message(entry, &payload, id, session_id, cx);
                     }
                     if inbox.finished.contains(id) {
                         return Ok(());
@@ -3429,7 +3640,7 @@ impl AgentService {
             if !entry.in_turn.load(Ordering::Acquire)
                 && let Some(payload) = inbox.take_delivered(id)
             {
-                publish_inbox_message(&payload, id, session_id, cx)?;
+                publish_inbox_message(&entry, &payload, id, session_id, cx)?;
             }
         }
         Ok(true)
@@ -4338,15 +4549,22 @@ impl AgentService {
         let mut projectors: HashMap<acp::SessionId, updates::MappingState> = HashMap::new();
         let mut child_parents: HashMap<String, (String, String)> = HashMap::new();
         while let Some(event) = stream.next().await {
-            let event = match &event {
-                dto::SessionEvent::TerminalRecord { event, .. } => event.as_ref(),
-                event => event,
+            let (event, terminal) = match &event {
+                dto::SessionEvent::TerminalRecord { event, message_id } => {
+                    (event.as_ref(), Some(message_id.as_str()))
+                }
+                event => (event, None),
             };
             if matches!(event, dto::SessionEvent::StreamDisconnected) {
+                for entry in self.sessions.lock().expect("sessions lock").values() {
+                    if !entry.in_turn.load(Ordering::Acquire) {
+                        entry.reset_cursor_timeline();
+                    }
+                }
                 continue;
             }
             if !self
-                .handle_background_event(event, &mut projectors, &mut child_parents, &cx)
+                .handle_background_event(event, terminal, &mut projectors, &mut child_parents, &cx)
                 .await
             {
                 tracing::debug!("background listener ending: client connection gone");
@@ -4359,6 +4577,7 @@ impl AgentService {
     async fn handle_background_event(
         self: &Arc<Self>,
         event: &dto::SessionEvent,
+        terminal: Option<&str>,
         projectors: &mut HashMap<acp::SessionId, updates::MappingState>,
         child_parents: &mut HashMap<String, (String, String)>,
         cx: &ConnectionTo<Client>,
@@ -4539,12 +4758,19 @@ impl AgentService {
         if let Some(id) = ready_prompt {
             if stage_remote_turn {
                 self.stage_pending(&session_id, Some(child_parents)).await;
+                if self
+                    .publish_live_start(&entry, &session_id, id, cx)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
             }
             let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
             if !entry.in_turn.load(Ordering::Acquire)
                 && let Some(payload) = inbox.take_delivered(id)
             {
-                return publish_inbox_message(&payload, id, &session_id, cx).is_ok();
+                return publish_inbox_message(&entry, &payload, id, &session_id, cx).is_ok();
             }
             return true;
         }
@@ -4622,7 +4848,8 @@ impl AgentService {
                     .and_then(|item| item.payload.as_ref())
                     .filter(|payload| payload.text.is_some())
             {
-                return publish_inbox_message(payload, &inbox.inboxID, &session_id, cx).is_ok();
+                return publish_inbox_message(&entry, payload, &inbox.inboxID, &session_id, cx)
+                    .is_ok();
             }
             return true;
         }
@@ -4648,12 +4875,18 @@ impl AgentService {
                     _ => acp::CompactionStatus::Failed,
                 };
                 if let Some(update) = state.settle_compaction(status) {
-                    return cx
-                        .send_notification(acp::SessionNotification::new(session_id, update))
-                        .is_ok();
+                    if entry.publish_update(&session_id, update, cx).is_err() {
+                        return false;
+                    }
                 }
             }
-            return true;
+            return terminal.is_none_or(|terminal| {
+                entry
+                    .publish_cursor(&session_id, cx, |timeline| {
+                        timeline.end(&session_id, terminal)
+                    })
+                    .is_ok()
+            });
         }
 
         let state = projectors.entry(session_id.clone()).or_insert_with(|| {
@@ -4685,10 +4918,7 @@ impl AgentService {
             }
         }
         for update in updates {
-            if cx
-                .send_notification(acp::SessionNotification::new(session_id.clone(), update))
-                .is_err()
-            {
+            if entry.publish_update(&session_id, update, cx).is_err() {
                 return false;
             }
         }
@@ -5453,6 +5683,7 @@ mod tests {
         set_model_fail: AtomicBool,
         fork_out: Mutex<Option<dto::SessionInfo>>,
         forked: Mutex<Vec<String>>,
+        fork_boundaries: Mutex<Vec<Option<dto::ForkBoundary>>>,
         ensure_ready_error: Mutex<Option<String>>,
         fork_fail: AtomicBool,
         children_out: Mutex<Option<Vec<dto::SessionInfo>>>,
@@ -5513,6 +5744,7 @@ mod tests {
                 set_model_fail: AtomicBool::new(false),
                 fork_out: Mutex::new(None),
                 forked: Mutex::new(Vec::new()),
+                fork_boundaries: Mutex::new(Vec::new()),
                 fork_fail: AtomicBool::new(false),
                 children_out: Mutex::new(None),
                 child_list_calls: Mutex::new(Vec::new()),
@@ -6155,7 +6387,12 @@ mod tests {
         fn fork_session(
             &self,
             session_id: &str,
+            boundary: Option<dto::ForkBoundary>,
         ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>> {
+            self.fork_boundaries
+                .lock()
+                .expect("fork boundaries lock")
+                .push(boundary);
             self.forked
                 .lock()
                 .expect("fork lock")
@@ -8939,6 +9176,7 @@ mod tests {
                 .await?;
             backend.set_session(dto::SessionInfo {
                 id: "ses_child_1".into(),
+                fork: None,
                 projectID: None,
                 title: Some("child card".into()),
                 version: None,
@@ -9657,6 +9895,7 @@ mod tests {
         backend.repeat_messages_on();
         backend.set_children(vec![dto::SessionInfo {
             id: "ses_child_1".into(),
+            fork: None,
             projectID: None,
             title: Some("Explore".into()),
             version: None,
@@ -9876,6 +10115,7 @@ mod tests {
         ]);
         let child = |id: &str, title: &str, created: u64| dto::SessionInfo {
             id: id.into(),
+            fork: None,
             projectID: None,
             title: Some(title.into()),
             version: None,
@@ -10003,6 +10243,7 @@ mod tests {
         }]);
         let child = |id: &str, created: i64| dto::SessionInfo {
             id: id.into(),
+            fork: None,
             projectID: None,
             title: None,
             version: None,
@@ -10334,6 +10575,7 @@ mod tests {
     ) -> dto::SessionInfo {
         dto::SessionInfo {
             id: id.into(),
+            fork: None,
             projectID: None,
             title: title.map(str::to_string),
             version: None,
@@ -10868,6 +11110,358 @@ mod tests {
         assert!(
             !backend.interrupted.load(Ordering::SeqCst),
             "no interrupt without a tracked session"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_session_cursor_ids_match_replay_and_require_opt_in() {
+        for opted_in in [false, true] {
+            let backend = MockBackend::new();
+            backend.repeat_messages.store(true, Ordering::SeqCst);
+            backend.set_messages(
+                serde_json::from_value(serde_json::json!([
+                    {"id":"msg_end_2","type":"idle"},
+                    {"id":"msg_second","type":"user","text":"msg_second"},
+                    {"id":"msg_end_1","type":"idle"},
+                    {"id":"msg_first","type":"user","text":"msg_first"}
+                ]))
+                .unwrap(),
+            );
+            let svc = Arc::new(AgentService::new(backend.clone()));
+            let (outcome, _) = run_client(svc, backend, move |backend, collected, cx| async move {
+                let mut initialize = InitializeRequest::new(ProtocolVersion::V1);
+                if opted_in {
+                    initialize = initialize.client_capabilities(
+                        acp::ClientCapabilities::new().session(
+                            acp::ClientSessionCapabilities::new()
+                                .cursors(acp::SessionCursorsCapabilities::new()),
+                        ),
+                    );
+                }
+                cx.send_request(initialize).block_task().await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new(test_cwd()))
+                    .block_task()
+                    .await?
+                    .session_id;
+                wait_for_listener(&backend).await;
+                let session_ref = || dto::SessionRef {
+                    sessionID: session.to_string(),
+                };
+                for (prompt, terminal) in [("msg_first", "msg_end_1"), ("msg_second", "msg_end_2")]
+                {
+                    backend.remote_push(dto::SessionEvent::ExecutionStarted(session_ref()));
+                    backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                        inboxID: prompt.into(),
+                        sessionID: Some(session.to_string()),
+                        item: Some(dto::InboxEventItem {
+                            kind: Some("user".into()),
+                            payload: Some(dto::InboxPayload {
+                                text: Some(prompt.into()),
+                                files: None,
+                            }),
+                        }),
+                    }));
+                    backend.remote_deliver(&session.0, prompt);
+                    backend.remote_push(dto::SessionEvent::TerminalRecord {
+                        event: Box::new(dto::SessionEvent::ExecutionSucceeded(session_ref())),
+                        message_id: terminal.into(),
+                    });
+                }
+                wait_for(&collected, |updates| {
+                    updates.iter().any(|notice| match &notice.update {
+                        acp::SessionUpdate::CursorUpdate(cursor) if opted_in => {
+                            cursor.cursor_id.0.ends_with("/msg_end_2")
+                        }
+                        acp::SessionUpdate::UserMessageChunk(chunk) if !opted_in => chunk
+                            .message_id
+                            .as_ref()
+                            .is_some_and(|id| id.0.as_ref() == "msg_second"),
+                        _ => false,
+                    })
+                })
+                .await;
+                let take_ids = || {
+                    std::mem::take(&mut *collected.lock().unwrap())
+                        .into_iter()
+                        .filter_map(|notice| match notice.update {
+                            acp::SessionUpdate::CursorUpdate(cursor) => Some(cursor.cursor_id),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let live = take_ids();
+                assert_eq!(live.len(), if opted_in { 3 } else { 0 });
+                cx.send_request(acp::LoadSessionRequest::new(session, fixture_cwd()))
+                    .block_task()
+                    .await?;
+                assert_eq!(take_ids(), live);
+                Ok(())
+            })
+            .await;
+            outcome.expect("client run ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_prompt_without_output_gets_an_end_cursor_only_after_replay() {
+        let backend = MockBackend::new();
+        backend.set_prompt_inbox("msg_own_prompt");
+        backend.repeat_messages.store(true, Ordering::SeqCst);
+        backend.set_messages(
+            serde_json::from_value(serde_json::json!([
+                {"id":"msg_end_1","type":"idle"},
+                {"id":"msg_previous","type":"user","text":"Previous"}
+            ]))
+            .unwrap(),
+        );
+        let svc = Arc::new(AgentService::new(backend.clone()));
+        let (outcome, collected) = run_client(svc, backend, |backend, collected, cx| async move {
+            cx.send_request(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    acp::ClientCapabilities::new().session(
+                        acp::ClientSessionCapabilities::new()
+                            .cursors(acp::SessionCursorsCapabilities::new()),
+                    ),
+                ),
+            )
+            .block_task()
+            .await?;
+            let session = acp::SessionId::new("ses_mock_1");
+            cx.send_request(acp::LoadSessionRequest::new(session.clone(), fixture_cwd()))
+                .block_task()
+                .await?;
+            backend.set_messages(
+                serde_json::from_value(serde_json::json!([
+                    {"id":"msg_end_2","type":"idle"},
+                    {"id":"msg_own_prompt","type":"user","text":"Own prompt"},
+                    {"id":"msg_end_1","type":"idle"},
+                    {"id":"msg_previous","type":"user","text":"Previous"}
+                ]))
+                .unwrap(),
+            );
+            let session_ref = || dto::SessionRef {
+                sessionID: session.to_string(),
+            };
+            backend.push(dto::SessionEvent::ExecutionStarted(session_ref()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                sessionID: session.to_string(),
+                inboxID: "msg_own_prompt".into(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session_ref())),
+                message_id: "msg_end_2".into(),
+            });
+            cx.send_request(PromptRequest::new(
+                session.clone(),
+                vec![ContentBlock::Text(TextContent::new("Own prompt"))],
+            ))
+            .block_task()
+            .await?;
+            assert!(!collected.lock().unwrap().iter().any(|notice| matches!(&notice.update,
+                acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.ends_with("/after/msg_end_2"))));
+            cx.send_request(acp::LoadSessionRequest::new(session, fixture_cwd()))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+        let updates = collected.lock().unwrap();
+        let before = updates.iter().find_map(|notice| match &notice.update {
+            acp::SessionUpdate::CursorUpdate(cursor)
+                if cursor.cursor_id.0.ends_with("/before/msg_own_prompt") =>
+            {
+                cursor.anchor.as_ref()
+            }
+            _ => None,
+        });
+        assert!(
+            matches!(before, Some(acp::CursorAnchor::UserMessage(anchor))
+            if anchor.message_id.0.as_ref() == "msg_previous"
+                && anchor.position == acp::CursorAnchorPosition::After)
+        );
+        assert!(updates.iter().any(|notice| matches!(&notice.update,
+            acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.ends_with("/after/msg_end_2") && matches!(
+                &cursor.anchor,
+                Some(acp::CursorAnchor::UserMessage(anchor)) if anchor.message_id.0.as_ref() == "msg_own_prompt"
+                    && anchor.position == acp::CursorAnchorPosition::After
+            )
+        )));
+    }
+
+    #[tokio::test]
+    async fn session_cursors_fork_at_replayed_boundaries_only_in_their_session() {
+        let backend = MockBackend::new();
+        backend.repeat_messages.store(true, Ordering::SeqCst);
+        backend.set_fork(wire_session("ses_fork_1", None, None, None));
+        backend.set_messages(
+            serde_json::from_value(serde_json::json!([
+                {"id":"msg_end_2","type":"idle"},
+                {"id":"msg_steer","type":"user","text":"Steer"},
+                {"id":"msg_turn_2","type":"user","text":"Second"},
+                {"id":"msg_model","type":"model-switched"},
+                {"id":"msg_silent_end","type":"idle"},
+                {"id":"msg_compaction","type":"compaction","status":"completed"},
+                {"id":"msg_end_1","type":"idle"},
+                {"id":"msg_turn_1","type":"user","text":"First"}
+            ]))
+            .unwrap(),
+        );
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _) = run_client(svc, Arc::clone(&backend), |_, collected, cx| async move {
+            cx.send_request(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    acp::ClientCapabilities::new().session(
+                        acp::ClientSessionCapabilities::new()
+                            .cursors(acp::SessionCursorsCapabilities::new()),
+                    ),
+                ),
+            )
+            .block_task()
+            .await?;
+            let session = acp::SessionId::new("ses_parent");
+            cx.send_request(acp::LoadSessionRequest::new(session.clone(), fixture_cwd()))
+                .block_task()
+                .await?;
+            let cursors: Vec<_> = collected
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|notice| match &notice.update {
+                    acp::SessionUpdate::CursorUpdate(cursor) => Some(cursor.cursor_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                cursors.iter().map(|id| id.0.as_ref()).collect::<Vec<_>>(),
+                [
+                    "ses_parent/after/msg_end_1",
+                    "ses_parent/before/msg_turn_2",
+                    "ses_parent/after/msg_end_2",
+                ]
+            );
+            for cursor in &cursors {
+                cx.send_request(
+                    acp::ForkSessionRequest::new(session.clone(), fixture_cwd())
+                        .cursor_id(cursor.clone()),
+                )
+                .block_task()
+                .await?;
+            }
+            for (session, cursor) in [
+                ("ses_other", cursors[0].clone()),
+                (
+                    "ses_parent",
+                    acp::CursorId::new("ses_parent/before/msg_steer"),
+                ),
+                (
+                    "ses_parent",
+                    acp::CursorId::new("ses_parent/before/msg_turn_1"),
+                ),
+                (
+                    "ses_parent",
+                    acp::CursorId::new("ses_parent/after/msg_silent_end"),
+                ),
+            ] {
+                let error = cx
+                    .send_request(
+                        acp::ForkSessionRequest::new(session, fixture_cwd()).cursor_id(cursor),
+                    )
+                    .block_task()
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            }
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+        assert_eq!(
+            *backend.fork_boundaries.lock().unwrap(),
+            [
+                Some(dto::ForkBoundary::Before("msg_compaction".into())),
+                Some(dto::ForkBoundary::Before("msg_turn_2".into())),
+                Some(dto::ForkBoundary::Through("msg_end_2".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn child_session_compaction_boundary_stays_unforkable() {
+        let backend = MockBackend::new();
+        backend.repeat_messages.store(true, Ordering::SeqCst);
+        let mut child = wire_session("ses_child", None, Some(fixture_cwd().as_str()), None);
+        child.parentID = Some("ses_root".into());
+        backend.set_session(child);
+        backend.set_fork(wire_session("ses_child_fork", None, None, None));
+        backend.set_messages(
+            serde_json::from_value(serde_json::json!([
+                {"id":"msg_end_2","type":"idle"},
+                {"id":"msg_compaction","type":"compaction","status":"completed"},
+                {"id":"msg_end_1","type":"idle"},
+                {"id":"msg_first","type":"user","text":"First"}
+            ]))
+            .unwrap(),
+        );
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _collected) =
+            run_client(svc, Arc::clone(&backend), |_, collected, cx| async move {
+                cx.send_request(
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        acp::ClientCapabilities::new().session(
+                            acp::ClientSessionCapabilities::new()
+                                .cursors(acp::SessionCursorsCapabilities::new())
+                                .compaction(acp::CompactionCapabilities::new()),
+                        ),
+                    ),
+                )
+                .block_task()
+                .await?;
+                let session = acp::SessionId::new("ses_child");
+                cx.send_request(acp::LoadSessionRequest::new(session.clone(), fixture_cwd()))
+                    .block_task()
+                    .await?;
+                let cursors: Vec<_> = collected
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|notice| match &notice.update {
+                        acp::SessionUpdate::CursorUpdate(cursor) => Some(cursor.cursor_id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    cursors.iter().map(|id| id.0.as_ref()).collect::<Vec<_>>(),
+                    ["ses_child/after/msg_end_1"],
+                    "a child replays compactions as markers, so its compaction-only turn gets no cursor"
+                );
+                cx.send_request(
+                    acp::ForkSessionRequest::new(session.clone(), fixture_cwd())
+                        .cursor_id(cursors[0].clone()),
+                )
+                .block_task()
+                .await?;
+                let error = cx
+                    .send_request(
+                        acp::ForkSessionRequest::new(session, fixture_cwd())
+                            .cursor_id(acp::CursorId::new("ses_child/after/msg_end_2")),
+                    )
+                    .block_task()
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+                Ok(())
+            })
+            .await;
+        outcome.expect("client run ok");
+        assert_eq!(
+            *backend.fork_boundaries.lock().unwrap(),
+            [Some(dto::ForkBoundary::Before("msg_compaction".into()))]
         );
     }
 

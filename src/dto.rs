@@ -86,6 +86,8 @@ pub struct SessionCreateRequest {
 pub struct SessionInfo {
     pub id: String,
     #[serde(default)]
+    pub fork: Option<SessionFork>,
+    #[serde(default)]
     pub projectID: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
@@ -110,6 +112,23 @@ pub struct SessionInfo {
     #[serde(default)]
     pub time: Option<Value>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionFork {
+    pub sessionID: String,
+    pub boundary: ForkBoundary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", content = "messageID", rename_all = "snake_case")]
+pub enum ForkBoundary {
+    Before(String),
+    Through(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("OpenCode could not fork at the specified cursor boundary")]
+pub struct ForkBoundaryChanged;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {

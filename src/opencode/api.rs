@@ -473,20 +473,51 @@ impl OpencodeClient {
         session_id: &str,
         cursor: Option<&Cursor>,
     ) -> Result<MessagesEnvelope, ApiError> {
-        let mut url =
-            self.endpoint_url(&format!("/session/{}/message", encode_segment(session_id)));
-        {
-            let mut q = url.query_pairs_mut();
-            if let Some(token) = cursor_token(cursor) {
-                q.append_pair("cursor", &token);
-            }
-        }
-        let envelope = self.send_json::<Vec<Value>>(Method::GET, url, None).await?;
+        let envelope = self
+            .message_page(session_id, cursor_token(cursor).as_deref())
+            .await?;
         Ok(MessagesEnvelope {
             data: decode_records(envelope.data),
             location: envelope.location,
             cursor: envelope.cursor,
         })
+    }
+
+    pub async fn cursor_messages(
+        &self,
+        session_id: &str,
+        full_history: bool,
+    ) -> anyhow::Result<Vec<MessageRecord>> {
+        let mut records = Vec::new();
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = self.message_page(session_id, cursor.as_deref()).await?;
+            for record in page.data {
+                records.push(serde_json::from_value(record)?);
+            }
+            if !full_history {
+                return Ok(records);
+            }
+            let Some(next) = page.cursor.and_then(|cursor| cursor.next) else {
+                return Ok(records);
+            };
+            anyhow::ensure!(seen.insert(next.clone()), "repeated OpenCode message page");
+            cursor = Some(next);
+        }
+    }
+
+    async fn message_page(
+        &self,
+        session_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<crate::dto::Envelope<Vec<Value>>, ApiError> {
+        let mut url =
+            self.endpoint_url(&format!("/session/{}/message", encode_segment(session_id)));
+        if let Some(token) = cursor {
+            url.query_pairs_mut().append_pair("cursor", token);
+        }
+        self.send_json::<Vec<Value>>(Method::GET, url, None).await
     }
 
     pub async fn message_detail(

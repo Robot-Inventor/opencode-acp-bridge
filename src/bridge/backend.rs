@@ -235,6 +235,18 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
+    fn cursor_messages(
+        &self,
+        session_id: &str,
+        full_history: bool,
+    ) -> BoxFuture<'_, Result<Vec<crate::dto::MessageRecord>, anyhow::Error>> {
+        let session_id = session_id.to_string();
+        Box::pin(self.call(move |client| {
+            let session_id = session_id.clone();
+            async move { client.cursor_messages(&session_id, full_history).await }
+        }))
+    }
+
     fn event_stream(&self, _session_id: &str) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
         Box::pin(self.call_once(|client| async move {
             Ok(crate::opencode::sse::event_stream(client).await?)
@@ -510,11 +522,39 @@ impl OpenCodeBackend for HttpBackend {
     fn fork_session(
         &self,
         session_id: &str,
+        boundary: Option<crate::dto::ForkBoundary>,
     ) -> BoxFuture<'_, Result<crate::dto::SessionInfo, anyhow::Error>> {
+        use crate::dto::ForkBoundary;
+
         let session_id = session_id.to_string();
         Box::pin(self.call(move |client| {
             let session_id = session_id.clone();
-            async move { Ok(client.fork(&session_id, None).await?) }
+            let boundary = boundary.clone();
+            async move {
+                let before = match &boundary {
+                    Some(ForkBoundary::Before(id)) => Some(id.as_str()),
+                    _ => None,
+                };
+                let fork = match client.fork(&session_id, before).await {
+                    Err(ApiError::Http { status: 404, .. }) if boundary.is_some() => {
+                        return Err(crate::dto::ForkBoundaryChanged.into());
+                    }
+                    result => result?,
+                };
+                if let Some(boundary) = boundary
+                    && !fork.fork.as_ref().is_some_and(|lineage| {
+                        lineage.sessionID == session_id && lineage.boundary == boundary
+                    })
+                {
+                    if fork.id != session_id
+                        && let Err(error) = client.delete_session(&fork.id).await
+                    {
+                        anyhow::bail!("could not remove rejected OpenCode fork {}: {error}", fork.id);
+                    }
+                    return Err(crate::dto::ForkBoundaryChanged.into());
+                }
+                Ok(fork)
+            }
         }))
     }
 
@@ -649,6 +689,69 @@ mod tests {
         let home = temp_home(tag);
         write_service_file(&home, r#"{"port":1,"password":"pw"}"#);
         crate::bridge::config::MapEnv::new([], Some(home))
+    }
+
+    #[tokio::test]
+    async fn cursor_fork_checks_server_lineage_and_removes_a_raced_copy() {
+        use crate::dto::ForkBoundary;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            OpencodeClient::new(&format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+        let server = tokio::spawn(async move {
+            for (request, payload, response) in [
+                (
+                    "POST /api/session/ses_parent/fork HTTP/1.1",
+                    r#"{"before":"msg_next"}"#,
+                    r#"{"data":{"id":"ses_exact","fork":{"sessionID":"ses_parent","boundary":{"type":"before","messageID":"msg_next"}}}}"#,
+                ),
+                (
+                    "POST /api/session/ses_parent/fork HTTP/1.1",
+                    "{}",
+                    r#"{"data":{"id":"ses_raced","fork":{"sessionID":"ses_parent","boundary":{"type":"through","messageID":"msg_later"}}}}"#,
+                ),
+                ("DELETE /api/session/ses_raced HTTP/1.1", "", ""),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut lines = (&mut socket).lines();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), request);
+                let mut length = 0;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ")
+                    {
+                        length = value.parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                socket.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, payload.as_bytes());
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len(),
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let backend = HttpBackend::new(client);
+        assert_eq!(
+            backend
+                .fork_session("ses_parent", Some(ForkBoundary::Before("msg_next".into())))
+                .await
+                .unwrap()
+                .id,
+            "ses_exact"
+        );
+        let error = backend
+            .fork_session("ses_parent", Some(ForkBoundary::Through("msg_end".into())))
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::dto::ForkBoundaryChanged>());
+        server.await.unwrap();
     }
 
     #[tokio::test]
