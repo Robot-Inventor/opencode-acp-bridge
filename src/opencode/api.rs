@@ -805,8 +805,10 @@ impl OpencodeClient {
     }
 
     /// `GET /api/model` → `{data: [{id, modelID, providerID, name}…]}`.
-    pub async fn models(&self) -> Result<Vec<ModelInfo>, ApiError> {
-        let url = self.endpoint_url("/model");
+    pub async fn models(&self, directory: &str) -> Result<Vec<ModelInfo>, ApiError> {
+        let mut url = self.endpoint_url("/model");
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
         Ok(self
             .send_json::<Vec<ModelInfo>>(Method::GET, url, None)
             .await?
@@ -819,6 +821,16 @@ impl OpencodeClient {
         let url = self.endpoint_url("/provider");
         Ok(self
             .send_json::<Vec<ProviderInfo>>(Method::GET, url, None)
+            .await?
+            .data)
+    }
+
+    pub async fn default_model(&self, directory: &str) -> Result<Option<ModelInfo>, ApiError> {
+        let mut url = self.endpoint_url("/model/default");
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        Ok(self
+            .send_json::<Option<ModelInfo>>(Method::GET, url, None)
             .await?
             .data)
     }
@@ -1034,6 +1046,69 @@ mod tests {
         assert_eq!(encode_segment("ses_abc123"), "ses_abc123");
         assert_eq!(encode_segment("a b/c?d"), "a%20b%2Fc%3Fd");
         assert_eq!(encode_segment("msg_x~1"), "msg_x~1");
+    }
+
+    #[tokio::test]
+    async fn model_catalog_and_default_are_scoped_to_the_requested_directory() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            OpencodeClient::new(&format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+        let server = tokio::spawn(async move {
+            for (path, data) in [
+                (
+                    "/api/model",
+                    r#"[{"id":"model-x","providerID":"provider-x","variants":[{"id":"high"}]}]"#,
+                ),
+                (
+                    "/api/model/default",
+                    r#"{"id":"model-x","providerID":"provider-x","variants":[{"id":"high"}]}"#,
+                ),
+                ("/api/model/default", "null"),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut lines = (&mut socket).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    format!("GET {path}?location%5Bdirectory%5D=%2Fproject+with+spaces HTTP/1.1")
+                );
+                while lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .is_some_and(|line| !line.is_empty())
+                {}
+                let body = format!(
+                    r#"{{"location":{{"directory":"/project with spaces"}},"data":{data}}}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let models = client.models("/project with spaces").await.unwrap();
+        assert_eq!(models[0].variants[0].id, "high");
+        let model = client
+            .default_model("/project with spaces")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.id, "model-x");
+        assert_eq!(model.variants[0].id, "high");
+        assert!(
+            client
+                .default_model("/project with spaces")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

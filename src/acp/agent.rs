@@ -212,7 +212,11 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     /// (`HttpBackend`) does not override yet, so the push is skipped until
     /// the fetch lands in a follow-up wave (the wave boundary keeps
     /// `src/bridge/**` untouched); mocks override to exercise the push path.
-    fn list_models(&self) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
+    fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
+        Box::pin(async { None })
+    }
+
+    fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
         Box::pin(async { None })
     }
 
@@ -454,15 +458,14 @@ struct SessionEntry {
     /// SSE echo.
     mode: Mutex<Option<String>>,
     /// Release 0.3.0: tracked session model (the `ModelRef` the server runs
-    /// the session with). Established by the lifecycle responses (newSession
-    /// → `None` — the default model is not discoverable pre-first-turn;
-    /// load/resume → `get_session.model`, else the last assistant message's
-    /// model); updated by `session/set_config_option` (model id), the
+    /// the session with). Loaded from the session or its last assistant
+    /// message; updated by `session/set_config_option`, the
     /// `session.model.selected` SSE event and (self-heal) mismatched
     /// `step.started` models. `config_option_update` pushes fire only on an
     /// ACTUAL change — which suppresses the own-switch SSE echo.
     model: Mutex<Option<dto::ModelRef>>,
-    /// Serializes model/effort switches: the handler reads the tracked model,
+    model_defaults: SessionModelDefaults,
+    /// Serializes agent/model/effort switches: the handler reads the tracked model,
     /// awaits `set_model`, then writes the tracked value back. Concurrent
     /// switches would otherwise leave the server and the picker disagreeing.
     switch_lock: tokio::sync::Mutex<()>,
@@ -516,6 +519,85 @@ struct CompletionProbe {
     active: Result<HashSet<String>, anyhow::Error>,
     jobs: Result<Vec<dto::JobInfo>, anyhow::Error>,
     inbox_empty: Result<bool, anyhow::Error>,
+}
+
+impl SessionEntry {
+    fn config_model(&self, models: &mut Vec<dto::ModelInfo>) -> (Option<dto::ModelRef>, bool) {
+        let mode = self.mode.lock().expect("mode lock");
+        let model = self.model.lock().expect("model lock").clone();
+        self.model_defaults.apply(models, mode.as_deref(), model)
+    }
+}
+
+#[derive(Default)]
+struct SessionModelDefaults {
+    location_model: Option<dto::ModelInfo>,
+    agent_models: HashMap<String, dto::ModelRef>,
+}
+
+impl SessionModelDefaults {
+    fn apply(
+        &self,
+        models: &mut Vec<dto::ModelInfo>,
+        mode: Option<&str>,
+        selected: Option<dto::ModelRef>,
+    ) -> (Option<dto::ModelRef>, bool) {
+        if let Some(model) = &self.location_model
+            && (!models.is_empty()
+                || selected.as_ref().is_none_or(|selected| {
+                    selected.providerID == model.providerID && selected.id == model.id
+                }))
+            && !models
+                .iter()
+                .any(|item| item.providerID == model.providerID && item.id == model.id)
+        {
+            models.push(model.clone());
+        }
+
+        let agent_model = mode.and_then(|mode| self.agent_models.get(mode));
+        let explicit = selected.is_some();
+        if let Some(mut model) = selected.or_else(|| agent_model.cloned()) {
+            if let Some(info) = models
+                .iter()
+                .find(|item| item.providerID == model.providerID && item.id == model.id)
+            {
+                if !explicit {
+                    model.variant = model
+                        .variant
+                        .filter(|variant| info.variants.iter().any(|item| item.id == *variant));
+                }
+                return (Some(model), false);
+            }
+
+            if explicit
+                && !self.agent_models.values().any(|agent_model| {
+                    agent_model.providerID == model.providerID && agent_model.id == model.id
+                })
+            {
+                return (Some(model), false);
+            }
+
+            models.push(dto::ModelInfo {
+                id: model.id.clone(),
+                providerID: model.providerID.clone(),
+                modelID: None,
+                name: None,
+                limit: None,
+                variants: Vec::new(),
+            });
+            if !explicit {
+                model.variant = None;
+            }
+            return (Some(model), true);
+        }
+
+        let model = self.location_model.as_ref().map(|model| dto::ModelRef {
+            id: model.id.clone(),
+            providerID: model.providerID.clone(),
+            variant: None,
+        });
+        (model, false)
+    }
 }
 
 impl CompletionProbe {
@@ -1175,14 +1257,37 @@ impl AgentService {
         };
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
-        // Release 0.3.0: the model catalog for the model config option,
-        // fetched ONLY when the client declared the capability (no point in
-        // the round-trip otherwise). `None` (fetch failure or no catalog
-        // access) omits the model option from the payload.
-        let models = if self.config_options_supported.load(Ordering::SeqCst) {
-            self.backend.list_models().await
+        let config_options_supported = self.config_options_supported.load(Ordering::SeqCst);
+        let (models, location_model) = if config_options_supported {
+            tokio::join!(
+                self.backend.list_models(&cwd),
+                self.backend.default_model(&cwd)
+            )
         } else {
-            None
+            (None, None)
+        };
+        let model_defaults = SessionModelDefaults {
+            location_model: location_model
+                .filter(|model| !model.id.is_empty() && !model.providerID.is_empty()),
+            agent_models: agents
+                .iter()
+                .filter_map(|agent| Some((agent.id.clone(), agent.model.clone()?)))
+                .filter(|(_, model)| !model.id.is_empty() && !model.providerID.is_empty())
+                .collect(),
+        };
+        let options = if config_options_supported {
+            let mut models = models.unwrap_or_default();
+            let (model, missing_details) =
+                model_defaults.apply(&mut models, current.as_deref(), None);
+            build_config_options(
+                &agents,
+                &models,
+                current.as_deref(),
+                model.as_ref(),
+                missing_details,
+            )
+        } else {
+            Vec::new()
         };
         let session_id = acp::SessionId::from(session_id);
         self.sessions.lock().expect("sessions lock").insert(
@@ -1194,12 +1299,8 @@ impl AgentService {
                 cwd: cwd.clone(),
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
-                // newSession cannot know the model: session creation sends no
-                // model (the server assigns the config default), the create
-                // response and GET /api/session/{id} carry none pre-first-
-                // turn, and config documents have no default-model field.
-                // UNKNOWN is surfaced as the synthetic "__default__" option.
                 model: Mutex::new(None),
+                model_defaults,
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
@@ -1225,24 +1326,8 @@ impl AgentService {
             // instead of an unmatched "Unknown" current mode.
             None => acp::NewSessionResponse::new(session_id.clone()),
         };
-        // Release 0.3.0: config options = agent, model, and reasoning-effort
-        // pickers. Only when the client declared the capability; per-option
-        // degrade: one
-        // catalog fetch failed → that option is omitted. The model's current
-        // value is UNKNOWN here → "__default__" plus the synthetic Default
-        // option (an unmatched current value would render "Unknown" in Zed;
-        // once a concrete model is known there is no server API to unset it,
-        // so Default is listed only while unknown).
-        if self.config_options_supported.load(Ordering::SeqCst) {
-            let options = build_config_options(
-                &agents,
-                models.as_deref().unwrap_or(&[]),
-                current.as_deref(),
-                None,
-            );
-            if !options.is_empty() {
-                response = response.config_options(options);
-            }
+        if !options.is_empty() {
+            response = response.config_options(options);
         }
         responder.respond(response)?;
         // Wave 6a: initial `available_commands_update` push, AFTER the
@@ -1363,7 +1448,7 @@ impl AgentService {
             }
         };
         let models = if self.config_options_supported.load(Ordering::SeqCst) {
-            self.backend.list_models().await
+            self.backend.list_models(&req.cwd.to_string_lossy()).await
         } else {
             None
         };
@@ -1393,6 +1478,7 @@ impl AgentService {
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
+                model_defaults: SessionModelDefaults::default(),
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
@@ -1427,6 +1513,7 @@ impl AgentService {
                 models.as_deref().unwrap_or(&[]),
                 current.as_deref(),
                 current_model.as_ref(),
+                false,
             );
             if !options.is_empty() {
                 response = response.config_options(options);
@@ -1465,6 +1552,7 @@ impl AgentService {
                 }),
             ));
         };
+        let switch_guard = entry.switch_lock.lock().await;
         if let Err(e) = self
             .backend
             .set_agent(&req.session_id.0, &req.mode_id.0)
@@ -1476,6 +1564,7 @@ impl AgentService {
         }
         let mode = req.mode_id.0.to_string();
         *entry.mode.lock().expect("mode lock") = Some(mode.clone());
+        drop(switch_guard);
         tracing::info!(session = %req.session_id, mode, "session/set_mode -> opencode agent");
         responder.respond(acp::SetSessionModeResponse::new())?;
         cx.send_notification(acp::SessionNotification::new(
@@ -1565,12 +1654,19 @@ impl AgentService {
                     };
                     // Catalog lookup: the value is a verbatim echo of what
                     // we pushed, so it must be present.
-                    let models = self.backend.list_models().await.unwrap_or_default();
+                    let mut models = self
+                        .backend
+                        .list_models(&entry.cwd)
+                        .await
+                        .unwrap_or_default();
+                    let switch_guard = entry.switch_lock.lock().await;
+                    let (current, _) = entry.config_model(&mut models);
                     let found = models
                         .iter()
                         .find(|m| m.providerID == provider && m.id == model_id)
                         .cloned();
                     let Some(model) = found else {
+                        drop(switch_guard);
                         return self
                             .reject_config_value(
                                 &req,
@@ -1585,11 +1681,7 @@ impl AgentService {
                     // the same variant; otherwise fall back to the provider
                     // default (no variant). Serialize with other switches so
                     // the tracked value follows the last server write.
-                    let switch_guard = entry.switch_lock.lock().await;
-                    let current_variant = entry
-                        .model
-                        .lock()
-                        .expect("model lock")
+                    let current_variant = current
                         .as_ref()
                         .and_then(|m| m.effort().map(str::to_string));
                     let variant = current_variant
@@ -1623,8 +1715,14 @@ impl AgentService {
                 }
             },
             "reasoning_effort" => {
+                let mut models = self
+                    .backend
+                    .list_models(&entry.cwd)
+                    .await
+                    .unwrap_or_default();
                 let switch_guard = entry.switch_lock.lock().await;
-                let Some(current) = entry.model.lock().expect("model lock").clone() else {
+                let (current, _) = entry.config_model(&mut models);
+                let Some(current) = current else {
                     return self
                         .reject_config_value(
                             &req,
@@ -1640,7 +1738,6 @@ impl AgentService {
                 let variant = (value != "__default__" && value != dto::DEFAULT_VARIANT)
                     .then(|| value.to_string());
                 if let Some(variant) = &variant {
-                    let models = self.backend.list_models().await.unwrap_or_default();
                     let supported = models
                         .iter()
                         .find(|m| m.providerID == current.providerID && m.id == current.id)
@@ -1699,6 +1796,7 @@ impl AgentService {
                         )
                         .await;
                 }
+                let switch_guard = entry.switch_lock.lock().await;
                 if let Err(e) = self.backend.set_agent(&req.session_id.0, value).await {
                     tracing::error!(error = %e, session = %req.session_id, mode = %value, "set_agent failed");
                     return responder
@@ -1706,6 +1804,7 @@ impl AgentService {
                 }
                 let mode = value.to_string();
                 *entry.mode.lock().expect("mode lock") = Some(mode.clone());
+                drop(switch_guard);
                 tracing::info!(session = %req.session_id, mode, "set_config_option(agent) -> opencode agent");
                 let fresh = self.current_config_options(&entry).await;
                 responder.respond(acp::SetSessionConfigOptionResponse::new(fresh))?;
@@ -1869,6 +1968,7 @@ impl AgentService {
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
+                model_defaults: SessionModelDefaults::default(),
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
@@ -1896,9 +1996,14 @@ impl AgentService {
         if self.config_options_supported.load(Ordering::SeqCst) {
             let options = build_config_options(
                 &agents,
-                self.backend.list_models().await.as_deref().unwrap_or(&[]),
+                self.backend
+                    .list_models(&cwd)
+                    .await
+                    .as_deref()
+                    .unwrap_or(&[]),
                 current.as_deref(),
                 current_model.as_ref(),
+                false,
             );
             if !options.is_empty() {
                 response = response.config_options(options);
@@ -2007,7 +2112,7 @@ impl AgentService {
         // (post-switch state); failures/absent fields fall back to the
         // message/catalog data (never fails the lifecycle).
         let models = if self.config_options_supported.load(Ordering::SeqCst) {
-            self.backend.list_models().await
+            self.backend.list_models(&req.cwd.to_string_lossy()).await
         } else {
             None
         };
@@ -2035,6 +2140,7 @@ impl AgentService {
                 context_limit: Mutex::new(None),
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
+                model_defaults: SessionModelDefaults::default(),
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
@@ -2069,6 +2175,7 @@ impl AgentService {
                 models.as_deref().unwrap_or(&[]),
                 current.as_deref(),
                 current_model.as_ref(),
+                false,
             );
             if !options.is_empty() {
                 response = response.config_options(options);
@@ -4242,32 +4349,36 @@ impl AgentService {
                 Vec::new()
             }
         };
-        let models = self.backend.list_models().await;
+        let models = self.backend.list_models(&entry.cwd).await;
+        let catalog_available = models.is_some();
+        let mut models = models.unwrap_or_default();
+        let mode = entry.mode.lock().expect("mode lock").clone();
+        let (model, missing_details) = entry.model_defaults.apply(
+            &mut models,
+            mode.as_deref(),
+            entry.model.lock().expect("model lock").clone(),
+        );
         // Release 0.8.4: cache the current model's context-window size for
         // the usage mapping (match key mirrors the official adapter:
         // providerID + id). Only when the catalog is available — a failed
         // fetch keeps the previous value.
-        if let Some(models) = &models {
-            let limit = entry
-                .model
-                .lock()
-                .expect("model lock")
-                .as_ref()
-                .and_then(|m| {
-                    models
-                        .iter()
-                        .find(|item| item.providerID == m.providerID && item.id == m.id)
-                })
-                .and_then(|item| item.limit.as_ref().and_then(|l| l.context));
+        let limit = model
+            .as_ref()
+            .and_then(|m| {
+                models
+                    .iter()
+                    .find(|item| item.providerID == m.providerID && item.id == m.id)
+            })
+            .and_then(|item| item.limit.as_ref().and_then(|l| l.context));
+        if catalog_available || limit.is_some() {
             *entry.context_limit.lock().expect("context_limit lock") = limit;
         }
-        let mode = entry.mode.lock().expect("mode lock").clone();
-        let model = entry.model.lock().expect("model lock").clone();
         build_config_options(
             &agents,
-            models.as_deref().unwrap_or(&[]),
+            &models,
             mode.as_deref(),
             model.as_ref(),
+            missing_details,
         )
     }
 
@@ -5637,8 +5748,7 @@ fn last_assistant_model(records: &[dto::MessageRecord]) -> Option<dto::ModelRef>
 /// blank/unmatched current value: the agent option additionally requires the
 /// current agent to be among the listed values.
 ///
-/// The model's UNKNOWN state (`current_model == None`, e.g. newSession — the
-/// default model is not discoverable pre-first-turn) surfaces as the
+/// An unresolved model (`current_model == None`) surfaces as the
 /// synthetic value `"__default__"` with a `"Default"` option PREPENDED to the
 /// first group. There is no server API to unset a model, so once the model is
 /// concrete the Default option is not listed.
@@ -5647,6 +5757,7 @@ fn build_config_options(
     models: &[dto::ModelInfo],
     current_agent: Option<&str>,
     current_model: Option<&dto::ModelRef>,
+    missing_model_details: bool,
 ) -> Vec<acp::SessionConfigOption> {
     let mut options = Vec::with_capacity(3);
 
@@ -5735,7 +5846,7 @@ fn build_config_options(
     if let Some(model) = current_model_info {
         let current_variant = current_model.and_then(|m| m.effort());
         let has_variants = !model.variants.is_empty();
-        if has_variants || current_variant.is_some() {
+        if has_variants || current_variant.is_some() || missing_model_details {
             let mut values = vec![acp::SessionConfigSelectOption::new(
                 "__default__",
                 "Default",
@@ -5865,6 +5976,7 @@ mod tests {
         form_cancels: Mutex<Vec<(String, String, Option<String>)>>,
         /// Wave 4: canned model catalog for `config_option_update` pushes.
         models: Mutex<Option<Vec<dto::ModelInfo>>>,
+        default_model: Mutex<Option<dto::ModelInfo>>,
         /// Wave 6a: canned session list for `session/list`.
         sessions_out: Mutex<Option<Vec<dto::SessionInfo>>>,
         /// Wave 6a: every (directory, cursor) pair handed to `list_sessions`.
@@ -5961,6 +6073,7 @@ mod tests {
                 form_reply_seen: Mutex::new(None),
                 form_cancels: Mutex::new(Vec::new()),
                 models: Mutex::new(None),
+                default_model: Mutex::new(None),
                 sessions_out: Mutex::new(None),
                 list_calls: Mutex::new(Vec::new()),
                 deleted: Mutex::new(Vec::new()),
@@ -6590,9 +6703,18 @@ mod tests {
             Box::pin(async move { Ok(()) })
         }
 
-        fn list_models(&self) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
+        fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
             let models = self.models.lock().expect("models lock").clone();
             Box::pin(async move { models })
+        }
+
+        fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
+            let model = self
+                .default_model
+                .lock()
+                .expect("default model lock")
+                .clone();
+            Box::pin(async move { model })
         }
 
         fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
@@ -12062,6 +12184,7 @@ mod tests {
             mode: Some(mode.into()),
             hidden,
             description: description.map(str::to_string),
+            model: None,
         }
     }
 
@@ -12814,6 +12937,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_session_agent_model_allows_restoring_effort_without_a_model_switch() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "build", "name": "Build", "mode": "primary",
+                "model": {"providerID": "openai", "id": "gpt-6", "variant": "low"}
+            }))
+            .unwrap(),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_models(catalog_models());
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _) = run_client(svc, Arc::clone(&backend), |backend, _, cx| async move {
+            cx.send_request(init_with_config_options())
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?;
+            let options = session.config_options.unwrap();
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
+            let effort = as_select(option_by_id(&options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "low");
+            assert!(backend.recorded_set_model_calls().is_empty());
+
+            cx.send_request(acp::SetSessionConfigOptionRequest::new(
+                session.session_id.clone(),
+                "reasoning_effort",
+                "high",
+            ))
+            .block_task()
+            .await?;
+            let switched = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    session.session_id,
+                    "agent",
+                    "plan",
+                ))
+                .block_task()
+                .await?;
+            let options = switched.config_options;
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
+            let effort = as_select(option_by_id(&options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "high");
+
+            let session = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?;
+            let switched = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    session.session_id,
+                    "model",
+                    "astra/GLM-5.3-astra",
+                ))
+                .block_task()
+                .await?;
+            let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "low");
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+        let calls = backend.recorded_set_model_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1.effort(), Some("high"));
+        assert_eq!(calls[1].1.effort(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn location_default_and_agent_override_are_available_without_the_catalog() {
+        let backend = MockBackend::new();
+        let mut plan = wire_agent("plan", "primary", false, None);
+        plan.model = Some(dto::ModelRef {
+            id: "custom".into(),
+            providerID: "openai".into(),
+            variant: Some("high".into()),
+        });
+        backend.set_agents(vec![wire_agent("build", "primary", false, None), plan]);
+        *backend.default_model.lock().unwrap() = catalog_models().into_iter().next();
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _) = run_client(svc, Arc::clone(&backend), |backend, _, cx| async move {
+            cx.send_request(init_with_config_options())
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?;
+            let options = session.config_options.unwrap();
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "astra/GLM-5.3-astra");
+            assert_eq!(grouped(model)[0].options[0].name, "GLM 5.3");
+            let effort = as_select(option_by_id(&options, "reasoning_effort"));
+            assert!(
+                ungrouped(effort)
+                    .iter()
+                    .any(|option| option.value.0.as_ref() == "high")
+            );
+
+            let switched = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    session.session_id.clone(),
+                    "agent",
+                    "plan",
+                ))
+                .block_task()
+                .await?;
+            let model = as_select(option_by_id(&switched.config_options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "openai/custom");
+            let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "__default__");
+            assert_eq!(ungrouped(effort).len(), 1);
+            assert!(backend.recorded_set_model_calls().is_empty());
+
+            backend.set_models(catalog_models());
+            for (id, value) in [("model", "openai/gpt-6"), ("reasoning_effort", "high")] {
+                cx.send_request(acp::SetSessionConfigOptionRequest::new(
+                    session.session_id.clone(),
+                    id,
+                    value,
+                ))
+                .block_task()
+                .await?;
+            }
+            let switched = cx
+                .send_request(acp::SetSessionConfigOptionRequest::new(
+                    session.session_id,
+                    "agent",
+                    "build",
+                ))
+                .block_task()
+                .await?;
+            let model = as_select(option_by_id(&switched.config_options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
+            let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "high");
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+        assert_eq!(backend.recorded_set_model_calls().len(), 2);
+    }
+
+    #[tokio::test]
     async fn config_options_degrade_per_option_and_together() {
         // Model catalog unavailable (fetch failed/absent) → agent option
         // only.
@@ -13284,7 +13559,7 @@ mod tests {
             providerID: "astra".into(),
             variant: Some("max".into()),
         };
-        let options = build_config_options(&[], &models, None, Some(&current));
+        let options = build_config_options(&[], &models, None, Some(&current), false);
         let select = as_select(option_by_id(&options, "reasoning_effort"));
         assert_eq!(select.current_value.0.as_ref(), "max");
         let values: Vec<(&str, &str)> = ungrouped(select)
@@ -13308,7 +13583,7 @@ mod tests {
             providerID: "astra".into(),
             variant: None,
         };
-        let options = build_config_options(&[], &models, None, Some(&no_variants));
+        let options = build_config_options(&[], &models, None, Some(&no_variants), false);
         assert!(
             options
                 .iter()

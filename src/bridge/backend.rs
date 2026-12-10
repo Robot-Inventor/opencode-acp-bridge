@@ -537,14 +537,16 @@ impl OpenCodeBackend for HttpBackend {
     // record (authoritative agent/model for load/resume) and the model
     // switch wire (the model config-option resolution).
 
-    fn list_models(&self) -> BoxFuture<'_, Option<Vec<crate::dto::ModelInfo>>> {
+    fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<crate::dto::ModelInfo>>> {
         let client = self.client();
-        Box::pin(async move {
-            match client {
-                Some(client) => client.models().await.ok(),
-                None => None,
-            }
-        })
+        let directory = directory.to_owned();
+        Box::pin(async move { client?.models(&directory).await.ok() })
+    }
+
+    fn default_model(&self, directory: &str) -> BoxFuture<'_, Option<crate::dto::ModelInfo>> {
+        let client = self.client();
+        let directory = directory.to_owned();
+        Box::pin(async move { client?.default_model(&directory).await.ok().flatten() })
     }
 
     fn view_terminal(

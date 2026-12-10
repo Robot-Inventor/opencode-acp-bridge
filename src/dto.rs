@@ -1344,6 +1344,8 @@ pub struct AgentInfo {
     pub hidden: bool,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub model: Option<ModelRef>,
 }
 
 /// Payload of the `session.agent.selected` SSE event (wire-verified on
