@@ -612,18 +612,79 @@ pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) 
     SessionUpdate::SubagentUpdate(update)
 }
 
-/// Release 0.9.0: the child's work ended (spawner tool terminal) — report the
-/// idle snapshot on the parent's `subagent_update` so the card settles on a
-/// completed/failed indicator instead of spinning forever.
-pub fn subagent_idle(child_id: &str, succeeded: bool) -> SessionUpdate {
-    let stop_reason = if succeeded {
-        IdleStopReason::EndTurn
-    } else {
-        IdleStopReason::Error(ErrorStopReason::new())
-    };
+/// How one child (subagent) run ended — observed from the CHILD's own
+/// execution terminal or its `experimental.job.updated` terminal status,
+/// never inferred from the spawner's tool call (on opencode 2.4.5 the
+/// spawner completes at DISPATCH while the child job keeps running).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildEnd {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// The ACP v1 idle stop reason for a child run's end.
+impl ChildEnd {
+    fn stop_reason(self) -> IdleStopReason {
+        match self {
+            ChildEnd::Succeeded => IdleStopReason::EndTurn,
+            ChildEnd::Cancelled => IdleStopReason::Cancelled,
+            ChildEnd::Failed => IdleStopReason::Error(ErrorStopReason::new()),
+        }
+    }
+}
+
+/// The observed end of a CHILD session's own execution: `session.execution.*`
+/// on the child's session id, or the terminal status of its `subagent` job.
+pub(crate) fn child_end_of(event: &dto::SessionEvent) -> Option<ChildEnd> {
+    match event {
+        dto::SessionEvent::ExecutionSucceeded(_) => Some(ChildEnd::Succeeded),
+        dto::SessionEvent::ExecutionFailed(_) => Some(ChildEnd::Failed),
+        dto::SessionEvent::ExecutionInterrupted(_) => Some(ChildEnd::Cancelled),
+        dto::SessionEvent::JobUpdated(j) => match j.info.status.as_str() {
+            "completed" => Some(ChildEnd::Succeeded),
+            "error" => Some(ChildEnd::Failed),
+            "cancelled" => Some(ChildEnd::Cancelled),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Release 0.9.0: the child's work ended — report the idle snapshot on the
+/// parent's `subagent_update` so the card settles on a completed/failed
+/// indicator instead of spinning forever. Issue #18: the trigger is the
+/// CHILD's observed end ([`child_end_of`]), not the spawner's tool terminal
+/// — on opencode 2.4.5 the spawner completes at dispatch while the child
+/// keeps working as a background job.
+pub fn subagent_idle(child_id: &str, end: ChildEnd) -> SessionUpdate {
     SessionUpdate::SubagentUpdate(SubagentUpdate::new(child_id.to_string()).state(
-        StateUpdate::Idle(IdleStateUpdate::new().stop_reason(stop_reason)),
+        StateUpdate::Idle(IdleStateUpdate::new().stop_reason(end.stop_reason())),
     ))
+}
+
+/// The deferred card settlement: the spawner call's terminal status + the
+/// closed-slice meta, sent when the CHILD's work actually ends (issue #18).
+/// The tool call itself already returned at dispatch, so the card settles
+/// from the child's outcome — Failed/Cancelled both read as failures on the
+/// legacy card (v1 has no cancelled tool status; the idle state carries the
+/// distinction and Zed's card follows the reported outcome).
+pub fn subagent_card_settle(
+    call_id: &str,
+    meta: &serde_json::Map<String, serde_json::Value>,
+    end: ChildEnd,
+) -> SessionUpdate {
+    let status = match end {
+        ChildEnd::Succeeded => ToolCallStatus::Completed,
+        ChildEnd::Failed | ChildEnd::Cancelled => ToolCallStatus::Failed,
+    };
+    SessionUpdate::ToolCallUpdate(
+        ToolCallUpdate::new(
+            call_id.to_string(),
+            ToolCallUpdateFields::new().status(status),
+        )
+        .meta(meta.clone()),
+    )
 }
 
 /// The `_meta.subagent_session_info` object: `message_end_index` None → the
@@ -661,6 +722,10 @@ pub struct ChildTrack {
     /// The spawner tool call id on the parent (plain id); `None` while the
     /// pairing is unresolved.
     pub parent_call: Option<String>,
+    /// The spawner call the CURRENT run's open slice was announced on (the
+    /// continuation re-announce moves it) — the deferred card settlement
+    /// addresses THIS call, since it owns the open slice the client saw.
+    active_call: Option<String>,
     /// `message_start_index` of the CURRENT announced meta (the slice start
     /// of the live turn). Guards re-announcing identical state.
     announced_start: Option<usize>,
@@ -677,6 +742,16 @@ pub struct ChildTrack {
     /// Child events buffered while the pairing is unresolved (the announce
     /// must precede any child traffic; flush after pairing, in order).
     pending: VecDeque<dto::SessionEvent>,
+    /// How the CURRENT run ended, observed from the child itself
+    /// (`session.execution.*` / its `subagent` job's terminal status).
+    /// `None` while the child may still be working. Reset by the next
+    /// continuation announce (a new run begins). Issue #18: this — NOT the
+    /// spawner's tool terminal — decides when the card settles, because on
+    /// opencode 2.4.5 the spawner completes at dispatch.
+    finished: Option<ChildEnd>,
+    /// Whether the parent's task card already settled for the current run
+    /// (closed slice + terminal status + idle state).
+    card_settled: bool,
 }
 
 impl ChildTrack {
@@ -826,22 +901,55 @@ impl SubagentTracker {
         self.children.get_mut(child_id)
     }
 
+    /// How the child's current run ended, when observed (`mark_child_finished`).
+    pub fn child_end(&self, child_id: &str) -> Option<ChildEnd> {
+        self.child(child_id).and_then(|t| t.finished)
+    }
+
     /// Drop a still-unpaired spawner call (its terminal arrived without a
     /// child — the child creation failed; never pair a dead call later).
     fn retire_unpaired(&mut self, call_id: &str) {
         self.unpaired_calls.retain(|c| c != call_id);
     }
 
+    /// Observe the end of a child run from the CHILD itself (its execution
+    /// terminal or its `subagent` job's terminal status). Idempotent per run
+    /// (first observation wins). Returns the deferred card settlement when
+    /// the card was paired and still open — issue #18: the settle goes out
+    /// NOW, not at the spawner's dispatch-time terminal. The closed-slice
+    /// meta is built by the sender at send time ([`ChildTrack::meta_closed`]
+    /// — transcript entries may still grow during a pending-flush announce).
+    pub fn mark_child_finished(&mut self, child_id: &str, end: ChildEnd) -> Option<Settle> {
+        let track = self.children.get_mut(child_id)?;
+        if track.finished.is_some() {
+            return None;
+        }
+        track.finished = Some(end);
+        // `active_call` tracks `parent_call` — both are set at every pairing
+        // — so a paired card always has the call its open slice rode.
+        let call_id = track.active_call.clone()?;
+        if !track.card_settled {
+            track.card_settled = true;
+            return Some(Settle {
+                call_id,
+                child_id: child_id.to_string(),
+                end,
+            });
+        }
+        None
+    }
+
     /// Pair `call_id` with `child_id` DIRECTLY (input `sessionID` or
     /// progress-metadata linkage). Returns `(child_id, call_id)` when a NEW
-    /// announce must go out (never for already-announced pairs).
-    #[allow(clippy::type_complexity)]
+    /// announce must go out (never for already-announced pairs), plus a
+    /// settle when the run already ended before the pairing landed (the
+    /// card opens and settles in one go).
     fn pair_direct(
         &mut self,
         call_id: &str,
         child_id: &str,
         title: &str,
-    ) -> Option<(String, String)> {
+    ) -> (Option<(String, String)>, Option<Settle>) {
         self.unpaired_calls.retain(|c| c != call_id);
         self.call_to_child
             .insert(call_id.to_string(), child_id.to_string());
@@ -851,21 +959,37 @@ impl SubagentTracker {
             .or_insert_with(|| ChildTrack::new(child_id, title));
         if track.parent_call.is_some() {
             // Already announced paired (a continuation call). Re-announce
-            // only when the slice start changed (new turn → new slice).
+            // only when the slice start changed (new turn → new slice); a
+            // re-announce opens a NEW run on the card — reset its end.
             let start = track.entries;
             if track.should_announce(start) {
                 track.mark_announced(start);
-                return Some((child_id.to_string(), call_id.to_string()));
+                track.active_call = Some(call_id.to_string());
+                track.finished = None;
+                track.card_settled = false;
+                return (Some((child_id.to_string(), call_id.to_string())), None);
             }
-            return None;
+            return (None, None);
         }
         track.parent_call = Some(call_id.to_string());
+        track.active_call = Some(call_id.to_string());
         if track.title.is_empty() {
             track.title = title.to_string();
         }
         let start = track.entries;
         track.mark_announced(start);
-        Some((child_id.to_string(), call_id.to_string()))
+        let settle = match track.finished {
+            Some(end) if !track.card_settled => {
+                track.card_settled = true;
+                Some(Settle {
+                    call_id: call_id.to_string(),
+                    child_id: child_id.to_string(),
+                    end,
+                })
+            }
+            _ => None,
+        };
+        (Some((child_id.to_string(), call_id.to_string())), settle)
     }
 
     /// Pair a NEW child (`session.created`) with the OLDEST unpaired
@@ -888,6 +1012,7 @@ impl SubagentTracker {
                 self.call_to_child
                     .insert(call_id.clone(), child_id.to_string());
                 track.parent_call = Some(call_id.clone());
+                track.active_call = Some(call_id.clone());
                 let start = track.entries;
                 track.mark_announced(start);
                 Some((child_id.to_string(), call_id))
@@ -913,8 +1038,30 @@ pub struct TrackerOutcome {
     pub announce: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
     /// The completion meta for the spawner call's terminal update:
     /// (call id, child session id, meta) — attach the meta to the mapped
-    /// update and report the child's idle state.
+    /// update and report the child's idle state. Produced only when the
+    /// child's own work ALREADY ended (the classic foreground order — the
+    /// spawner terminal is the last wire event).
     pub complete: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
+    /// The deferred card settlement (issue #18): the CHILD's work ended
+    /// while the card was still open — the caller sends the idle state and
+    /// the settled card update itself (no spawner-terminal event carries it).
+    pub settle: Option<Settle>,
+    /// The spawner call whose mapped terminal update must HOLD at
+    /// `in_progress` (issue #18): on opencode 2.4.5 the spawner completes at
+    /// dispatch while the child job keeps running, so the mapped Completed
+    /// status would paint the card green before the child finished.
+    pub hold_terminal: Option<String>,
+}
+
+/// The deferred settlement of a subagent task card (see
+/// [`TrackerOutcome::settle`]). The closed-slice meta is built by the sender
+/// at send time — transcript entries may still grow during the announce's
+/// pending flush that precedes it.
+#[derive(Debug)]
+pub struct Settle {
+    pub call_id: String,
+    pub child_id: String,
+    pub end: ChildEnd,
 }
 
 fn input_session_id(input: &serde_json::Value) -> Option<&str> {
@@ -922,6 +1069,13 @@ fn input_session_id(input: &serde_json::Value) -> Option<&str> {
         .as_object()
         .and_then(|o| o.get("sessionID"))
         .and_then(|v| v.as_str())
+}
+
+/// A linkage target is only a CHILD when it is another session: the shell
+/// tool's `tool.progress` metadata echoes the CALLING session's own id
+/// (`sessionID: <parent>`), which must never pair the parent with itself.
+fn links_child(parent_id: &str, candidate: &str) -> bool {
+    candidate != parent_id
 }
 
 /// Feed one event of the PARENT session (or a `session.created` on the
@@ -968,12 +1122,13 @@ pub fn track_event(
             if tracker.call_child(&t.base.id).is_some() {
                 return TrackerOutcome::default();
             }
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text) {
-                if let Some(child) = input_session_id(&parsed) {
-                    let name = "subagent";
-                    let title = spawner_display_title(name, Some(&parsed));
-                    return pair_announce(tracker, &t.base.id, child, Some(&title));
-                }
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text)
+                && let Some(child) = input_session_id(&parsed)
+                && links_child(parent_id, child)
+            {
+                let name = "subagent";
+                let title = spawner_display_title(name, Some(&parsed));
+                return pair_announce(tracker, &t.base.id, child, Some(&title));
             }
             TrackerOutcome::default()
         }
@@ -981,7 +1136,9 @@ pub fn track_event(
             if tracker.call_child(&t.base.id).is_some() {
                 return TrackerOutcome::default();
             }
-            if let Some(child) = input_session_id(&t.input) {
+            if let Some(child) = input_session_id(&t.input)
+                && links_child(parent_id, child)
+            {
                 let name = "subagent";
                 let title = spawner_display_title(name, Some(&t.input));
                 return pair_announce(tracker, &t.base.id, child, Some(&title));
@@ -999,7 +1156,7 @@ pub fn track_event(
                 .metadata
                 .as_ref()
                 .and_then(|m| m.sessionID.as_deref())
-                .filter(|c| !c.is_empty())
+                .filter(|c| !c.is_empty() && links_child(parent_id, c))
             else {
                 return TrackerOutcome::default();
             };
@@ -1010,27 +1167,78 @@ pub fn track_event(
         }
         dto::SessionEvent::ToolSuccess(t) => terminal_call(tracker, &t.base.id),
         dto::SessionEvent::ToolFailed(t) => terminal_call(tracker, &t.base.id),
+        // Issue #18: the CHILD's own work end — its execution terminal or
+        // its `subagent` job's terminal status — settles a still-open card.
+        // (`JobUpdated` is consumed before this call in the turn loop's
+        // job arm; the caller feeds it here explicitly there. The
+        // background listener reaches this arm through its parent path.)
+        dto::SessionEvent::JobUpdated(j) => {
+            let Some(child) = j.info.childSessionID.as_deref() else {
+                return TrackerOutcome::default();
+            };
+            let Some(end) = child_end_of(event) else {
+                return TrackerOutcome::default();
+            };
+            match tracker.mark_child_finished(child, end) {
+                Some(settle) => TrackerOutcome {
+                    settle: Some(settle),
+                    ..TrackerOutcome::default()
+                },
+                None => TrackerOutcome::default(),
+            }
+        }
+        dto::SessionEvent::ExecutionSucceeded(_)
+        | dto::SessionEvent::ExecutionFailed(_)
+        | dto::SessionEvent::ExecutionInterrupted(_) => {
+            let Some(sid) = event_session_id(event) else {
+                return TrackerOutcome::default();
+            };
+            let Some(end) = child_end_of(event) else {
+                return TrackerOutcome::default();
+            };
+            match tracker.mark_child_finished(sid, end) {
+                Some(settle) => TrackerOutcome {
+                    settle: Some(settle),
+                    ..TrackerOutcome::default()
+                },
+                None => TrackerOutcome::default(),
+            }
+        }
         _ => TrackerOutcome::default(),
     }
 }
 
-/// Terminal bookkeeping for a paired/unpaired spawner call.
+/// Terminal bookkeeping for a paired/unpaired spawner call. Issue #18: the
+/// completion meta (settled card) only rides this terminal when the child's
+/// own work already ended (the classic foreground order, where the spawner
+/// terminal IS the last event). Otherwise the mapped terminal must HOLD at
+/// `in_progress` — on opencode 2.4.5 the spawner completes at DISPATCH
+/// while the child job keeps running, and a mapped Completed here would
+/// paint the card green before the child finished. An already-settled card
+/// (the deferred settle ran first) produces nothing — the terminal's mapped
+/// update keeps the sticky meta from the settle.
 fn terminal_call(tracker: &mut SubagentTracker, id: &str) -> TrackerOutcome {
-    match tracker.call_child(id) {
-        Some(child_id) => {
-            let meta = tracker
-                .child(child_id)
-                .expect("paired child tracked")
-                .meta_closed();
-            TrackerOutcome {
-                complete: Some((id.to_string(), child_id.to_string(), meta)),
-                ..TrackerOutcome::default()
-            }
-        }
-        None => {
-            tracker.retire_unpaired(id);
-            TrackerOutcome::default()
-        }
+    let Some(child_id) = tracker.call_child(id).map(str::to_string) else {
+        tracker.retire_unpaired(id);
+        return TrackerOutcome::default();
+    };
+    let Some(track) = tracker.child_mut(&child_id) else {
+        unreachable!("paired child tracked")
+    };
+    if track.card_settled {
+        return TrackerOutcome::default();
+    }
+    if track.finished.is_none() {
+        return TrackerOutcome {
+            hold_terminal: Some(id.to_string()),
+            ..TrackerOutcome::default()
+        };
+    }
+    track.card_settled = true;
+    let meta = track.meta_closed();
+    TrackerOutcome {
+        complete: Some((id.to_string(), child_id, meta)),
+        ..TrackerOutcome::default()
     }
 }
 
@@ -1047,7 +1255,8 @@ fn pair_announce(
         .filter(|t| !t.is_empty())
         .or_else(|| title_hint.map(str::to_string))
         .unwrap_or_default();
-    match tracker.pair_direct(call_id, child, &title) {
+    let (announce, settle) = tracker.pair_direct(call_id, child, &title);
+    match announce {
         Some((child_id, call_id)) => {
             let meta = tracker
                 .child(&child_id)
@@ -1055,10 +1264,14 @@ fn pair_announce(
                 .meta_open();
             TrackerOutcome {
                 announce: Some((child_id, call_id, meta)),
+                settle,
                 ..TrackerOutcome::default()
             }
         }
-        None => TrackerOutcome::default(),
+        None => TrackerOutcome {
+            settle,
+            ..TrackerOutcome::default()
+        },
     }
 }
 
@@ -4103,12 +4316,24 @@ mod tests {
             Some(&serde_json::json!(2)),
             "the re-slice starts at the accumulated entry count"
         );
-        // The continuation call completes: end = the LAST entry index
-        // INCLUDING the new turn's traffic.
+        // The child run's own end settles the card: the closed slice covers
+        // the run's entries (prompt + both tool calls). The spawner terminal
+        // after a settled card produces nothing further (the mapped terminal
+        // update still lands with its content; the settle's meta is sticky).
         tracker
             .child_mut("ses_child")
             .unwrap()
             .record_tool("call_c2");
+        let child_done = dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            sessionID: "ses_child".into(),
+        });
+        let out = track_event(&mut tracker, &child_done, "ses_parent");
+        let settle = out.settle.expect("child end settles the card");
+        assert_eq!(settle.call_id, "call_task_2");
+        assert_eq!(settle.child_id, "ses_child");
+        let info = subagent_info(&tracker.child("ses_child").unwrap().meta_closed());
+        assert_eq!(info.get("message_start_index"), Some(&serde_json::json!(2)));
+        assert_eq!(info.get("message_end_index"), Some(&serde_json::json!(2)));
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
             base: tool_ref("ses_parent", "msg_p2", "call_task_2"),
             content: Some(vec![dto::ToolContent::Text {
@@ -4118,10 +4343,10 @@ mod tests {
             executed: None,
         });
         let out = track_event(&mut tracker, &success, "ses_parent");
-        let (_, _, meta) = out.complete.expect("completion meta");
-        let info = subagent_info(&meta);
-        assert_eq!(info.get("message_start_index"), Some(&serde_json::json!(2)));
-        assert_eq!(info.get("message_end_index"), Some(&serde_json::json!(2)));
+        assert!(
+            out.complete.is_none() && out.settle.is_none() && out.hold_terminal.is_none(),
+            "a settled card needs nothing from the spawner terminal"
+        );
     }
 
     /// The progress-metadata linkage (`metadata.sessionID` on the parent's
@@ -4234,8 +4459,8 @@ mod tests {
     }
 
     /// Drive the captured live turn through the native machinery: the
-    /// pairing, the announce, child-id updates, card lines, and the terminal
-    /// completion meta all fall out of the real event order.
+    /// pairing, the announce, child-id updates, card lines, and the
+    /// child-end settlements all fall out of the real event order.
     #[test]
     fn native_fixture_drives_pairing_announce_and_completion() {
         let events = decode_native_fixture();
@@ -4244,7 +4469,7 @@ mod tests {
         let child = "ses_efe9c6aceffeAbuU5CkcIR1kH0";
         let mut child_state = MappingState::new();
         let mut announces = Vec::new();
-        let mut completions = Vec::new();
+        let mut settles = Vec::new();
         let mut cards = 0usize;
         let mut child_updates = 0usize;
         for ev in &events {
@@ -4252,8 +4477,8 @@ mod tests {
             if let Some((_, call_id, meta)) = out.announce {
                 announces.push((call_id, meta));
             }
-            if let Some((call_id, _, meta)) = out.complete {
-                completions.push((call_id, meta));
+            if let Some(settle) = out.settle {
+                settles.push((settle.call_id, settle.child_id, settle.end));
             }
             let sid = event_session_id(ev);
             if sid == Some(child) {
@@ -4271,15 +4496,18 @@ mod tests {
                 }
             }
         }
-        // Two spawner turns (fresh + continuation) → two announces, two
-        // completion metas, all on the same child.
+        // Two spawner turns (fresh + continuation) → two announces; each
+        // run's own end (the child's execution.succeeded, which precedes
+        // the spawner terminal on the wire) settles the card once.
         assert_eq!(announces.len(), 2, "fresh + continuation announce");
-        assert_eq!(completions.len(), 2);
+        assert_eq!(settles.len(), 2, "one settlement per run");
         assert!(
             announces[0].0.starts_with("call_"),
             "announce rides the spawner call"
         );
-        assert!(completions[0].0.starts_with("call_"));
+        assert!(settles[0].0.starts_with("call_"));
+        assert_eq!(settles[0].1, child);
+        assert_eq!(settles[0].2, ChildEnd::Succeeded);
         let first = subagent_info(&announces[0].1);
         assert_eq!(
             first.get("session_id").and_then(|v| v.as_str()),
@@ -4302,7 +4530,8 @@ mod tests {
             second_start > 0,
             "continuation re-slices from the accumulated count"
         );
-        let end = subagent_info(&completions[1].1)["message_end_index"]
+        let end = subagent_info(&tracker.child(child).expect("child tracked").meta_closed())
+            ["message_end_index"]
             .as_u64()
             .unwrap();
         assert!(
@@ -4317,6 +4546,94 @@ mod tests {
             end + 1,
             "end index = the last child entry index"
         );
+    }
+
+    /// Issue #18: a dispatch-time spawner terminal (the child still running
+    /// — opencode 2.4.5's background job model) holds the card at
+    /// in_progress; the child's own end — here via its `subagent` job's
+    /// terminal status — settles it, and the settle addresses the call the
+    /// current run's open slice was announced on.
+    #[test]
+    fn job_terminal_settles_a_card_held_by_a_dispatch_time_terminal() {
+        let mut tracker = SubagentTracker::default();
+        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
+            name: "subagent".into(),
+        });
+        let _ = track_event(&mut tracker, &started, "ses_parent");
+        let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
+            sessionID: Some("ses_child".into()),
+            parentID: Some("ses_parent".into()),
+            title: Some("Child".into()),
+            ..Default::default()
+        });
+        let _ = track_event(&mut tracker, &created, "ses_parent");
+
+        // The dispatch-time success: the child has NOT ended → hold.
+        let dispatch = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
+            content: None,
+            metadata: None,
+            executed: None,
+        });
+        let out = track_event(&mut tracker, &dispatch, "ses_parent");
+        assert_eq!(
+            out.hold_terminal.as_deref(),
+            Some("call_task_1"),
+            "the dispatch-time terminal holds the card at in_progress"
+        );
+        assert!(out.complete.is_none() && out.settle.is_none());
+
+        // The child job's terminal status settles the open card.
+        let job = dto::SessionEvent::JobUpdated(dto::JobUpdated {
+            info: dto::JobInfo {
+                id: "job_1".into(),
+                sessionID: "ses_parent".into(),
+                status: "completed".into(),
+                childSessionID: Some("ses_child".into()),
+            },
+        });
+        let out = track_event(&mut tracker, &job, "ses_parent");
+        let settle = out.settle.expect("the job terminal settles the card");
+        assert_eq!(settle.call_id, "call_task_1");
+        assert_eq!(settle.child_id, "ses_child");
+        assert_eq!(settle.end, ChildEnd::Succeeded);
+        // Idempotent: a second terminal observation settles nothing.
+        let out = track_event(&mut tracker, &job, "ses_parent");
+        assert!(out.settle.is_none(), "the first end observation wins");
+        // The spawner terminal after a settled card produces nothing.
+        let out = track_event(&mut tracker, &dispatch, "ses_parent");
+        assert!(out.complete.is_none() && out.settle.is_none() && out.hold_terminal.is_none());
+    }
+
+    /// The shell tool's `tool.progress` metadata echoes the CALLING
+    /// session's own id — the linkage must never pair the parent with
+    /// itself (which would let the parent's execution terminal settle the
+    /// shell call as if it were a subagent card).
+    #[test]
+    fn progress_metadata_naming_the_parent_itself_never_pairs() {
+        let mut tracker = SubagentTracker::default();
+        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+            base: tool_ref("ses_parent", "msg_p", "call_shell"),
+            name: "bash".into(),
+        });
+        let _ = track_event(&mut tracker, &started, "ses_parent");
+        let progress = dto::SessionEvent::ToolProgress(dto::ToolProgress {
+            base: tool_ref("ses_parent", "msg_p", "call_shell"),
+            metadata: Some(dto::ToolProgressMeta {
+                sessionID: Some("ses_parent".into()),
+                status: Some("running".into()),
+                shellID: Some("sh_1".into()),
+            }),
+        });
+        let out = track_event(&mut tracker, &progress, "ses_parent");
+        assert!(out.announce.is_none(), "no self-pairing");
+        // And the parent's own execution terminal settles nothing.
+        let done = dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            sessionID: "ses_parent".into(),
+        });
+        let out = track_event(&mut tracker, &done, "ses_parent");
+        assert!(out.settle.is_none() && out.complete.is_none());
     }
 
     /// The full 0.6.0 fixture through the PARENT mapping: the spawner cards

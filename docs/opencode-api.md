@@ -831,14 +831,24 @@ plain ids/titles, reply routed to the ask's own session id.
 Transcript slice indices (Zed's `message_start_index` / `message_end_index`):
 entries = 1 per user message, 1 per distinct assistant message id, 1 per
 distinct tool call id, counted persistently across turns. The announce opens
-the slice at the current count (0 fresh / accumulated for a continuation);
-the spawner's terminal `tool_call_update` closes it with
-`message_end_index = entry_count.saturating_sub(1)` (Zed's inclusive
-last-entry convention) and carries the final output as content. The spawner's
-terminal event also sends an idle `subagent_update` (end_turn / error). Tool
-boundaries (`input.started` name, `called` name+first-string-arg) aggregate
-as title-prefixed content lines on the parent card, kept to the trailing 6,
-throttled at call boundaries only.
+the slice at the current count (0 fresh / accumulated for a continuation).
+The card SETTLES on the CHILD's own observed work end — its
+`session.execution.succeeded/failed/interrupted` or its `subagent` job's
+terminal `experimental.job.updated` status, whichever is seen first — by
+sending the idle `subagent_update` (end_turn / error / cancelled) followed
+by a settled `tool_call_update` (Completed/Failed + the closed
+`message_end_index = entry_count.saturating_sub(1)`, Zed's inclusive
+last-entry convention). Issue #18: the spawner's own tool terminal
+must NOT settle the card — on opencode 2.4.5 the spawner completes at
+DISPATCH while the child keeps working as a background job, so a premature
+settle painted the card green (completed) the moment it spawned; the
+dispatch-time terminal is instead held at `in_progress` until the child's
+end. In the classic foreground order (child terminal first, spawner terminal
+last) the settle lands at the child's end and the spawner's mapped terminal
+update still carries the final output — Zed's sticky `_meta` keeps the card
+linked. Tool boundaries (`input.started` name, `called` name+first-string-arg)
+aggregate as title-prefixed content lines on the parent card, kept to the
+trailing 6, throttled at call boundaries only.
 
 ### Background listener routing (the v0.5.0 gap fix)
 

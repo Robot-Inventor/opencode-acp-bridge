@@ -2374,6 +2374,16 @@ impl AgentService {
             }
 
             if let dto::SessionEvent::JobUpdated(j) = &event {
+                // Issue #18: a subagent job's terminal status is one of the
+                // CHILD-end observations — settle a still-open card from it
+                // before the job bookkeeping consumes the event.
+                let tracker_outcome = {
+                    let mut tracker = entry.subagents.lock().expect("subagents lock");
+                    updates::track_event(&mut tracker, &event, parent_sid)
+                };
+                if let Some(settle) = tracker_outcome.settle {
+                    self.settle_subagent_card(&req.session_id, &settle, &entry, &cx)?;
+                }
                 let mut active = entry.active_jobs.lock().expect("jobs lock");
                 if j.info.status == "running" {
                     active.insert(j.info.id.clone());
@@ -2683,12 +2693,25 @@ impl AgentService {
             if let Some((_, child_id, _)) = &completion_meta
                 && self.subagent_supported.load(Ordering::SeqCst)
             {
-                let succeeded = matches!(&event, dto::SessionEvent::ToolSuccess(_));
+                // `complete` only fires after the child's end was observed.
+                let end = {
+                    let tracker = entry.subagents.lock().expect("subagents lock");
+                    tracker
+                        .child_end(child_id)
+                        .expect("`complete` implies an observed child end")
+                };
                 cx.send_notification(acp::SessionNotification::new(
                     req.session_id.clone(),
-                    updates::subagent_idle(child_id, succeeded),
+                    updates::subagent_idle(child_id, end),
                 ))?;
             }
+            // Issue #18: the CHILD ended while the card was still open —
+            // settle it now (its spawner's dispatch-time terminal held the
+            // card at in_progress).
+            if let Some(settle) = tracker_outcome.settle {
+                self.settle_subagent_card(&req.session_id, &settle, &entry, &cx)?;
+            }
+            let hold_terminal = tracker_outcome.hold_terminal;
 
             // ---------- child events: native child-id addressing ----------
             // Child events project as `session/update` notifications
@@ -2819,7 +2842,7 @@ impl AgentService {
                             "terminal drain wait timed out"
                         );
                     }
-                    let updates = if completion_meta.is_some() {
+                    let mut updates = if completion_meta.is_some() {
                         updates::to_updates_annotated(
                             &event,
                             &mut state,
@@ -2828,6 +2851,18 @@ impl AgentService {
                     } else {
                         updates::to_updates(&event, &mut state)
                     };
+                    // Issue #18: the spawner completed at DISPATCH (the
+                    // child job still runs) — hold the card at in_progress
+                    // so Zed keeps the spinner until the child's own end.
+                    if let Some(hold) = &hold_terminal {
+                        for update in &mut updates {
+                            if let acp::SessionUpdate::ToolCallUpdate(t) = update
+                                && t.tool_call_id.0.as_ref() == hold
+                            {
+                                t.fields.status = Some(acp::ToolCallStatus::InProgress);
+                            }
+                        }
+                    }
                     // Release 0.8.0 (`--zed-git-add`): the step's snapshot
                     // diff joins the ROOT session's pending set.
                     self.collect_step_files(parent_sid, &event, &entry);
@@ -2941,6 +2976,45 @@ impl AgentService {
             self.route_child_event(&ev, child_id, child_states, entry, req, cx)
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Issue #18: settle a subagent task card from the CHILD's observed end
+    /// (its execution terminal / its `subagent` job's terminal status): the
+    /// idle `subagent_update` (capability-gated) followed by the settled
+    /// card update — terminal status + closed-slice meta, built at send time
+    /// so the slice covers the whole flushed transcript.
+    fn settle_subagent_card(
+        &self,
+        parent_sid: &acp::SessionId,
+        settle: &updates::Settle,
+        entry: &SessionEntry,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            cx.send_notification(acp::SessionNotification::new(
+                parent_sid.clone(),
+                updates::subagent_idle(&settle.child_id, settle.end),
+            ))?;
+        }
+        let meta = {
+            let tracker = entry.subagents.lock().expect("subagents lock");
+            let track = tracker
+                .child(&settle.child_id)
+                .expect("a settle only originates from a tracked child");
+            track.meta_closed()
+        };
+        cx.send_notification(acp::SessionNotification::new(
+            parent_sid.clone(),
+            updates::subagent_card_settle(&settle.call_id, &meta, settle.end),
+        ))?;
+        tracing::info!(
+            session = %parent_sid,
+            child = %settle.child_id,
+            call = %settle.call_id,
+            end = ?settle.end,
+            "subagent card settled from the child's own end"
+        );
         Ok(())
     }
 
@@ -4274,17 +4348,33 @@ impl AgentService {
         if let Some((_, child_id, _)) = &completion_meta
             && self.subagent_supported.load(Ordering::SeqCst)
         {
-            let succeeded = matches!(event, dto::SessionEvent::ToolSuccess(_));
+            // `complete` only fires after the child's end was observed.
+            let end = {
+                let tracker = entry.subagents.lock().expect("subagents lock");
+                tracker
+                    .child_end(child_id)
+                    .expect("`complete` implies an observed child end")
+            };
             if cx
                 .send_notification(acp::SessionNotification::new(
                     session_id.clone(),
-                    updates::subagent_idle(child_id, succeeded),
+                    updates::subagent_idle(child_id, end),
                 ))
                 .is_err()
             {
                 return false;
             }
         }
+        // Issue #18: the CHILD ended while the card was still open — settle
+        // it now (its spawner's dispatch-time terminal held the card).
+        if let Some(settle) = tracker_outcome.settle
+            && self
+                .settle_subagent_card(&session_id, &settle, &entry, cx)
+                .is_err()
+        {
+            return false;
+        }
+        let hold_terminal = tracker_outcome.hold_terminal;
 
         // The remote frontend's user message → `user_message_chunk` (the
         // ACP client authored its own prompt, but a REMOTE prompt's text is
@@ -4429,11 +4519,22 @@ impl AgentService {
         if matches!(event, dto::SessionEvent::UsageUpdated(_)) {
             state.context_limit = *entry.context_limit.lock().expect("context_limit lock");
         }
-        let updates = if completion_meta.is_some() {
+        let mut updates = if completion_meta.is_some() {
             updates::to_updates_annotated(event, state, completion_meta.as_ref().map(|(_, _, m)| m))
         } else {
             updates::to_updates(event, state)
         };
+        // Issue #18: hold a dispatch-time spawner terminal at in_progress
+        // until the child's own end settles the card.
+        if let Some(hold) = &hold_terminal {
+            for update in &mut updates {
+                if let acp::SessionUpdate::ToolCallUpdate(t) = update
+                    && t.tool_call_id.0.as_ref() == hold
+                {
+                    t.fields.status = Some(acp::ToolCallStatus::InProgress);
+                }
+            }
+        }
         for update in updates {
             if cx
                 .send_notification(acp::SessionNotification::new(session_id.clone(), update))
@@ -4464,7 +4565,9 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
     ) -> bool {
         let child_sid = acp::SessionId::from(child_id.to_string());
-        // Terminal events close the child's projector window.
+        // Terminal events close the child's projector window. Issue #18:
+        // they are also the CHILD-end observation — settle a still-open
+        // parent card from them.
         if matches!(
             event,
             dto::SessionEvent::ExecutionSucceeded(_)
@@ -4472,6 +4575,29 @@ impl AgentService {
                 | dto::SessionEvent::ExecutionInterrupted(_)
         ) {
             projectors.remove(&child_sid);
+            let Some(end) = updates::child_end_of(event) else {
+                return true;
+            };
+            let settle = {
+                let mut tracker = parent_entry.subagents.lock().expect("subagents lock");
+                tracker.mark_child_finished(child_id, end)
+            };
+            if let Some(settle) = settle {
+                let parent_sid = self
+                    .sessions
+                    .lock()
+                    .expect("sessions lock")
+                    .iter()
+                    .find(|(_, e)| Arc::ptr_eq(e, parent_entry))
+                    .map(|(sid, _)| sid.clone());
+                if let Some(parent_sid) = parent_sid
+                    && self
+                        .settle_subagent_card(&parent_sid, &settle, parent_entry, cx)
+                        .is_err()
+                {
+                    return false;
+                }
+            }
             return true;
         }
         let child_state = projectors.entry(child_sid.clone()).or_insert_with(|| {
@@ -7845,6 +7971,358 @@ mod tests {
         })
     }
 
+    /// Issue #18 reproduction: the opencode 2.4.5 dispatch order — the
+    /// spawner's `tool.success` completes AT DISPATCH while the child keeps
+    /// working as a background job. The card must not settle (Completed +
+    /// idle) until the child's own work actually ends.
+    #[tokio::test]
+    async fn dispatch_time_spawner_success_keeps_card_running_until_child_ends() {
+        let backend = MockBackend::new();
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, collected) = run_client(
+            svc,
+            Arc::clone(&backend),
+            move |backend, collected, cx| async move {
+                let _ = cx
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new()
+                                .subagents(acp::SubagentCapabilities::new()),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                let ns = cx
+                    .send_request(NewSessionRequest::new(test_cwd()))
+                    .block_task()
+                    .await?;
+                let parent = ns.session_id.0.as_ref().to_string();
+
+                // The prompt is buffered behind the events: the turn loop
+                // consumes the whole wire in order, dispatch-success FIRST.
+                let prompt_task = cx
+                    .send_request(PromptRequest::new(
+                        ns.session_id.clone(),
+                        vec![ContentBlock::Text(TextContent::new("use the subagent"))],
+                    ))
+                    .block_task();
+
+                // The 2.4.5 background dispatch: the spawner tool call
+                // completes while the child job continues.
+                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    name: "subagent".into(),
+                }));
+                backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    text: "{\"agent\": \"explorer\", \"description\": \"List the repo\", \"prompt\": \"go\"}"
+                        .to_string(),
+                }));
+                backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    input: serde_json::json!({"agent": "explorer", "description": "List the repo", "prompt": "go"}),
+                    executed: Some(false),
+                }));
+                backend.push(child_created(&parent));
+                backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    metadata: Some(dto::ToolProgressMeta {
+                        sessionID: Some("ses_child_1".into()),
+                        status: Some("running".into()),
+                        shellID: None,
+                    }),
+                }));
+                // THE DISPATCH-TIME SUCCESS — the child is still running.
+                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    content: Some(vec![dto::ToolContent::Text {
+                        text: "dispatched".into(),
+                    }]),
+                    metadata: None,
+                    executed: None,
+                }));
+                // Parent execution succeeds while the job runs (2.4.5).
+                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: parent.clone(),
+                }));
+
+                // The child keeps streaming AFTER the spawner completed.
+                backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                    inboxID: "msg_in_child".into(),
+                    sessionID: Some("ses_child_1".into()),
+                    item: Some(dto::InboxEventItem {
+                        kind: Some("user".into()),
+                        payload: Some(dto::InboxPayload {
+                            text: Some("You are a subagent spawned by another session.\ngo".into()),
+                            files: None,
+                        }),
+                    }),
+                }));
+                backend.push(child_tool_started("call_c1"));
+                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: "ses_child_1".into(),
+                }));
+                // Give the turn loop a beat to settle the card.
+                wait_for(&collected, |n| {
+                    n.iter().any(|x| {
+                        matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
+                            if c.message_id.as_ref().map(|m| m.0.as_ref()) == Some("msg_in_child"))
+                    })
+                })
+                .await;
+                let stop = prompt_task.await?;
+                assert_eq!(stop.stop_reason, acp::StopReason::EndTurn);
+                Ok(())
+            },
+        )
+        .await;
+        outcome.expect("client run ok");
+
+        let notifications = collected.lock().expect("collected lock");
+        let child_end_idx = notifications
+            .iter()
+            .position(|n| {
+                matches!(&n.update, acp::SessionUpdate::UserMessageChunk(c)
+                    if c.message_id.as_ref().map(|m| m.0.as_ref()) == Some("msg_in_child"))
+            })
+            .expect("child traffic exists");
+        // While the child was still working, the card must NOT be settled:
+        // no Completed tool_call_update for the spawner, no idle subagent_update.
+        let premature = notifications[..child_end_idx]
+            .iter()
+            .any(|n| match &n.update {
+                acp::SessionUpdate::ToolCallUpdate(u)
+                    if u.tool_call_id.0.as_ref() == "call_task_1"
+                        && u.fields.status == Some(acp::ToolCallStatus::Completed) =>
+                {
+                    true
+                }
+                acp::SessionUpdate::SubagentUpdate(u)
+                    if u.session_id.0.as_ref() == "ses_child_1"
+                        && matches!(
+                            &u.state,
+                            agent_client_protocol::schema::MaybeUndefined::Value(
+                                acp::StateUpdate::Idle(_)
+                            )
+                        ) =>
+                {
+                    true
+                }
+                _ => false,
+            });
+        assert!(
+            !premature,
+            "the card must not settle while the child job is still running"
+        );
+        // And after the child's own work ends, the card settles: Completed
+        // spawner update + idle subagent_update, in that order or together.
+        let settled_idx = notifications[child_end_idx..]
+            .iter()
+            .position(|n| {
+                matches!(
+                    &n.update,
+                    acp::SessionUpdate::ToolCallUpdate(u)
+                        if u.tool_call_id.0.as_ref() == "call_task_1"
+                            && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                )
+            })
+            .map(|i| child_end_idx + i)
+            .expect("the card settles completed after the child ends");
+        assert!(
+            notifications[child_end_idx..=settled_idx].iter().any(|n| matches!(
+                &n.update,
+                acp::SessionUpdate::SubagentUpdate(u)
+                    if u.session_id.0.as_ref() == "ses_child_1"
+                        && matches!(&u.state, agent_client_protocol::schema::MaybeUndefined::Value(acp::StateUpdate::Idle(_)))
+            )),
+            "the idle state accompanies the settled card"
+        );
+    }
+
+    /// Issue #18, the OTHER real-world shape: the parent turn RETURNS while
+    /// the child job still runs (quiet-probe end), and the child's own end
+    /// arrives afterwards — the background listener settles the card. Also
+    /// proves the held dispatch-time terminal never produced a Completed
+    /// update during the turn.
+    #[tokio::test]
+    async fn background_listener_settles_a_card_after_the_parent_turn_ended() {
+        let backend = MockBackend::new();
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, collected) = run_client(
+            svc,
+            Arc::clone(&backend),
+            move |backend, collected, cx| async move {
+                let _ = cx
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            ClientCapabilities::new()
+                                .subagents(acp::SubagentCapabilities::new()),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                wait_for_listener(&backend).await;
+                let ns = cx
+                    .send_request(NewSessionRequest::new(test_cwd()))
+                    .block_task()
+                    .await?;
+                let parent = ns.session_id.0.as_ref().to_string();
+
+                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    name: "subagent".into(),
+                }));
+                backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    text: "{\"agent\": \"explorer\", \"description\": \"List the repo\", \"prompt\": \"go\"}"
+                        .to_string(),
+                }));
+                backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    input: serde_json::json!({"agent": "explorer", "description": "List the repo", "prompt": "go"}),
+                    executed: Some(false),
+                }));
+                backend.push(child_created(&parent));
+                backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    metadata: Some(dto::ToolProgressMeta {
+                        sessionID: Some("ses_child_1".into()),
+                        status: Some("running".into()),
+                        shellID: None,
+                    }),
+                }));
+                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                    base: dto::ToolRef {
+                        sessionID: parent.clone(),
+                        assistantMessageID: "msg_p1".into(),
+                        id: "call_task_1".into(),
+                    },
+                    content: Some(vec![dto::ToolContent::Text {
+                        text: "dispatched".into(),
+                    }]),
+                    metadata: None,
+                    executed: None,
+                }));
+                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: parent.clone(),
+                }));
+
+                let resp = cx
+                    .send_request(PromptRequest::new(
+                        ns.session_id.clone(),
+                        vec![ContentBlock::Text(TextContent::new("use the subagent"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
+                // The turn returned while the child still ran: no settle yet.
+                assert!(
+                    !collected.lock().expect("collected lock").iter().any(|n| matches!(
+                        &n.update,
+                        acp::SessionUpdate::ToolCallUpdate(u)
+                            if u.tool_call_id.0.as_ref() == "call_task_1"
+                                && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                    )),
+                    "the dispatch-time terminal must not settle the card"
+                );
+
+                // The child's run ends AFTER the turn — the listener settles.
+                backend.remote_push(child_created(&parent));
+                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: "ses_child_1".into(),
+                }));
+                wait_for(&collected, |n| {
+                    n.iter().any(|x| {
+                        matches!(
+                            &x.update,
+                            acp::SessionUpdate::ToolCallUpdate(u)
+                                if u.tool_call_id.0.as_ref() == "call_task_1"
+                                    && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                        )
+                    })
+                })
+                .await;
+                Ok(())
+            },
+        )
+        .await;
+        outcome.expect("client run ok");
+
+        let notifications = collected.lock().expect("collected lock");
+        let settle_idx = notifications
+            .iter()
+            .position(|n| {
+                matches!(
+                    &n.update,
+                    acp::SessionUpdate::ToolCallUpdate(u)
+                        if u.tool_call_id.0.as_ref() == "call_task_1"
+                            && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                )
+            })
+            .expect("the listener settles the card");
+        let acp::SessionUpdate::ToolCallUpdate(settle) = &notifications[settle_idx].update else {
+            unreachable!()
+        };
+        let info = settle.meta.as_ref().expect("settled meta")["subagent_session_info"]
+            .as_object()
+            .expect("subagent meta object");
+        assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
+        assert_eq!(
+            info["message_end_index"],
+            serde_json::json!(0),
+            "no child traffic streamed — the closed slice degenerates to the start index"
+        );
+        assert!(
+            notifications[..settle_idx].iter().any(|n| matches!(
+                &n.update,
+                acp::SessionUpdate::SubagentUpdate(u)
+                    if u.session_id.0.as_ref() == "ses_child_1"
+                        && matches!(&u.state, agent_client_protocol::schema::MaybeUndefined::Value(acp::StateUpdate::Idle(_)))
+            )),
+            "the idle state precedes the settled card"
+        );
+    }
+
     // ======================= Release 0.7.0: --zed-git-add =======================
 
     /// A temp git repo for staging tests (+ a file-creation convenience).
@@ -8940,8 +9418,10 @@ mod tests {
                         && u.meta.is_none())
         }));
 
-        // 4. Completion: the spawner's terminal update carries the closed
-        //    meta — end = the child's transcript entries (prompt + tool = 2).
+        // 4. Completion: the CHILD's own end settles the card — the closed
+        //    meta rides the settle update (end = the child's transcript
+        //    entries: prompt + tool = 2), and the spawner's mapped terminal
+        //    follows with the final output (the settle's meta is sticky).
         let completion = notifications
             .iter()
             .find(|n| {
@@ -8951,6 +9431,7 @@ mod tests {
                         acp::SessionUpdate::ToolCallUpdate(u)
                             if u.tool_call_id.0.as_ref() == "call_task_1"
                                 && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                                    && u.meta.as_ref().and_then(|m| m.get("subagent_session_info")).is_some()
                     )
             })
             .expect("spawner call completed");
@@ -8963,11 +9444,23 @@ mod tests {
         assert_eq!(info["session_id"], serde_json::json!("ses_child_1"));
         assert_eq!(info["message_start_index"], serde_json::json!(0));
         assert_eq!(info["message_end_index"], serde_json::json!(1));
-        // The final output rides the same update.
-        assert!(matches!(
-            &cu.fields.content,
-            Some(c) if c.iter().any(|b| matches!(b, acp::ToolCallContent::Content(block) if matches!(&block.content, acp::ContentBlock::Text(t) if t.text == "found it")))
-        ));
+        // The final output rides the spawner's mapped terminal update.
+        assert!(notifications.iter().any(|n| {
+            n.session_id.0.as_ref() == "ses_mock_1"
+                && matches!(
+                    &n.update,
+                    acp::SessionUpdate::ToolCallUpdate(u)
+                        if u.tool_call_id.0.as_ref() == "call_task_1"
+                            && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                            && u.fields.content.as_ref().is_some_and(|c| c.iter().any(|b| matches!(
+                                b,
+                                acp::ToolCallContent::Content(block) if matches!(
+                                    &block.content,
+                                    acp::ContentBlock::Text(t) if t.text == "found it"
+                                )
+                            )))
+                )
+        }));
         // Release 0.9.0: the child's idle snapshot rides a parent
         // `subagent_update`, so the card settles on a completed indicator.
         assert!(notifications.iter().any(|n| {
@@ -9112,6 +9605,11 @@ mod tests {
                     content: None,
                     metadata: None,
                     executed: None,
+                }));
+                // Wire-faithful (both captures): the child's run ends BEFORE
+                // the spawner terminal — its end settles the card.
+                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: "ses_child_1".into(),
                 }));
                 backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
                     base: dto::ToolRef {
