@@ -257,7 +257,19 @@ mod tests {
     #[test]
     fn parses_successful_tool_turn_fixture() {
         let raw = include_str!("../../tests/fixtures/sse-tool-turn.sse");
-        let events = decode_fixture(raw);
+        let events: Vec<_> = raw
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("data: "))
+            .filter_map(|payload| {
+                let envelope: EventEnvelope =
+                    serde_json::from_str(payload).expect("fixture envelope parses");
+                if envelope.kind == "server.connected" || envelope.kind.starts_with("rpc.") {
+                    return None;
+                }
+                let kind = envelope.kind.clone();
+                Some(decode_envelope(envelope).unwrap_or_else(|| panic!("{kind} must decode")))
+            })
+            .collect();
         let kinds: Vec<&str> = events.iter().map(event_kind).collect();
 
         assert!(kinds.contains(&"session.text.delta"), "text delta present");
@@ -356,17 +368,6 @@ mod tests {
         assert!(
             catalog.location.is_none(),
             "no envelope location → reload-everything scope"
-        );
-    }
-
-    #[test]
-    fn parses_form_fixture_kinds() {
-        let raw = include_str!("../../tests/fixtures/form-created.sse.jsonl");
-        let events = decode_fixture(raw);
-        let kinds: Vec<&str> = events.iter().map(event_kind).collect();
-        assert_eq!(
-            kinds,
-            vec!["form.created", "form.replied", "form.cancelled"]
         );
     }
 

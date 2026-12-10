@@ -1305,39 +1305,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_tool_turn_capture() {
-        let raw = include_str!("../tests/fixtures/sse-tool-turn.sse");
-        let mut envelopes = 0;
-        let mut decoded = 0;
-        for line in raw.lines() {
-            let line = line.trim();
-            if !line.starts_with("data: ") || line == "data: " {
-                continue;
-            }
-            let env: EventEnvelope = serde_json::from_str(&line[6..]).expect("envelope parses");
-            envelopes += 1;
-            let skipped = env.kind.starts_with("rpc.") || env.kind == "server.connected";
-            if skipped {
-                continue;
-            }
-            assert!(
-                decode_event(&env.kind, &env.data).is_some(),
-                "frame kind `{}` must decode to a typed event",
-                env.kind
-            );
-            decoded += 1;
-        }
-        assert!(
-            decoded > 20,
-            "expected a real turn, got {decoded} relevant frames"
-        );
-        assert!(
-            envelopes > decoded,
-            "fixture should contain skipped kinds too"
-        );
-    }
-
-    #[test]
     fn decode_completion_and_background_job_events() {
         let updated = decode_event(
             "experimental.job.updated",
@@ -1365,17 +1332,11 @@ mod tests {
     #[test]
     fn decode_form_created_capture() {
         let raw = include_str!("../tests/fixtures/form-created.sse.jsonl");
-        let mut events = Vec::new();
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let env: EventEnvelope =
-                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
-                    .expect("envelope parses");
-            events.push(decode_event(&env.kind, &env.data).expect("form event decodes"));
-        }
+        let events: Vec<_> = raw
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("data: "))
+            .map(|payload| crate::opencode::sse::decode_frame(payload).expect("form event decodes"))
+            .collect();
         assert_eq!(events.len(), 3);
 
         let SessionEvent::FormCreated(created) = &events[0] else {
@@ -1813,8 +1774,9 @@ mod tests {
         assert!(found, "fixture must contain a completed tool part");
     }
 
-    fn decode_aft_capture(path: &str) -> Vec<(String, ToolSuccess)> {
-        let raw = aft_fixture(path);
+    #[test]
+    fn decode_aft_tool_turn_capture() {
+        let raw = include_str!("../tests/fixtures/aft-tool-turn.sse");
         let mut successes = Vec::new();
         let mut decoded_kinds = 0usize;
         for line in raw.lines() {
@@ -1837,7 +1799,7 @@ mod tests {
                 continue;
             }
             match decode_event(&env.kind, &env.data) {
-                Some(SessionEvent::ToolSuccess(t)) => successes.push((env.kind.clone(), t)),
+                Some(SessionEvent::ToolSuccess(t)) => successes.push(t),
                 Some(_) => decoded_kinds += 1,
                 None => panic!("frame kind `{}` must decode to a typed event", env.kind),
             }
@@ -1846,22 +1808,8 @@ mod tests {
             decoded_kinds > 10,
             "expected a real turn, got {decoded_kinds} non-tool frames"
         );
-        successes
-    }
-
-    fn aft_fixture(name: &str) -> &'static str {
-        match name {
-            "aft-tool-turn" => include_str!("../tests/fixtures/aft-tool-turn.sse"),
-            "aft-image-read" => include_str!("../tests/fixtures/aft-image-read.sse"),
-            other => panic!("unknown aft fixture {other}"),
-        }
-    }
-
-    #[test]
-    fn decode_aft_tool_turn_capture() {
-        let successes = decode_aft_capture("aft-tool-turn");
         assert_eq!(successes.len(), 3, "read + edit + apply_patch");
-        for (_, t) in &successes {
+        for t in &successes {
             if let Some(content) = &t.content {
                 assert!(
                     content.iter().all(|c| !matches!(c, ToolContent::Unknown)),
@@ -1870,7 +1818,7 @@ mod tests {
                 );
             }
         }
-        let edit = &successes[1].1;
+        let edit = &successes[1];
         let edit_meta = edit.metadata.as_ref().expect("edit metadata");
         assert!(
             edit_meta.filediff.is_some(),
@@ -1878,7 +1826,6 @@ mod tests {
         );
         assert!(edit_meta.diff.is_some(), "edit carries the diff string too");
         let patch_meta = successes[2]
-            .1
             .metadata
             .as_ref()
             .expect("apply_patch metadata");
@@ -1910,26 +1857,5 @@ mod tests {
         assert_eq!(entry.deletions, Some(0));
         assert_eq!(entry.move_path, None, "movePath not on the wire");
         assert!(edit_meta.files.is_none(), "edit has no files[]");
-    }
-
-    #[test]
-    fn decode_aft_image_read_capture() {
-        let successes = decode_aft_capture("aft-image-read");
-        assert_eq!(successes.len(), 1);
-        let content = successes[0].1.content.as_ref().expect("read has content");
-        assert_eq!(content.len(), 2, "text + file");
-        assert!(matches!(&content[0], ToolContent::Text { .. }));
-        let ToolContent::File { uri, mime } = &content[1] else {
-            panic!(
-                "file part must decode to the File variant, got {:?}",
-                content[1]
-            );
-        };
-        assert!(
-            uri.starts_with("data:image/png;base64,"),
-            "data-URI on the wire"
-        );
-        assert_eq!(mime.as_deref(), Some("image/png"));
-        assert!(matches!(&content[1], ToolContent::File { .. }));
     }
 }

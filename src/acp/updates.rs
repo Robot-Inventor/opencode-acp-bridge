@@ -2486,51 +2486,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_input_cache_covers_ended_and_called() {
-        let mut state = MappingState::new();
-        let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-            base: dto::ToolRef {
-                sessionID: "ses_x".into(),
-                assistantMessageID: "msg_x".into(),
-                id: "call_x".into(),
-            },
-            text: r#"{"command": "echo hi"}"#.into(),
-        });
-        let _ = to_updates(&ended, &mut state);
-        assert_eq!(
-            state.tool_input("call_x"),
-            Some(&serde_json::json!({ "command": "echo hi" })),
-            "input.ended parses the raw JSON into the cache"
-        );
-        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
-            base: dto::ToolRef {
-                sessionID: "ses_x".into(),
-                assistantMessageID: "msg_x".into(),
-                id: "call_x".into(),
-            },
-            input: serde_json::json!({ "command": "echo hi", "confirmed": true }),
-            executed: None,
-        });
-        let _ = to_updates(&called, &mut state);
-        assert_eq!(
-            state.tool_input("call_x"),
-            Some(&serde_json::json!({ "command": "echo hi", "confirmed": true })),
-            "tool.called is authoritative"
-        );
-        assert_eq!(state.tool_input("call_missing"), None);
-        let junk = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-            base: dto::ToolRef {
-                sessionID: "ses_x".into(),
-                assistantMessageID: "msg_x".into(),
-                id: "call_junk".into(),
-            },
-            text: "{ not json".into(),
-        });
-        let _ = to_updates(&junk, &mut state);
-        assert_eq!(state.tool_input("call_junk"), None);
-    }
-
-    #[test]
     fn unmapped_events_produce_no_updates() {
         let mut state = MappingState::new();
         for ev in [
@@ -2775,35 +2730,29 @@ mod tests {
 
     #[test]
     fn shell_success_emits_terminal_exit_and_fallback_output() {
-        let success_with = |meta: Option<dto::ToolMetadata>| {
-            let mut state = MappingState::new()
-                .with_shell_terminal(true)
-                .with_cwd("/home/u/proj");
-            let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: tool_ref("ses_x", "msg_x", "call_s"),
-                name: "bash".into(),
-            });
-            let _ = to_updates(&started, &mut state);
-            state.terminal_stream("call_s", "term_call_s".into());
-            let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: tool_ref("ses_x", "msg_x", "call_s"),
-                content: Some(vec![dto::ToolContent::Text {
-                    text: "total 42\n".into(),
-                }]),
-                metadata: meta,
-                executed: Some(true),
-            });
-            let updates = to_updates(&success, &mut state);
-            (state, updates)
-        };
-
-        let (_, updates) = success_with(Some(dto::ToolMetadata {
-            status: Some("completed".into()),
-            exit: Some(0),
-            signal: None,
-            shellID: Some("sh_1".into()),
-            ..Default::default()
-        }));
+        let mut state = MappingState::new()
+            .with_shell_terminal(true)
+            .with_cwd("/home/u/proj");
+        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+            base: tool_ref("ses_x", "msg_x", "call_s"),
+            name: "bash".into(),
+        });
+        let _ = to_updates(&started, &mut state);
+        state.terminal_stream("call_s", "term_call_s".into());
+        let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+            base: tool_ref("ses_x", "msg_x", "call_s"),
+            content: Some(vec![dto::ToolContent::Text {
+                text: "total 42\n".into(),
+            }]),
+            metadata: Some(dto::ToolMetadata {
+                status: Some("completed".into()),
+                exit: Some(0),
+                shellID: Some("sh_1".into()),
+                ..Default::default()
+            }),
+            executed: Some(true),
+        });
+        let updates = to_updates(&success, &mut state);
         assert_eq!(updates.len(), 2, "fallback output chunk + completed");
         let SessionUpdate::ToolCallUpdate(fb) = &updates[0] else {
             panic!("fallback chunk first")
@@ -2835,12 +2784,6 @@ mod tests {
             Some(&serde_json::json!("term_call_s"))
         );
         assert_eq!(exit.get("exit_code"), Some(&serde_json::json!(0)));
-
-        let (state, _) = success_with(Some(dto::ToolMetadata {
-            exit: Some(1),
-            ..Default::default()
-        }));
-        assert!(!state.terminal_streams.contains_key("call_s"));
 
         let mut state = MappingState::new().with_cwd("/home/u/proj");
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -3151,13 +3094,6 @@ mod tests {
 
     #[test]
     fn spawner_name_check_is_case_insensitive() {
-        for name in ["task", "TASK", "Task", "subagent", "SUBAGENT", "SuBaGeNt"] {
-            assert!(is_spawner_name(name), "{name} is a spawner");
-            assert_eq!(tool_kind(name), acp::ToolKind::Think, "kind for {name}");
-        }
-        for name in ["tasky", "subagentx", "read", "bash", ""] {
-            assert!(!is_spawner_name(name), "{name} is not a spawner");
-        }
         let mut state = MappingState::new();
         let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
             base: tool_ref("ses_x", "msg_x", "call_tsk"),

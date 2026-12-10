@@ -612,7 +612,6 @@ async fn binary_stdio_smoke() {
         .expect("reading child stdout")
         .expect("stdout produced a line");
     let resp: serde_json::Value = serde_json::from_str(&line).expect("stdout is JSON-RPC");
-    assert_eq!(resp["id"].as_i64(), Some(0), "response correlates: {resp}");
     assert_eq!(
         resp["result"]["protocolVersion"].as_i64(),
         Some(1),

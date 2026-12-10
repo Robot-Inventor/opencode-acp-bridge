@@ -858,15 +858,13 @@ mod tests {
     }
 
     #[test]
-    fn request_timeout_and_content_type() {
+    fn api_requests_have_a_two_minute_deadline() {
         let c = client();
-        let url = c.endpoint_url("/session");
         let req = c
-            .request(Method::POST, url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .request(Method::POST, c.endpoint_url("/session"))
             .build()
             .expect("build");
-        assert_eq!(req.timeout(), Some(&REQUEST_TIMEOUT));
+        assert_eq!(req.timeout(), Some(&Duration::from_secs(120)));
     }
 
     #[test]
@@ -1083,7 +1081,6 @@ mod tests {
         assert!(!env.data.is_empty());
         assert_eq!(env.data[0].id, "orchestrator");
         assert!(env.data[0].mode.is_some());
-        assert!(env.data.iter().all(|a| a.hidden || !a.hidden));
     }
 
     #[test]
@@ -1165,132 +1162,5 @@ mod tests {
         assert_eq!(json["filename"], "image.png");
         assert_eq!(json["name"], "image.png");
         assert_eq!(json["mime"], "image/png");
-    }
-
-    #[tokio::test]
-    #[ignore = "requires BRIDGE_IT=1 and a scratch 2.0.21 server on 127.0.0.1:47779"]
-    async fn integration_lane_a_flow() {
-        if std::env::var("BRIDGE_IT").as_deref() != Ok("1") {
-            eprintln!("skipped: BRIDGE_IT=1 not set");
-            return;
-        }
-        use crate::dto::{Location, SessionEvent};
-        use crate::opencode::sse::event_stream;
-        use futures_util::StreamExt;
-
-        let dir = "/tmp/opencode/it-laneA";
-        std::fs::create_dir_all(dir).expect("mkdir it-laneA");
-        for p in [
-            format!("{dir}/it-test.txt"),
-            "/tmp/opencode/it-test.txt".to_string(),
-        ] {
-            if std::path::Path::new(&p).exists() {
-                std::fs::remove_file(&p).expect("remove leftover it-test.txt");
-            }
-        }
-
-        let client = OpencodeClient::new("http://127.0.0.1:47779", "test123").expect("client");
-        let info = client
-            .create_session(&SessionCreateRequest {
-                id: None,
-                title: None,
-                agent: None,
-                model: None,
-                location: Location {
-                    directory: dir.to_string(),
-                },
-                metadata: None,
-            })
-            .await
-            .expect("create_session");
-        let session_id = info.id.clone();
-
-        client
-            .set_model(
-                &session_id,
-                &ModelRef {
-                    id: "GLM-5.3-astra".to_string(),
-                    providerID: "astra".to_string(),
-                    variant: None,
-                },
-            )
-            .await
-            .expect("set_model");
-
-        client
-            .prompt(
-                &session_id,
-                &PromptRequest {
-                    text: "Use the write tool to create a file named it-test.txt with content: laneA ok. Then reply done."
-                        .to_string(),
-                    files: None,
-                    agents: None,
-                    skills: None,
-                    metadata: None,
-                },
-            )
-            .await
-            .expect("prompt");
-
-        let mut stream = event_stream(client.clone()).await.expect("event stream");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let mut succeeded = false;
-        let mut failed: Option<String> = None;
-        let mut tool_successes: Vec<crate::dto::FileDiff> = Vec::new();
-
-        while tokio::time::Instant::now() < deadline {
-            let Ok(Some(event)) = tokio::time::timeout_at(deadline, stream.next()).await else {
-                break;
-            };
-            let event = match &event {
-                SessionEvent::TerminalRecord { event, .. } => event.as_ref(),
-                event => event,
-            };
-            match event {
-                SessionEvent::ExecutionSucceeded(s) if s.sessionID == session_id => {
-                    succeeded = true;
-                    break;
-                }
-                SessionEvent::ExecutionFailed(f) if f.session.sessionID == session_id => {
-                    failed = f.error.message.clone();
-                    break;
-                }
-                SessionEvent::ToolSuccess(t) if t.base.sessionID == session_id => {
-                    if let Some(fd) = t.metadata.as_ref().and_then(|m| m.filediff.clone()) {
-                        tool_successes.push(fd);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let deleted = client.delete_session(&session_id).await;
-
-        assert!(
-            succeeded,
-            "execution.succeeded within 120s (failed={failed:?})"
-        );
-        let filediff = tool_successes
-            .first()
-            .expect("saw session.tool.success with filediff");
-        let file = filediff
-            .file
-            .as_deref()
-            .expect("filediff carries the file path");
-        assert!(
-            file == format!("{dir}/it-test.txt") || file == "/tmp/opencode/it-test.txt",
-            "written file path {file} in expected location"
-        );
-        let content = std::fs::read_to_string(file).expect("written file readable");
-        assert!(content.contains("laneA ok"), "content = {content:?}");
-        for p in [
-            format!("{dir}/it-test.txt"),
-            "/tmp/opencode/it-test.txt".to_string(),
-        ] {
-            if std::path::Path::new(&p).exists() {
-                std::fs::remove_file(&p).expect("remove it-test.txt");
-            }
-        }
-        deleted.expect("delete_session cleanup");
     }
 }

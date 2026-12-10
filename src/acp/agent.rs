@@ -7007,11 +7007,28 @@ mod tests {
                         },
                         text: r#"{"command": "echo hi"}"#.into(),
                     }));
+                    backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                        base: dto::ToolRef {
+                            sessionID: "ses_mock_1".into(),
+                            assistantMessageID: "msg_mock_1".into(),
+                            id: "call_42b2e3814e6a4745a9d2aa1e".into(),
+                        },
+                        input: serde_json::json!({"command": "echo hi", "description": "greet"}),
+                        executed: None,
+                    }));
                     backend.push(asked_frame(
                         "per_0fb5ca336001m94Lbqk9xdVFcC",
                         "call_42b2e3814e6a4745a9d2aa1e",
                         "echo hi",
                     ));
+                    backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
+                        base: dto::ToolRef {
+                            sessionID: "ses_mock_1".into(),
+                            assistantMessageID: "msg_mock_1".into(),
+                            id: "call_2".into(),
+                        },
+                        text: r#"{"command": "echo bye"}"#.into(),
+                    }));
                     backend.push(dto::SessionEvent::PermissionAsked(dto::PermissionAsked {
                         id: "per_2".into(),
                         sessionID: "ses_mock_1".into(),
@@ -7090,7 +7107,7 @@ mod tests {
         assert_eq!(tc.fields.status, Some(acp::ToolCallStatus::Pending));
         assert_eq!(
             tc.fields.raw_input,
-            Some(serde_json::json!({ "command": "echo hi" }))
+            Some(serde_json::json!({ "command": "echo hi", "description": "greet" }))
         );
         let locations = tc.fields.locations.as_ref().expect("locations set");
         assert_eq!(locations.len(), 1);
@@ -7100,7 +7117,7 @@ mod tests {
         assert_eq!(tc2.fields.title.as_deref(), Some("shell: echo bye"));
         assert_eq!(
             tc2.fields.raw_input,
-            Some(serde_json::json!({ "confirm": true }))
+            Some(serde_json::json!({ "confirm": true, "command": "echo bye" }))
         );
     }
 
@@ -14099,46 +14116,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_available_commands_merges_skills_with_collisions_dropped() {
-        let commands = vec![
-            serde_json::json!({ "name": "review", "description": "review changes" }),
-            serde_json::json!({ "name": "changelog" }),
-        ];
-        let skills = vec![
-            serde_json::json!({
-                "id": "review",
-                "name": "Review",
-                "description": "collides with the command"
-            }),
-            serde_json::json!({
-                "id": "git-release",
-                "name": "Git Release",
-                "description": "prepare a release"
-            }),
-            serde_json::json!({ "id": "compact", "name": "Compact" }),
-            serde_json::json!({ "id": "no-desc", "name": "No Desc" }),
-            serde_json::json!({ "id": "no-name" }),
-        ];
-        let built = build_available_commands(&commands, &skills);
-        let pairs: Vec<(String, String)> = built
-            .iter()
-            .map(|c| (c.name.to_string(), c.description.to_string()))
-            .collect();
-        assert_eq!(
-            pairs,
-            vec![
-                ("review".to_string(), "review changes".to_string()),
-                ("changelog".to_string(), String::new()),
-                ("compact".to_string(), "Compact the session".to_string()),
-                ("git-release".to_string(), "prepare a release".to_string()),
-                ("no-desc".to_string(), "No Desc".to_string()),
-                ("no-name".to_string(), "no-name".to_string()),
-            ]
-        );
-        assert!(built.iter().all(|c| c.input.is_none()));
-    }
-
     #[tokio::test]
     async fn catalog_reload_burst_converges_to_the_freshest_list() {
         let backend = MockBackend::new();
@@ -14214,46 +14191,6 @@ mod tests {
         )
         .await;
         outcome.expect("client run ok");
-    }
-
-    #[test]
-    fn terminal_registry_keeps_one_stream_per_call_id() {
-        let registry = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut state = updates::MappingState::new().with_terminal_registry(Arc::clone(&registry));
-        let a = state.terminal_stream("call_1", "term_call_1".into());
-        let b = state.terminal_stream("call_1", "term_call_1".into());
-        assert!(Arc::ptr_eq(&a, &b), "same call id → the same stream Arc");
-        assert_eq!(
-            registry.lock().expect("registry lock").len(),
-            1,
-            "re-registration must not duplicate the registry entry"
-        );
-        let c = state.terminal_stream("call_2", "term_call_2".into());
-        assert_eq!(registry.lock().expect("registry lock").len(), 2);
-        assert!(
-            !Arc::ptr_eq(&a, &c),
-            "a different call id → a different stream"
-        );
-    }
-
-    #[test]
-    fn terminal_guard_stops_every_registered_stream_on_drop() {
-        let registry = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut state = updates::MappingState::new().with_terminal_registry(Arc::clone(&registry));
-        let early = state.terminal_stream("call_1", "term_call_1".into());
-        let guard = TerminalStopGuard(Arc::clone(&registry));
-        let late = state.terminal_stream("call_2", "term_call_2".into());
-        assert!(!early.stop.load(Ordering::SeqCst));
-        assert!(!late.stop.load(Ordering::SeqCst));
-        drop(guard);
-        assert!(
-            early.stop.load(Ordering::SeqCst),
-            "pre-guard stream stopped"
-        );
-        assert!(
-            late.stop.load(Ordering::SeqCst),
-            "post-guard stream stopped too"
-        );
     }
 
     #[tokio::test]

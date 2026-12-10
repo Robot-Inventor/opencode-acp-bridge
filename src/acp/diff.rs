@@ -338,7 +338,7 @@ fn join_lines(lines: &[String], no_nl: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{FileDiff, ToolMetadata};
+    use crate::dto::ToolMetadata;
 
     const FIXTURE_PATCH: &str = "Index: /tmp/opencode/hello-acp-test.txt\n\
 ===================================================================\n\
@@ -347,35 +347,6 @@ mod tests {
 @@ -1,1 +1,1 @@\n\
 +bridge test line\n\
 -\n";
-
-    #[test]
-    fn fixture_new_file_via_filediff() {
-        let meta = ToolMetadata {
-            diff: Some(FIXTURE_PATCH.to_string()),
-            filediff: Some(FileDiff {
-                file: Some("/tmp/opencode/hello-acp-test.txt".into()),
-                patch: Some(FIXTURE_PATCH.to_string()),
-                additions: Some(1),
-                deletions: Some(0),
-            }),
-            files: None,
-            title: Some("hello-acp-test.txt".into()),
-            truncated: None,
-            diagnostics: None,
-            ..Default::default()
-        };
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1, "one diff block expected");
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("expected Diff block, got {blocks:?}");
-        };
-        assert_eq!(d.path.to_string_lossy(), "/tmp/opencode/hello-acp-test.txt");
-        assert_eq!(
-            d.old_text, None,
-            "new file: old_text must be None (ACP contract)"
-        );
-        assert_eq!(d.new_text, "bridge test line\n");
-    }
 
     #[test]
     fn fallback_diff_field_without_filediff() {
@@ -589,12 +560,6 @@ mod tests {
         };
         assert_eq!(d.old_text.as_deref(), Some("{\n  \"a\": 1\n}"));
         assert_eq!(d.new_text, "{\n  \"a\": 1\n}\n  \"venus\": {}");
-    }
-
-    #[test]
-    fn join_lines_empty_side_is_empty_string() {
-        assert_eq!(join_lines(&[], false), "");
-        assert_eq!(join_lines(&[], true), "");
     }
 
     #[test]

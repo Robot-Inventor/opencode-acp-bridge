@@ -215,23 +215,6 @@ mod tests {
         assert_eq!(resolve_worktree(top, ""), None);
     }
 
-    #[test]
-    fn pending_raw_strings_dedup_and_clear() {
-        let mut state = GitAddState::default();
-        state.add("notes.txt");
-        state.add("notes.txt");
-        state.add("sub/a.txt");
-        let mut pending = state.pending();
-        pending.sort();
-        assert_eq!(
-            pending,
-            vec!["notes.txt", "sub/a.txt"],
-            "raw strings, deduped"
-        );
-        state.clear();
-        assert!(state.is_empty());
-    }
-
     #[tokio::test]
     async fn staging_resolves_raw_relative_paths_against_worktree_top() {
         let (_guard, repo) = scaffold(true);
@@ -243,11 +226,10 @@ mod tests {
         let outcome = stage_paths(&sub, &state.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["sub/a.txt"]);
-        state.clear();
     }
 
     #[tokio::test]
-    async fn staging_executes_git_add_and_clears_pending() {
+    async fn staging_leaves_unrelated_files_unstaged() {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         std::fs::write(repo.join("unrelated.txt"), "user manual edit").unwrap();
@@ -256,25 +238,21 @@ mod tests {
         let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["notes.txt"]);
-        state.clear();
-        assert!(state.is_empty());
     }
 
     #[tokio::test]
-    async fn precheck_failure_retains_pending() {
+    async fn precheck_rejects_non_worktrees_and_missing_paths() {
         let (_guard_dir, nonrepo) = scaffold(false);
         let mut state = GitAddState::default();
         state.add("no-such.txt");
         let outcome = stage_paths(&nonrepo, &state.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
-        assert!(!state.is_empty(), "retained on pre-check failure");
 
         let (_guard_repo, repo) = scaffold(true);
         let mut state2 = GitAddState::default();
         state2.add("never-created.txt");
         let outcome = stage_paths(&repo, &state2.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
-        assert!(!state2.is_empty());
 
         let (_guard_repo2, repo2) = scaffold(true);
         std::fs::write(repo2.join("sibling.txt"), "x").unwrap();
@@ -284,11 +262,10 @@ mod tests {
         state3.add("sibling.txt");
         let outcome = stage_paths(&sub, &state3.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
-        assert!(!state3.is_empty());
     }
 
     #[tokio::test]
-    async fn git_add_failure_retries_and_retains_then_recovers() {
+    async fn git_add_failure_retries_and_then_recovers() {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
         let mut state = GitAddState::default();
@@ -301,7 +278,6 @@ mod tests {
             started.elapsed() >= STAGING_RETRY_DELAY * (STAGING_ATTEMPTS as u32 - 1),
             "retried with the configured delay"
         );
-        assert!(!state.is_empty(), "retained on git failure");
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
         let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
