@@ -17,7 +17,7 @@
 //! [`OpenCodeBackend::interrupt`] and answers `StopReason::Cancelled`
 //! (ACP v1 requirement for `session/cancel`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -452,14 +452,10 @@ struct SessionEntry {
     /// set — the per-turn loop's own subscription already delivers them, and
     /// a second projection would duplicate every notification.
     in_turn: AtomicBool,
-    /// Release 0.5.0: the inbox message id of the in-flight local turn's
-    /// enqueued user message (from the prompt POST response, when the
-    /// backend reports it). The background listener matches
-    /// `session.inbox.enqueued` against it and consumes the id on match, so
-    /// the LOCAL user message can never project as a remote
-    /// `user_message_chunk` — even when the listener processes it after the
-    /// local turn already ended.
+    /// Inbox ID reported by the local submission, used for cancellation.
     local_inbox_id: Mutex<Option<String>>,
+    remote_inbox: Mutex<RemoteInbox>,
+    inbox_changed: tokio::sync::Notify,
     /// Release 0.6.0: the subagent tracker of this (parent) session — pairs
     /// the session's spawner tool calls (`task`/`subagent`) with their child
     /// sessions and holds the persistent per-child state (entry counts,
@@ -512,18 +508,163 @@ impl CompletionProbe {
     }
 }
 
-struct InTurnGuard(Arc<SessionEntry>);
+#[derive(Default)]
+struct RemoteInbox {
+    pending: VecDeque<(String, dto::InboxPayload)>,
+    delivered: VecDeque<String>,
+    finished: VecDeque<String>,
+    background_execution_has_delivery: Option<bool>,
+}
 
-impl InTurnGuard {
-    fn new(entry: Arc<SessionEntry>) -> Self {
-        entry.in_turn.store(true, Ordering::Release);
-        Self(entry)
+impl RemoteInbox {
+    const LIMIT: usize = 1024;
+
+    fn observe<'a>(&mut self, event: &'a dto::SessionEvent) -> Option<&'a str> {
+        match event {
+            dto::SessionEvent::InboxEnqueued(inbox) => {
+                let item = inbox
+                    .item
+                    .as_ref()
+                    .filter(|item| item.kind.as_deref() == Some("user"))?;
+                let payload = item.payload.as_ref()?;
+                let id = &inbox.inboxID;
+                if !self.finished.contains(id) && !self.pending.iter().any(|(key, _)| key == id) {
+                    self.pending.push_back((id.clone(), payload.clone()));
+                    if self.pending.len() > Self::LIMIT {
+                        self.pending.pop_front();
+                    }
+                }
+                Some(id)
+            }
+            dto::SessionEvent::InboxDelivered(inbox) => {
+                let id = &inbox.inboxID;
+                if !self.finished.contains(id) && !self.delivered.contains(id) {
+                    self.delivered.push_back(id.clone());
+                    if self.delivered.len() > Self::LIMIT {
+                        self.delivered.pop_front();
+                    }
+                }
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(&mut self, id: &str) {
+        self.pending.retain(|(key, _)| key != id);
+        self.delivered.retain(|key| key != id);
+        if !self.finished.iter().any(|key| key == id) {
+            self.finished.push_back(id.to_owned());
+            if self.finished.len() > Self::LIMIT {
+                self.finished.pop_front();
+            }
+        }
+    }
+
+    fn take_delivered(&mut self, id: &str) -> Option<dto::InboxPayload> {
+        if !self.is_delivered(id) {
+            return None;
+        }
+        let index = self.pending.iter().position(|(key, _)| key == id)?;
+        let (_, payload) = self.pending.remove(index)?;
+        self.finish(id);
+        Some(payload)
+    }
+
+    fn is_delivered(&self, id: &str) -> bool {
+        self.delivered.iter().any(|key| key == id)
+    }
+
+    fn is_ready(&self, id: &str) -> bool {
+        self.is_delivered(id) && self.pending.iter().any(|(key, _)| key == id)
+    }
+
+    fn background_starts_user_turn(&mut self, event: &dto::SessionEvent) -> bool {
+        match event {
+            dto::SessionEvent::ExecutionStarted(_) => {
+                self.background_execution_has_delivery = Some(false);
+            }
+            dto::SessionEvent::ExecutionSucceeded(_)
+            | dto::SessionEvent::ExecutionFailed(_)
+            | dto::SessionEvent::ExecutionInterrupted(_) => {
+                self.background_execution_has_delivery = None;
+            }
+            dto::SessionEvent::InboxDelivered(_) => {
+                return match &mut self.background_execution_has_delivery {
+                    Some(has_delivery) => !std::mem::replace(has_delivery, true),
+                    None => false,
+                };
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn publish_ready(
+        &mut self,
+        session_id: &acp::SessionId,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        for id in self.delivered.clone() {
+            if let Some(payload) = self.take_delivered(&id) {
+                publish_inbox_message(&payload, &id, session_id, cx)?;
+            }
+        }
+        Ok(())
     }
 }
 
-impl Drop for InTurnGuard {
+fn publish_inbox_message(
+    payload: &dto::InboxPayload,
+    id: &str,
+    session_id: &acp::SessionId,
+    cx: &ConnectionTo<Client>,
+) -> Result<(), AcpError> {
+    if let Some(text) = &payload.text {
+        let chunk = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
+            .message_id(id);
+        cx.send_notification(acp::SessionNotification::new(
+            session_id.clone(),
+            acp::SessionUpdate::UserMessageChunk(chunk),
+        ))?;
+    }
+    for file in payload.files.iter().flatten() {
+        if let Some(update) = replay::user_file_link(file, id) {
+            cx.send_notification(acp::SessionNotification::new(session_id.clone(), update))?;
+        }
+    }
+    Ok(())
+}
+
+struct InTurnGuard<'a> {
+    entry: Arc<SessionEntry>,
+    session_id: &'a acp::SessionId,
+    cx: &'a ConnectionTo<Client>,
+}
+
+impl<'a> InTurnGuard<'a> {
+    fn new(
+        entry: Arc<SessionEntry>,
+        session_id: &'a acp::SessionId,
+        cx: &'a ConnectionTo<Client>,
+    ) -> Self {
+        {
+            let _inbox = entry.remote_inbox.lock().expect("remote inbox lock");
+            entry.in_turn.store(true, Ordering::Release);
+        }
+        Self {
+            entry,
+            session_id,
+            cx,
+        }
+    }
+}
+
+impl Drop for InTurnGuard<'_> {
     fn drop(&mut self) {
-        self.0.in_turn.store(false, Ordering::Release);
+        let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
+        self.entry.in_turn.store(false, Ordering::Release);
+        let _ = inbox.publish_ready(self.session_id, self.cx);
     }
 }
 
@@ -1019,6 +1160,8 @@ impl AgentService {
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
+                remote_inbox: Mutex::default(),
+                inbox_changed: tokio::sync::Notify::new(),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 // A brand-new session is a ROOT by construction — the ACP
                 // client never creates subagent (child) sessions.
@@ -1175,6 +1318,8 @@ impl AgentService {
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
+                remote_inbox: Mutex::default(),
+                inbox_changed: tokio::sync::Notify::new(),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
                 is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
@@ -1649,6 +1794,8 @@ impl AgentService {
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
+                remote_inbox: Mutex::default(),
+                inbox_changed: tokio::sync::Notify::new(),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: info.parentID.clone(),
                 is_known_root: info.parentID.is_none(),
@@ -1813,6 +1960,8 @@ impl AgentService {
                 switch_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
+                remote_inbox: Mutex::default(),
+                inbox_changed: tokio::sync::Notify::new(),
                 subagents: Mutex::new(updates::SubagentTracker::default()),
                 parent_id: session_info.as_ref().and_then(|i| i.parentID.clone()),
                 is_known_root: session_info.as_ref().is_some_and(|i| i.parentID.is_none()),
@@ -1886,7 +2035,7 @@ impl AgentService {
         // this is set (the per-turn loop's own subscription delivers them).
         // The guard clears the flag on EVERY exit path, including the
         // cancel drain.
-        let _in_turn = InTurnGuard::new(Arc::clone(&entry));
+        let _in_turn = InTurnGuard::new(Arc::clone(&entry), &req.session_id, &cx);
 
         // ACP prompt block → opencode prompt body mapping (official 2.0.21
         // adapter semantics): Text appends to `text`; Image / ResourceLink /
@@ -2056,6 +2205,11 @@ impl AgentService {
                 ));
             }
         };
+        entry
+            .remote_inbox
+            .lock()
+            .expect("remote inbox lock")
+            .publish_ready(&req.session_id, &cx)?;
         // Release 0.8.5: slash-command routing — official
         // `detectSlashCommand` + catalog. `/compact` is a builtin; a listed
         // command runs as a command; an advertised skill id (Release 0.9.0)
@@ -2151,13 +2305,15 @@ impl AgentService {
                 return responder.respond_with_internal_error(format!("prompt failed: {e}"));
             }
         };
-        // Remember the enqueued user message's inbox id: the background
-        // listener matches `session.inbox.enqueued` against it (consuming
-        // the id on match) so the LOCAL user message never projects as a
-        // remote user chunk — regardless of when the listener processes it.
-        if let Some(id) = inbox_id.filter(|id| !id.is_empty()) {
-            *entry.local_inbox_id.lock().expect("inbox lock") = Some(id);
+        let inbox_id = inbox_id.filter(|id| !id.is_empty());
+        if let Some(id) = &inbox_id {
+            entry
+                .remote_inbox
+                .lock()
+                .expect("remote inbox lock")
+                .finish(id);
         }
+        *entry.local_inbox_id.lock().expect("inbox lock") = inbox_id;
         if entry.cancel.load(Ordering::Acquire) {
             let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
             let _ = tokio::join!(
@@ -2347,6 +2503,16 @@ impl AgentService {
                 continue;
             }
             let event_sid = updates::event_session_id(&event).map(str::to_string);
+            if event_sid.as_deref() == Some(parent_sid) {
+                entry
+                    .remote_inbox
+                    .lock()
+                    .expect("remote inbox lock")
+                    .observe(&event);
+                if let dto::SessionEvent::InboxDelivered(delivery) = &event {
+                    Self::publish_turn_delivery(&entry, delivery, &req.session_id, &cx).await?;
+                }
+            }
 
             // ---------- session filter ----------
             // `session.created` owns its own handling: children of THIS
@@ -3118,6 +3284,8 @@ impl AgentService {
         req: &acp::PromptRequest,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
+        let child_session = acp::SessionId::from(child_id.to_string());
+        let registered_inbox = self.project_registered_child_inbox(event, &child_session, cx)?;
         let child_state = child_states.entry(child_id.to_string()).or_insert_with(|| {
             updates::MappingState::new()
                 .with_no_aft(self.no_aft)
@@ -3139,13 +3307,15 @@ impl AgentService {
                 // pairing lands.
                 Some(track) => {
                     track.buffer(event.clone());
-                    (Vec::new(), None)
+                    return Ok(());
                 }
                 None => (Vec::new(), None),
             }
         };
-        let child_session = acp::SessionId::from(child_id.to_string());
         for update in child_updates {
+            if registered_inbox && matches!(update, acp::SessionUpdate::UserMessageChunk(_)) {
+                continue;
+            }
             cx.send_notification(acp::SessionNotification::new(child_session.clone(), update))?;
         }
         if let Some((call_id, content)) = card {
@@ -3159,6 +3329,68 @@ impl AgentService {
             ))?;
         }
         Ok(())
+    }
+
+    async fn publish_turn_delivery(
+        entry: &SessionEntry,
+        delivery: &dto::InboxDelivered,
+        session_id: &acp::SessionId,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        let id = &delivery.inboxID;
+        if let Ok(result) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            loop {
+                let changed = entry.inbox_changed.notified();
+                {
+                    let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
+                    if let Some(payload) = inbox.take_delivered(id) {
+                        return publish_inbox_message(&payload, id, session_id, cx);
+                    }
+                    if inbox.finished.contains(id) {
+                        return Ok(());
+                    }
+                }
+                changed.await;
+            }
+        })
+        .await
+        {
+            result?;
+        }
+        Ok(())
+    }
+
+    fn project_registered_child_inbox(
+        &self,
+        event: &dto::SessionEvent,
+        session_id: &acp::SessionId,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<bool, AcpError> {
+        if !matches!(
+            event,
+            dto::SessionEvent::InboxEnqueued(_) | dto::SessionEvent::InboxDelivered(_)
+        ) {
+            return Ok(false);
+        }
+        let Some(entry) = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get(session_id)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
+        if let Some(id) = inbox.observe(event) {
+            entry.inbox_changed.notify_waiters();
+            if !entry.in_turn.load(Ordering::Acquire)
+                && let Some(payload) = inbox.take_delivered(id)
+            {
+                publish_inbox_message(&payload, id, session_id, cx)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Wave 3 permission bridging: turn a `permission.asked` event into an
@@ -4365,22 +4597,27 @@ impl AgentService {
         // child's stream, drop here.
         if let Some((parent_id, _title)) = child_parents.get(session_id) {
             let parent_sid = acp::SessionId::from(parent_id.clone());
-            let Some(parent_entry) = self
+            let child_sid = acp::SessionId::from(session_id.to_string());
+            if self
+                .project_registered_child_inbox(event, &child_sid, cx)
+                .is_err()
+            {
+                return false;
+            }
+            let parent_entry = self
                 .sessions
                 .lock()
                 .expect("sessions lock")
                 .get(&parent_sid)
-                .cloned()
-            else {
-                // The parent is not registered with this client — no view.
-                return true;
-            };
-            if parent_entry.in_turn.load(Ordering::Acquire) {
-                return true;
+                .cloned();
+            if let Some(parent_entry) = parent_entry {
+                if parent_entry.in_turn.load(Ordering::Acquire) {
+                    return true;
+                }
+                return self
+                    .route_background_child(event, session_id, &parent_entry, projectors, cx)
+                    .await;
             }
-            return self
-                .route_background_child(event, session_id, &parent_entry, projectors, cx)
-                .await;
         }
 
         let session_id = acp::SessionId::from(session_id.to_string());
@@ -4395,6 +4632,32 @@ impl AgentService {
         else {
             return true;
         };
+
+        let (ready_prompt, stage_remote_turn) = {
+            let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
+            let stage = inbox.background_starts_user_turn(event);
+            let id = inbox.observe(event);
+            if id.is_some() {
+                entry.inbox_changed.notify_waiters();
+            }
+            let ready = id.filter(|id| inbox.is_ready(id));
+            (
+                ready,
+                stage && ready.is_some() && !entry.in_turn.load(Ordering::Acquire),
+            )
+        };
+        if let Some(id) = ready_prompt {
+            if stage_remote_turn {
+                self.stage_pending(&session_id, Some(child_parents)).await;
+            }
+            let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
+            if !entry.in_turn.load(Ordering::Acquire)
+                && let Some(payload) = inbox.take_delivered(id)
+            {
+                return publish_inbox_message(&payload, id, &session_id, cx).is_ok();
+            }
+            return true;
+        }
 
         // A local turn owns the session's stream: the per-turn loop already
         // delivers these events. Drop — never project (a projection here
@@ -4469,98 +4732,16 @@ impl AgentService {
         }
         let hold_terminal = tracker_outcome.hold_terminal;
 
-        // The remote frontend's user message → `user_message_chunk` (the
-        // ACP client authored its own prompt, but a REMOTE prompt's text is
-        // invisible without this). The LOCAL turn's own message never
-        // projects: its inbox id (recorded by the turn loop from the prompt
-        // POST response) is matched and consumed here — the match still
-        // fires when the listener processes the event after the local turn
-        // already ended.
         if let dto::SessionEvent::InboxEnqueued(inbox) = event {
-            // Release 0.8.1 (`--show-synthetic`): the wire discriminates
-            // inbox items by `item.type` — `user` / `synthetic` /
-            // `compaction` / `move` (live-verified 2026-10-03 on 2.0.21
-            // via POST /api/session/{id}/synthetic: the item carries
-            // {type, payload{text, description?, metadata?}, delivery}).
-            // The dto was decoding `type` into `kind` since Release 0.5.0;
-            // the listener only ever acted on "user" — synthetic items
-            // were already never rendered nor staged. This block makes the
-            // four-kind contract EXPLICIT and adds the opt-in rendering.
-            let kind = match inbox.item.as_ref().and_then(|i| i.kind.as_deref()) {
-                Some(kind) => kind,
-                // Unknown / absent item kind — conservative: never render,
-                // never stage.
-                None => return true,
-            };
-            // Control-plane items are not messages: never rendered and
-            // never staged, whatever the flag.
-            if kind == "compaction" || kind == "move" {
-                return true;
-            }
-            let is_synthetic = kind == "synthetic";
-            // System-injected messages render ONLY with `--show-synthetic`.
-            if is_synthetic && !self.show_synthetic {
-                return true;
-            }
-            let Some(text) = inbox
-                .item
-                .as_ref()
-                .and_then(|i| i.payload.as_ref())
-                .and_then(|p| p.text.clone())
-            else {
-                return true;
-            };
-            // Staging guard (Release 0.8.1 — UNCONDITIONAL, deliberately
-            // NOT gated behind `--show-synthetic`): only a genuine `user`
-            // item is a user-initiated prompt. Synthetic items are
-            // injected by the server/plugins (background bash completions,
-            // subagent-completion notifications) and must never trigger
-            // turn-scoped staging.
-            if !is_synthetic {
-                {
-                    let mut local = entry.local_inbox_id.lock().expect("inbox lock");
-                    if local.as_deref() == Some(inbox.inboxID.as_str()) {
-                        *local = None;
-                        return true;
-                    }
-                }
-                // Release 0.7.0 (`--zed-git-add`): a REMOTE user prompt
-                // stages the previous turn's tracked writes (LOCAL prompts
-                // were already staged by the prompt handler before the
-                // POST — this branch is unreachable for them: the local
-                // inbox id above is consumed on match).
-                self.stage_pending(&session_id, Some(&child_parents)).await;
-                tracing::debug!(session = %session_id, "remote turn: user message chunk");
-            } else {
-                tracing::debug!(session = %session_id, "remote turn: synthetic message chunk (--show-synthetic)");
-            }
-            // Release 0.7.2: the server forwards the prompt's `files` in the
-            // inbox payload (live-verified) — RE-EMIT them as ResourceLink
-            // chunks after the text chunk (same inbox id → Zed merges) so a
-            // remote frontend's @-attachments stay visible.
-            let text_chunk =
-                acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
-                    .message_id(inbox.inboxID.as_str());
-            let mut updates = vec![acp::SessionUpdate::UserMessageChunk(text_chunk)];
-            for file in inbox
-                .item
-                .as_ref()
-                .and_then(|i| i.payload.as_ref())
-                .and_then(|p| p.files.as_ref())
-                .into_iter()
-                .flatten()
+            if self.show_synthetic
+                && let Some(payload) = inbox
+                    .item
+                    .as_ref()
+                    .filter(|item| item.kind.as_deref() == Some("synthetic"))
+                    .and_then(|item| item.payload.as_ref())
+                    .filter(|payload| payload.text.is_some())
             {
-                if let Some(update) = replay::user_file_link(file, &inbox.inboxID) {
-                    updates.push(update);
-                }
-            }
-            for update in updates {
-                if cx
-                    .send_notification(acp::SessionNotification::new(session_id.clone(), update))
-                    .is_err()
-                {
-                    return false;
-                }
+                return publish_inbox_message(payload, &inbox.inboxID, &session_id, cx).is_ok();
             }
             return true;
         }
@@ -4739,12 +4920,19 @@ impl AgentService {
                 }
                 Some(track) => {
                     track.buffer(event.clone());
-                    (Vec::new(), None)
+                    return true;
                 }
                 None => (Vec::new(), None),
             }
         };
+        let Ok(registered_inbox) = self.project_registered_child_inbox(event, &child_sid, cx)
+        else {
+            return false;
+        };
         for update in child_updates {
+            if registered_inbox && matches!(update, acp::SessionUpdate::UserMessageChunk(_)) {
+                continue;
+            }
             if cx
                 .send_notification(acp::SessionNotification::new(child_sid.clone(), update))
                 .is_err()
@@ -5701,6 +5889,13 @@ mod tests {
         /// subscriptions never see it.
         fn remote_push(&self, event: dto::SessionEvent) {
             let _ = self.remote_tx.lock().expect("tx lock").send(event);
+        }
+
+        fn remote_deliver(&self, session_id: &str, inbox_id: &str) {
+            self.remote_push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                sessionID: session_id.into(),
+                inboxID: inbox_id.into(),
+            }));
         }
 
         /// Release 0.5.0: how many live background subscriptions exist
@@ -8890,27 +9085,50 @@ mod tests {
                 let _sid = ns.session_id;
                 wait_for_listener(&backend).await;
 
-                // A REMOTE frontend's turn 1: the model's step snapshot diff
-                // lists r.txt (the listener routes it into the pending set).
+                let enqueue = |id: &str, text: &str| {
+                    backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                        inboxID: id.into(),
+                        sessionID: Some("ses_mock_1".into()),
+                        item: Some(dto::InboxEventItem {
+                            kind: Some("user".into()),
+                            payload: Some(dto::InboxPayload {
+                                text: Some(text.into()),
+                                files: None,
+                            }),
+                        }),
+                    }));
+                };
+                let start = || {
+                    backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: "ses_mock_1".into(),
+                    }))
+                };
+                enqueue("msg_remote_1", "remote turn one");
+                start();
+                backend.remote_deliver("ses_mock_1", "msg_remote_1");
                 backend.remote_push(step_ended("ses_mock_1", "msg_r1", Some(vec!["r.txt"])));
                 std::fs::write(repo.join("r.txt"), "hello2").unwrap();
+                enqueue("msg_steer", "steer remote turn one");
+                backend.remote_deliver("ses_mock_1", "msg_steer");
+                wait_for(&collected, |n| {
+                    n.iter().any(|x| {
+                        matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
+                        if c.message_id.as_ref().map(|m| m.0.as_ref()) == Some("msg_steer"))
+                    })
+                })
+                .await;
+                assert!(
+                    staged_files(&repo).is_empty(),
+                    "a steer does not stage current writes"
+                );
+
                 backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
                 }));
 
-                // The remote user's NEXT prompt (inbox user, not the local
-                // suppressed id) stages the pending set before projecting.
-                backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_remote_2".into(),
-                    sessionID: Some("ses_mock_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("remote turn two".into()),
-                            files: None,
-                        }),
-                    }),
-                }));
+                enqueue("msg_remote_2", "remote turn two");
+                start();
+                backend.remote_deliver("ses_mock_1", "msg_remote_2");
                 wait_for(&collected, |n| {
                     n.iter().any(|x| {
                         matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
@@ -9010,6 +9228,10 @@ mod tests {
                     }),
                 }),
             }));
+            backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: "ses_mock_1".into(),
+            }));
+            backend.remote_deliver("ses_mock_1", "msg_user_1");
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
                     matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
@@ -9110,7 +9332,7 @@ mod tests {
             );
             // The real user prompt stages the pending set as usual.
             backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_user_2".into(),
+                    inboxID: "msg_user_2".into(),
                 sessionID: Some("ses_mock_1".into()),
                 item: Some(dto::InboxEventItem {
                     kind: Some("user".into()),
@@ -9120,6 +9342,10 @@ mod tests {
                     }),
                 }),
             }));
+            backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: "ses_mock_1".into(),
+            }));
+            backend.remote_deliver("ses_mock_1", "msg_user_2");
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
                     matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
@@ -9232,6 +9458,7 @@ mod tests {
                     }),
                 }),
             }));
+            backend.remote_deliver("ses_child_1", "msg_dispatch");
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
                     matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
@@ -15265,6 +15492,7 @@ mod tests {
                 backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
                 }));
+                backend.remote_deliver("ses_mock_1", "msg_remote_1");
                 // Release 0.8.4: make the remote session's model KNOWN so the
                 // config-options refresh caches its context limit (the usage
                 // update below is gated on it).
@@ -15479,6 +15707,7 @@ mod tests {
                         }),
                     }),
                 }));
+                backend.remote_deliver("ses_mock_1", "msg_remote_att");
                 backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
                 }));
@@ -15529,8 +15758,9 @@ mod tests {
     /// already delivers them) — no double push. After the turn, the
     /// listener is alive again and projects fresh events.
     #[tokio::test]
-    async fn background_drops_events_during_local_turn() {
+    async fn local_turn_shows_external_prompt_once_at_delivery() {
         let backend = MockBackend::new();
+        backend.set_prompt_inbox("msg_own_prompt");
         let svc = Arc::new(AgentService::new(
             Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
         ));
@@ -15559,19 +15789,28 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "prompt never recorded");
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            // A second frontend's turn on the SAME session, arriving while
-            // the local turn runs: the listener must drop every event.
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_remote_during".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("remote during local".into()),
-                        files: None,
+            let enqueue = |id: &str, text: &str| {
+                dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                    inboxID: id.into(),
+                    sessionID: Some("ses_mock_1".into()),
+                    item: Some(dto::InboxEventItem {
+                        kind: Some("user".into()),
+                        payload: Some(dto::InboxPayload {
+                            text: Some(text.into()),
+                            files: None,
+                        }),
                     }),
-                }),
+                })
+            };
+            backend.remote_push(enqueue("msg_own_prompt", "local prompt"));
+            backend.push(enqueue("msg_own_prompt", "local prompt"));
+            backend.remote_deliver("ses_mock_1", "msg_own_prompt");
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_own_prompt".into(),
+                sessionID: "ses_mock_1".into(),
             }));
+            backend.remote_push(enqueue("msg_remote_queued", "queued until after local"));
+            backend.push(enqueue("msg_remote_queued", "queued until after local"));
             backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
                 base: dto::OrdinalRef {
                     sessionID: "ses_mock_1".into(),
@@ -15595,14 +15834,49 @@ mod tests {
                 },
                 delta: "local text".into(),
             }));
+            wait_for(&collected, |notifications| {
+                notifications.iter().any(|notification| matches!(
+                    &notification.update,
+                    acp::SessionUpdate::AgentMessageChunk(chunk)
+                        if matches!(&chunk.content, acp::ContentBlock::Text(text) if text.text == "local text")
+                ))
+            })
+            .await;
+            assert!(!collected.lock().expect("collected lock").iter().any(|notification| {
+                matches!(notification.update, acp::SessionUpdate::UserMessageChunk(_))
+            }));
+
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_remote_during".into(),
+                sessionID: "ses_mock_1".into(),
+            }));
+            backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
+                base: dto::OrdinalRef {
+                    sessionID: "ses_mock_1".into(),
+                    assistantMessageID: "msg_local_1".into(),
+                    ordinal: Some(0),
+                },
+                delta: "response to external prompt".into(),
+            }));
+            let early_response = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                wait_for(&collected, |notifications| {
+                    notifications.iter().any(|notification| matches!(
+                        &notification.update,
+                        acp::SessionUpdate::AgentMessageChunk(chunk)
+                            if matches!(&chunk.content, acp::ContentBlock::Text(text) if text.text == "response to external prompt")
+                    ))
+                }),
+            ).await;
+            assert!(early_response.is_err(), "response overtook the background enqueue");
+            backend.remote_push(enqueue("msg_remote_during", "remote during local"));
+            backend.remote_deliver("ses_mock_1", "msg_remote_during");
             backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
             let prompt = pending.block_task().await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            // The listener must be ALIVE after the local turn: a fresh
-            // remote event projects (waiting for it also proves the
-            // during-local pushes were processed BEFORE it — and dropped).
+            backend.remote_deliver("ses_mock_1", "msg_remote_queued");
             backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
                 base: dto::OrdinalRef {
                     sessionID: "ses_mock_1".into(),
@@ -15626,10 +15900,6 @@ mod tests {
 
         let notifications = collected.lock().expect("collected lock");
         let remote_text = |n: &SessionNotification| match &n.update {
-            acp::SessionUpdate::UserMessageChunk(c) => match &c.content {
-                acp::ContentBlock::Text(t) => t.text.contains("remote during local"),
-                _ => false,
-            },
             acp::SessionUpdate::AgentMessageChunk(c) => match &c.content {
                 acp::ContentBlock::Text(t) => t.text.contains("remote-during-local"),
                 _ => false,
@@ -15638,8 +15908,38 @@ mod tests {
         };
         assert!(
             !notifications.iter().any(remote_text),
-            "no remote-turn event may project while the local turn is in flight"
+            "the background stream must not project assistant output during the local turn"
         );
+        let user_chunks: Vec<_> = notifications
+            .iter()
+            .enumerate()
+            .filter_map(|(index, n)| match &n.update {
+                acp::SessionUpdate::UserMessageChunk(chunk) => Some((index, chunk)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_chunks.len(), 2, "{user_chunks:?}");
+        for ((prompt_index, chunk), (id, prompt, response)) in user_chunks.into_iter().zip([
+            (
+                "msg_remote_during",
+                "remote during local",
+                "response to external prompt",
+            ),
+            (
+                "msg_remote_queued",
+                "queued until after local",
+                "remote-after text",
+            ),
+        ]) {
+            assert_eq!(chunk.message_id.as_ref().unwrap().0.as_ref(), id);
+            assert!(matches!(&chunk.content, acp::ContentBlock::Text(text) if text.text == prompt));
+            let response_index = notifications.iter().position(|n| matches!(
+                &n.update,
+                acp::SessionUpdate::AgentMessageChunk(chunk)
+                    if matches!(&chunk.content, acp::ContentBlock::Text(text) if text.text == response)
+            )).expect("external prompt response");
+            assert!(prompt_index < response_index);
+        }
         // The LOCAL turn streamed exactly its own text once.
         let local_chunks: Vec<&acp::ContentChunk> = notifications
             .iter()

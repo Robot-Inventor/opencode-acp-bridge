@@ -168,10 +168,6 @@ impl OpenCodeBackend for HttpBackend {
                     }),
                     metadata: None,
                 };
-                // Release 0.5.0: report the enqueued user message's inbox id —
-                // the background listener matches `session.inbox.enqueued`
-                // against it so the LOCAL user message never projects as a
-                // remote user chunk.
                 let inbox = client.prompt(&session_id, &req).await?;
                 Ok((!inbox.id.is_empty()).then_some(inbox.id))
             }

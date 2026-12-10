@@ -699,15 +699,17 @@ probe confirmed the server fans every event out to all subscribers).
    ignored. CHILD (subagent) sessions are not registered but route via
    their PARENT's entry — see the [native subagent section](#native-subagent-sessions-release-060) below.
 3. Session HAS an in-flight LOCAL turn (`in_turn` flag, set by the turn loop
-   around its full lifecycle including the cancel drain) → the event is
-   DROPPED, no state, no push: the turn loop's own subscription delivers it.
+   around its full lifecycle including the cancel drain) → the background
+   listener retains inbox events for correlation; the turn loop projects
+   events from its own subscription.
 4. Otherwise → projected (below).
 
 ### Projection surface (byte-compatible with the turn loop's push)
 
-- `session.inbox.enqueued` with a `user` item → one `user_message_chunk`
-  (text + the inbox id as `messageId`) — the remote frontend's prompt text,
-  which the ACP client cannot otherwise see.
+- `session.inbox.enqueued` with a `user` item supplies the text and attachments.
+  The matching `session.inbox.delivered` makes them visible as
+  `user_message_chunk` updates sharing the inbox ID as `messageId`. This
+  applies both during a local turn and while idle.
 - Text/reasoning deltas → `agent_message_chunk` / `agent_thought_chunk`.
 - Tool events → declaration-before-update via the same `MappingState`
   machinery (introduce-on-first-sight: a tool first seen after a frozen
@@ -730,26 +732,18 @@ probe confirmed the server fans every event out to all subscribers).
 
 ### Suppression of the local user message
 
-The turn loop records the enqueued user message's inbox id (from the prompt
-POST response) on the session entry; the listener matches
-`session.inbox.enqueued` against it (consuming the id on match) and drops it.
-The local user message can therefore never project as a remote user chunk —
-even when the listener processes it after the local turn already ended. The
-ACP client drafted its own prompt; a second user entry would be a duplicate.
+The turn loop records the inbox ID returned by the local POST before
+projecting inbox events. Both subscribers use it to suppress the local
+prompt echo, including events processed after the local turn ends.
 
 ### Known degraded edge (documented, not fixed)
 
-The wire serializes executions per session (a prompt during an active turn
-is queued), so remote and local turns cannot interleave mid-execution on the
-same session. The in-turn gate still drops events processed while a local
-turn is in flight, which covers the queued-remote-turn window and the local
-turn's own tail. Residual loss — no worse than today's full loss:
-
-- Events emitted by a remote turn that races a local turn on the SAME
-  session are dropped (the local turn's own stream delivers its events).
-- Tools first seen after the frozen window get synthesized declarations
-  (introduce-on-first-sight), but any input JSON emitted during the freeze
-  is missed.
+If an SSE disconnect leaves either inbox event unobserved, the bridge
+does not backfill the prompt from history. When an enqueue was seen only by
+the background stream, the turn stream waits up to 250 ms before forwarding
+later output. If the enqueue takes longer to arrive, the prompt can appear
+after the first response chunk. Tools first seen after an in-flight turn
+still get synthesized declarations (introduce-on-first-sight).
 
 ## Governance for lanes
 
@@ -945,10 +939,10 @@ covered by construction, with zero tool-name bookkeeping.
   `--is-inside-work-tree` — the top IS the guard). `..` segments normalize
   in both relative and absolute forms; anything escaping the worktree top or
   the session cwd is never staged.
-- Staging triggers (Release 0.7.0 shape, unchanged): the LOCAL
+- Staging triggers: the LOCAL
   `session/prompt` handler BEFORE the POST, and the background listener's
-  `session.inbox.enqueued` handler for user items that are NOT the local
-  turn's own suppressed inbox id.
+  first `session.inbox.delivered` of a remote execution when it belongs to an
+  external user prompt.
 - **User-initiated guard (Release 0.8.0):** a prompt that is NOT user-
   initiated never stages. A CHILD session's own prompt never stages — its
   steps already accumulated under the ROOT's set — detected via EITHER the

@@ -449,13 +449,6 @@ pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<Se
             // Kept as its own arm so the mapping is explicit and greppable.
             vec![]
         }
-        // inbox enqueued: the PER-TURN path never surfaces the user's own
-        // message (the ACP client authored the local prompt and shows its
-        // own draft). The remote-turn user chunk is produced by the
-        // background listener (agent.rs), which handles the same event
-        // before the generic mapping.
-        dto::SessionEvent::InboxEnqueued(_) => vec![],
-
         // ---------- scheduling / maintenance ----------
         dto::SessionEvent::RetryScheduled(r) => {
             let mut obj = serde_json::Map::new();
@@ -2082,6 +2075,7 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         // Release 0.5.0: inbox events ride their session id (the payload's
         // `sessionID` is optional on the wire; absent → unroutable).
         dto::SessionEvent::InboxEnqueued(e) => e.sessionID.as_deref(),
+        dto::SessionEvent::InboxDelivered(e) => Some(&e.sessionID),
         // Release 0.8.5: form events ride their session id.
         dto::SessionEvent::FormCreated(f) => Some(&f.form.sessionID),
         dto::SessionEvent::FormReplied(f) => Some(&f.sessionID),

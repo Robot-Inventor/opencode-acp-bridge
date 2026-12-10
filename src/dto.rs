@@ -289,12 +289,7 @@ pub struct InboxPayload {
 }
 
 /// `session.inbox.enqueued` — a message entered the session's inbox
-/// (Releases: 0.5.0 background listener). The bridge decodes this event so
-/// the remote-turn pusher can surface the REMOTE frontend's user message as
-/// an ACP `user_message_chunk` (the ACP client's own prompt is its draft —
-/// the local user message never projects: it is matched by inbox id). The
-/// item `type` discriminates the message kind; only `"user"` items carry a
-/// payload the ACP user-chunk mapping can use.
+/// The item supplies the message content; `InboxDelivered` confirms delivery.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboxEnqueued {
     pub inboxID: String,
@@ -302,6 +297,12 @@ pub struct InboxEnqueued {
     pub sessionID: Option<String>,
     #[serde(default)]
     pub item: Option<InboxEventItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InboxDelivered {
+    pub inboxID: String,
+    pub sessionID: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1459,6 +1460,7 @@ pub enum SessionEvent {
     /// frontend's user message); the per-turn mapping layer maps it to
     /// nothing (the ACP client authored the local prompt itself).
     InboxEnqueued(InboxEnqueued),
+    InboxDelivered(InboxDelivered),
     // forms (Release 0.8.5)
     /// `form.created` — a form was raised (the `question` tool's
     /// forms.ask). Consumed by the agent layer as an `elicitation/create`
@@ -1545,6 +1547,7 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
         "session.agent.selected" => parse(kind, data).map(SessionEvent::AgentSelected),
         "session.model.selected" => parse(kind, data).map(SessionEvent::ModelSelected),
         "session.inbox.enqueued" => parse(kind, data).map(SessionEvent::InboxEnqueued),
+        "session.inbox.delivered" => parse(kind, data).map(SessionEvent::InboxDelivered),
         "form.created" => parse(kind, data).map(SessionEvent::FormCreated),
         "form.replied" => parse(kind, data).map(SessionEvent::FormReplied),
         "form.cancelled" => parse(kind, data).map(SessionEvent::FormCancelled),
@@ -1582,10 +1585,7 @@ mod tests {
 
     /// The full successful tool turn capture must decode end-to-end: every
     /// frame parses as an envelope, every ACP-relevant kind decodes.
-    /// Skipped-by-design kinds: plugin `rpc.*`, `server.connected`,
-    /// `session.inbox.delivered` (delivery confirmations replay the enqueued
-    /// message — the bridge maps `session.inbox.enqueued` and would push the
-    /// user chunk twice).
+    /// Skipped-by-design kinds: plugin `rpc.*` and `server.connected`.
     #[test]
     fn decode_tool_turn_capture() {
         let raw = include_str!("../tests/fixtures/sse-tool-turn.sse");
@@ -1598,11 +1598,7 @@ mod tests {
             }
             let env: EventEnvelope = serde_json::from_str(&line[6..]).expect("envelope parses");
             envelopes += 1;
-            let skipped = env.kind.starts_with("rpc.")
-                || matches!(
-                    env.kind.as_str(),
-                    "server.connected" | "session.inbox.delivered"
-                );
+            let skipped = env.kind.starts_with("rpc.") || env.kind == "server.connected";
             if skipped {
                 continue;
             }
