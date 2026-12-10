@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema as acp;
@@ -24,6 +24,80 @@ use super::{replay, updates};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = dto::SessionEvent> + Send>>;
+
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(method = "_session/steering", response = serde_json::Value)]
+#[serde(transparent)]
+struct SteeringRequest(acp::PromptRequest);
+
+enum PromptResponder {
+    Client {
+        responder: Responder<acp::PromptResponse>,
+        cancel_epoch: u64,
+    },
+    Steering {
+        started: Option<(
+            Responder<serde_json::Value>,
+            tokio::sync::OwnedMutexGuard<()>,
+        )>,
+        cancel_epoch: u64,
+        session_id: acp::SessionId,
+        cx: ConnectionTo<Client>,
+    },
+}
+
+impl PromptResponder {
+    fn started(&mut self) -> Result<(), AcpError> {
+        if let Self::Steering { started, .. } = self
+            && let Some((responder, _serial)) = started.take()
+        {
+            responder.respond(serde_json::json!({"outcome": "startedNewTurn"}))?;
+        }
+        Ok(())
+    }
+
+    fn respond(self, response: acp::PromptResponse) -> Result<(), AcpError> {
+        match self {
+            Self::Client { responder, .. } => responder.respond(response),
+            detached => detached.finish(serde_json::json!({"result": response})),
+        }
+    }
+
+    fn respond_with_error(self, error: AcpError) -> Result<(), AcpError> {
+        match self {
+            Self::Client { responder, .. } => responder.respond_with_error(error),
+            detached => detached.finish(serde_json::json!({"error": error})),
+        }
+    }
+
+    fn respond_with_internal_error(self, message: impl Into<String>) -> Result<(), AcpError> {
+        self.respond_with_error(AcpError::internal_error().data(message.into()))
+    }
+
+    fn finish(self, result: serde_json::Value) -> Result<(), AcpError> {
+        if let Self::Steering {
+            started,
+            session_id,
+            cx,
+            ..
+        } = self
+        {
+            if let Some((responder, _serial)) = started {
+                responder.respond(serde_json::json!({"outcome": "failed"}))?;
+            } else {
+                cx.send_notification(acp::SessionNotification::new(
+                    session_id,
+                    acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().meta(
+                        serde_json::Map::from_iter([("opencode/steering".into(), result)]),
+                    )),
+                ))?;
+            }
+        }
+        Ok(())
+    }
+}
 
 pub type SessionList = (Vec<dto::SessionInfo>, Option<String>);
 
@@ -48,6 +122,7 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         text: &str,
         files: &[dto::PromptFile],
         skills: &[String],
+        resume: Option<bool>,
     ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>>;
 
     fn interrupt(&self, session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>>;
@@ -130,6 +205,13 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         Box::pin(async { Ok(HashSet::new()) })
     }
 
+    fn has_pending_permissions(
+        &self,
+        _session_id: &str,
+    ) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
         let _ = session_id;
         Box::pin(async { Ok(true) })
@@ -142,6 +224,15 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
         let _ = (session_id, local_inbox_id);
         Box::pin(async { Ok(()) })
+    }
+
+    fn cancel_inbox_item(
+        &self,
+        session_id: &str,
+        inbox_id: &str,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let _ = (session_id, inbox_id);
+        Box::pin(async { anyhow::bail!("single-item inbox cancellation is unavailable") })
     }
 
     fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
@@ -289,6 +380,7 @@ struct DiscoveredChild {
 
 struct SessionEntry {
     cancel: AtomicBool,
+    cancel_epoch: AtomicU64,
     background_cancel_done: AtomicBool,
     active_jobs: Mutex<HashSet<String>>,
     cwd: String,
@@ -297,6 +389,8 @@ struct SessionEntry {
     model: Mutex<Option<dto::ModelRef>>,
     model_defaults: SessionModelDefaults,
     switch_lock: tokio::sync::Mutex<()>,
+    steering_lock: Arc<tokio::sync::Mutex<()>>,
+    turn_lock: tokio::sync::Mutex<()>,
     in_turn: AtomicBool,
     local_inbox_id: Mutex<Option<String>>,
     remote_inbox: Mutex<RemoteInbox>,
@@ -442,6 +536,10 @@ impl RemoteInbox {
                     }
                 }
                 Some(id)
+            }
+            dto::SessionEvent::InboxCancelled(inbox) => {
+                self.finish(&inbox.inboxID);
+                None
             }
             _ => None,
         }
@@ -798,23 +896,27 @@ impl AgentService {
                 {
                     let svc = Arc::clone(&self);
                     async move |req: acp::PromptRequest, responder, cx| {
-                        if let Some(entry) = svc
+                        let cancel_epoch = svc
                             .sessions
                             .lock()
                             .expect("sessions lock")
                             .get(&req.session_id)
-                            .cloned()
-                        {
-                            entry.cancel.store(false, Ordering::Release);
-                            entry.background_cancel_done.store(true, Ordering::Release);
-                        }
+                            .map_or(0, |entry| entry.cancel_epoch.load(Ordering::Acquire));
                         let svc = Arc::clone(&svc);
                         let cx_task = cx.clone();
                         cx.spawn(async move {
                             let session_id = req.session_id.clone();
                             let mut terminal_to_view = None;
-                            svc.run_prompt(req, responder, cx_task, &mut terminal_to_view)
-                                .await?;
+                            svc.run_prompt(
+                                req,
+                                PromptResponder::Client {
+                                    responder,
+                                    cancel_epoch,
+                                },
+                                cx_task,
+                                &mut terminal_to_view,
+                            )
+                            .await?;
                             if let Some((backend, message_id)) = terminal_to_view {
                                 let _ = tokio::time::timeout(
                                     std::time::Duration::from_millis(500),
@@ -823,6 +925,30 @@ impl AgentService {
                                 .await;
                             }
                             Ok(())
+                        })?;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let svc = Arc::clone(&self);
+                    async move |req: SteeringRequest,
+                                responder: Responder<serde_json::Value>,
+                                cx: ConnectionTo<Client>| {
+                        let svc = Arc::clone(&svc);
+                        let cx_task = cx.clone();
+                        cx.spawn(async move {
+                            let mut responder = Some(responder);
+                            let outcome = svc.steer(req.0, cx_task, &mut responder).await;
+                            match (responder, outcome) {
+                                (Some(responder), Ok(Some(outcome))) => responder.respond(outcome),
+                                (Some(responder), Err(error)) => {
+                                    responder.respond_with_error(error)
+                                }
+                                (_, outcome) => outcome.map(|_| ()),
+                            }
                         })?;
                         Ok(())
                     }
@@ -935,7 +1061,11 @@ impl AgentService {
         }
         let response = acp::InitializeResponse::new(req.protocol_version)
             .agent_capabilities(caps)
-            .agent_info(info);
+            .agent_info(info)
+            .meta(serde_json::Map::from_iter([(
+                "steering".into(),
+                serde_json::json!({"supported": true}),
+            )]));
         responder.respond(response)
     }
 
@@ -1008,6 +1138,7 @@ impl AgentService {
             session_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
                 active_jobs: Mutex::new(HashSet::new()),
                 cwd: cwd.clone(),
@@ -1016,6 +1147,8 @@ impl AgentService {
                 model: Mutex::new(None),
                 model_defaults,
                 switch_lock: tokio::sync::Mutex::new(()),
+                steering_lock: Arc::default(),
+                turn_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 remote_inbox: Mutex::default(),
@@ -1156,6 +1289,7 @@ impl AgentService {
             req.session_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
                 active_jobs: Mutex::new(HashSet::new()),
                 cwd: req.cwd.to_string_lossy().to_string(),
@@ -1164,6 +1298,8 @@ impl AgentService {
                 model: Mutex::new(current_model.clone()),
                 model_defaults: SessionModelDefaults::default(),
                 switch_lock: tokio::sync::Mutex::new(()),
+                steering_lock: Arc::default(),
+                turn_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 remote_inbox: Mutex::default(),
@@ -1535,6 +1671,7 @@ impl AgentService {
             tracing::info!(session = %req.session_id, "ACP session/close (unknown session — no-op)");
             return responder.respond(acp::CloseSessionResponse::new());
         };
+        entry.cancel_epoch.fetch_add(1, Ordering::AcqRel);
         entry.cancel.store(true, Ordering::Release);
         entry.background_cancel_done.store(false, Ordering::Release);
         self.cancel_session_work(&req.session_id.0, &entry).await;
@@ -1585,6 +1722,7 @@ impl AgentService {
             new_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
                 active_jobs: Mutex::new(HashSet::new()),
                 cwd: cwd.clone(),
@@ -1593,6 +1731,8 @@ impl AgentService {
                 model: Mutex::new(current_model.clone()),
                 model_defaults: SessionModelDefaults::default(),
                 switch_lock: tokio::sync::Mutex::new(()),
+                steering_lock: Arc::default(),
+                turn_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 remote_inbox: Mutex::default(),
@@ -1723,6 +1863,7 @@ impl AgentService {
             req.session_id.clone(),
             Arc::new(SessionEntry {
                 cancel: AtomicBool::new(false),
+                cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
                 active_jobs: Mutex::new(HashSet::new()),
                 cwd: req.cwd.to_string_lossy().to_string(),
@@ -1731,6 +1872,8 @@ impl AgentService {
                 model: Mutex::new(current_model.clone()),
                 model_defaults: SessionModelDefaults::default(),
                 switch_lock: tokio::sync::Mutex::new(()),
+                steering_lock: Arc::default(),
+                turn_lock: tokio::sync::Mutex::new(()),
                 in_turn: AtomicBool::new(false),
                 local_inbox_id: Mutex::new(None),
                 remote_inbox: Mutex::default(),
@@ -1773,34 +1916,175 @@ impl AgentService {
         Ok(())
     }
 
-    async fn run_prompt(
-        self: Arc<Self>,
+    async fn steer(
+        self: &Arc<Self>,
         req: acp::PromptRequest,
-        responder: Responder<acp::PromptResponse>,
         cx: ConnectionTo<Client>,
-        terminal_to_view: &mut Option<(Arc<dyn OpenCodeBackend>, String)>,
-    ) -> Result<(), AcpError> {
-        let Some(entry) = self
+        responder: &mut Option<Responder<serde_json::Value>>,
+    ) -> Result<Option<serde_json::Value>, AcpError> {
+        let prompt_required = match req.meta.as_ref().and_then(|meta| meta.get("steering")) {
+            None => false,
+            Some(serde_json::Value::Object(steering)) => match steering.get("idleBehavior") {
+                None => false,
+                Some(value) if value == "promptRequired" => true,
+                _ => return Err(AcpError::invalid_params()),
+            },
+            _ => return Err(AcpError::invalid_params()),
+        };
+        let (text, files) = Self::prompt_content(&req.prompt)?;
+        let entry = self
             .sessions
             .lock()
             .expect("sessions lock")
             .get(&req.session_id)
             .cloned()
-        else {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "unknown session (call session/new or session/load first)"
-                }),
-            ));
-        };
-        // Release 0.8.7: a `session/cancel` latches on the entry until a turn
-        // observes it (`cancel()` sets it; the loop consumes it while
-        // draining). Clear any LEFTOVER latch from an earlier turn FIRST: a
-        // cancel that predates this prompt request belongs to a turn that
-        // already ended, and leaving it set made every later prompt on the
-        // session answer Cancelled locally without ever reaching the backend.
-        let _in_turn = InTurnGuard::new(Arc::clone(&entry), &req.session_id, &cx);
+            .ok_or_else(AcpError::invalid_params)?;
+        let cancel_epoch = entry.cancel_epoch.load(Ordering::Acquire);
+        let cancelled = || entry.cancel_epoch.load(Ordering::Acquire) != cancel_epoch;
+        let serial = Arc::clone(&entry.steering_lock).lock_owned().await;
+        let session_id = req.session_id.clone();
+        let session_id = session_id.0.as_ref();
+        let backend = self
+            .backend
+            .turn_backend()
+            .unwrap_or_else(|| Arc::clone(&self.backend));
+        let no_running_turn = serde_json::json!({
+            "outcome": "promptRequired", "reason": "noRunningTurn"
+        });
+        let failed = serde_json::json!({"outcome": "failed"});
+        let result = async {
+            if cancelled() || !entry.background_cancel_done.load(Ordering::Acquire) {
+                return Ok(Some(failed.clone()));
+            }
+            let stream = if backend.active_sessions().await?.contains(session_id) {
+                Some(backend.event_stream(session_id).await?)
+            } else {
+                None
+            };
+            if let Some(mut stream) = stream
+                && backend.active_sessions().await?.contains(session_id)
+            {
+                if prompt_required && backend.has_pending_permissions(session_id).await? {
+                    return Ok(Some(no_running_turn));
+                }
+                if cancelled() {
+                    return Ok(Some(failed.clone()));
+                }
+                let Some(id) = backend
+                    .prompt(session_id, &text, &files, &[], Some(false))
+                    .await?
+                else {
+                    return Ok(Some(failed.clone()));
+                };
+                let delivery_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+                let mut should_withdraw = cancelled()
+                    || matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            backend.active_sessions(),
+                        )
+                        .await,
+                        Ok(Ok(active)) if !active.contains(session_id)
+                    );
+                let mut reconcile_until = None;
+                loop {
+                    should_withdraw |=
+                        cancelled() || tokio::time::Instant::now() >= delivery_deadline;
+                    if should_withdraw && reconcile_until.is_none() {
+                        let withdrawal = tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            backend.cancel_inbox_item(session_id, &id),
+                        )
+                        .await;
+                        if !matches!(withdrawal, Ok(Ok(()))) {
+                            tracing::warn!(?withdrawal, "steering inbox withdrawal failed");
+                        }
+                        reconcile_until =
+                            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+                    }
+                    let wait_until = reconcile_until.unwrap_or_else(|| {
+                        delivery_deadline.min(
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+                        )
+                    });
+                    let event = match tokio::time::timeout_at(wait_until, stream.next()).await {
+                        Ok(Some(event)) => event,
+                        Err(_) if reconcile_until.is_none() => continue,
+                        _ => return Ok(Some(failed.clone())),
+                    };
+                    let event = match &event {
+                        dto::SessionEvent::TerminalRecord { event, .. } => event.as_ref(),
+                        dto::SessionEvent::StreamDisconnected => return Ok(Some(failed.clone())),
+                        event => event,
+                    };
+                    if updates::event_session_id(event) != Some(session_id) {
+                        continue;
+                    }
+                    match event {
+                        dto::SessionEvent::InboxDelivered(delivery) if delivery.inboxID == id => {
+                            return Ok(Some(serde_json::json!({"outcome": "injected"})));
+                        }
+                        dto::SessionEvent::InboxCancelled(item) if item.inboxID == id => {
+                            if reconcile_until.is_none()
+                                || cancelled()
+                                || tokio::time::Instant::now() >= delivery_deadline
+                            {
+                                return Ok(Some(failed.clone()));
+                            }
+                            break;
+                        }
+                        _ if reconcile_until.is_none()
+                            && (updates::stop_update(event).is_some()
+                                || (prompt_required
+                                    && matches!(event, dto::SessionEvent::PermissionAsked(_)))) =>
+                        {
+                            should_withdraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if prompt_required {
+                return Ok(Some(no_running_turn));
+            }
+            let svc = Arc::clone(self);
+            let cx_task = cx.clone();
+            let turn_session_id = req.session_id.clone();
+            let responder = PromptResponder::Steering {
+                started: Some((responder.take().expect("steering responder"), serial)),
+                cancel_epoch,
+                session_id: req.session_id.clone(),
+                cx: cx.clone(),
+            };
+            cx.spawn(async move {
+                let mut terminal_to_view = None;
+                svc.run_prompt(req, responder, cx_task, &mut terminal_to_view)
+                    .await?;
+                if let Some((backend, message_id)) = terminal_to_view {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        backend.view_terminal(&turn_session_id.0, &message_id),
+                    )
+                    .await;
+                }
+                Ok(())
+            })?;
+            Ok::<_, anyhow::Error>(None)
+        }
+        .await;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                tracing::warn!(?error, "steering outcome could not be confirmed");
+                Ok(Some(failed))
+            }
+        }
+    }
 
+    fn prompt_content(
+        blocks: &[acp::ContentBlock],
+    ) -> Result<(String, Vec<dto::PromptFile>), AcpError> {
         // ACP prompt block → opencode prompt body mapping (official 2.0.21
         // adapter semantics): Text appends to `text`; Image / ResourceLink /
         // blob Resource become `files[]` entries; text file:// Resources
@@ -1809,7 +2093,7 @@ impl AgentService {
         // never kill the turn.
         let mut text = String::new();
         let mut files: Vec<dto::PromptFile> = Vec::new();
-        for block in &req.prompt {
+        for block in blocks {
             match block {
                 acp::ContentBlock::Text(t) => text.push_str(&t.text),
                 acp::ContentBlock::Image(img) => {
@@ -1912,10 +2196,51 @@ impl AgentService {
             }
         }
         if text.trim().is_empty() && files.is_empty() {
-            return responder.respond_with_error(AcpError::invalid_params());
+            return Err(AcpError::invalid_params());
         }
+        Ok((text, files))
+    }
 
-        if entry.cancel.load(Ordering::Acquire) {
+    async fn run_prompt(
+        self: Arc<Self>,
+        req: acp::PromptRequest,
+        mut responder: PromptResponder,
+        cx: ConnectionTo<Client>,
+        terminal_to_view: &mut Option<(Arc<dyn OpenCodeBackend>, String)>,
+    ) -> Result<(), AcpError> {
+        let Some(entry) = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get(&req.session_id)
+            .cloned()
+        else {
+            return responder.respond_with_error(AcpError::invalid_params().data(
+                serde_json::json!({
+                    "message": "unknown session (call session/new or session/load first)"
+                }),
+            ));
+        };
+        let _turn_slot = entry.turn_lock.lock().await;
+        let detached = matches!(responder, PromptResponder::Steering { .. });
+        let cancel_epoch = match &responder {
+            PromptResponder::Client { cancel_epoch, .. }
+            | PromptResponder::Steering { cancel_epoch, .. } => *cancel_epoch,
+        };
+        if entry.cancel_epoch.load(Ordering::Acquire) != cancel_epoch {
+            return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
+        }
+        entry.cancel.store(false, Ordering::Release);
+        let cancelled = || {
+            entry.cancel.load(Ordering::Acquire)
+                || entry.cancel_epoch.load(Ordering::Acquire) != cancel_epoch
+        };
+        let _in_turn = InTurnGuard::new(Arc::clone(&entry), &req.session_id, &cx);
+        let (text, files) = match Self::prompt_content(&req.prompt) {
+            Ok(content) => content,
+            Err(error) => return responder.respond_with_error(error),
+        };
+        if cancelled() {
             return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
         }
 
@@ -2014,18 +2339,40 @@ impl AgentService {
                         &text,
                         &files,
                         std::slice::from_ref(skill),
+                        None,
                     )
                     .await
             } else {
-                backend.prompt(&req.session_id.0, &text, &files, &[]).await
+                backend
+                    .prompt(&req.session_id.0, &text, &files, &[], None)
+                    .await
             }
         };
-        if entry.cancel.load(Ordering::Acquire) {
+        if detached {
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !cancelled()
+                    && turn_backend
+                        .active_sessions()
+                        .await?
+                        .contains(req.session_id.0.as_ref())
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            if !matches!(settled, Ok(Ok(()))) {
+                return responder
+                    .respond_with_internal_error("steering fallback session is not idle");
+            }
+        }
+        if cancelled() {
             return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
         }
         let mut submitted = submit(turn_backend.as_ref()).await;
         if let Err(error) = &submitted
             && !recovered
+            && !detached
         {
             match backend.recover_turn(error).await {
                 Ok(true) => {
@@ -2040,7 +2387,7 @@ impl AgentService {
                             ));
                         }
                     };
-                    if entry.cancel.load(Ordering::Acquire) {
+                    if cancelled() {
                         return responder
                             .respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
                     }
@@ -2063,7 +2410,14 @@ impl AgentService {
             }
         };
         let inbox_id = inbox_id.filter(|id| !id.is_empty());
-        if let Some(id) = &inbox_id {
+        if detached && inbox_id.is_none() {
+            return responder
+                .respond_with_internal_error("steering fallback did not return an inbox ID");
+        }
+        let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        if let Some(id) = &inbox_id
+            && !detached
+        {
             entry
                 .remote_inbox
                 .lock()
@@ -2073,8 +2427,9 @@ impl AgentService {
         *entry.local_inbox_id.lock().expect("inbox lock") = inbox_id.clone();
         let mut execution_observed = false;
         let mut own_delivery = false;
+        let mut detached_delivered = false;
         let mut completed_record = None;
-        let cancelled_during_submit = entry.cancel.load(Ordering::Acquire);
+        let cancelled_during_submit = cancelled();
         if cancelled_during_submit {
             let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
             let _ = tokio::join!(
@@ -2111,6 +2466,16 @@ impl AgentService {
         let mut empty_job_checks = 0u8;
         let mut descendant_sessions = HashSet::new();
         loop {
+            if detached && !detached_delivered && std::time::Instant::now() >= admission_deadline {
+                if let Some(id) = &inbox_id {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        turn_backend.cancel_inbox_item(parent_sid, id),
+                    )
+                    .await;
+                }
+                break;
+            }
             let event = if draining {
                 let remaining = drain_deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
@@ -2128,7 +2493,7 @@ impl AgentService {
                     Ok(Some(event)) => event,
                     Ok(None) => break,
                     Err(_) => {
-                        if entry.cancel.load(Ordering::Acquire) {
+                        if cancelled() {
                             draining = true;
                             drain_deadline = std::time::Instant::now() + self.drain_window;
                             continue;
@@ -2167,7 +2532,7 @@ impl AgentService {
                                 if let Err(e) = &probe.inbox_empty {
                                     tracing::warn!(error = %e, "failed to inspect session inbox");
                                 }
-                                if entry.cancel.load(Ordering::Acquire) {
+                                 if cancelled() {
                                     draining = true;
                                     drain_deadline =
                                         std::time::Instant::now() + self.drain_window;
@@ -2192,7 +2557,7 @@ impl AgentService {
                                             event
                                         }
                                         _ => {
-                                            if entry.cancel.load(Ordering::Acquire) {
+                                             if cancelled() {
                                                 draining = true;
                                                 drain_deadline =
                                                     std::time::Instant::now() + self.drain_window;
@@ -2230,7 +2595,7 @@ impl AgentService {
                     Ok(Some(event)) => event,
                     Ok(None) => break,
                     Err(_) => {
-                        if entry.cancel.load(Ordering::Acquire) {
+                        if cancelled() {
                             draining = true;
                             drain_deadline = std::time::Instant::now() + self.drain_window;
                         }
@@ -2238,11 +2603,14 @@ impl AgentService {
                     }
                 }
             };
-            if !draining && entry.cancel.load(Ordering::Acquire) {
+            if !draining && cancelled() {
                 draining = true;
                 drain_deadline = std::time::Instant::now() + self.drain_window;
             }
             if matches!(event, dto::SessionEvent::StreamDisconnected) {
+                if detached {
+                    break;
+                }
                 execution_observed = false;
                 own_delivery = false;
                 completed_record = None;
@@ -2263,6 +2631,11 @@ impl AgentService {
             let outcome = updates::stop_update(&event);
             if event_sid.as_deref() == Some(parent_sid) {
                 match &event {
+                    dto::SessionEvent::InboxCancelled(item)
+                        if detached && inbox_id.as_deref() == Some(item.inboxID.as_str()) =>
+                    {
+                        break;
+                    }
                     dto::SessionEvent::ExecutionStarted(_) => {
                         execution_observed = true;
                         own_delivery = false;
@@ -2271,7 +2644,11 @@ impl AgentService {
                     dto::SessionEvent::InboxDelivered(delivery) => {
                         if inbox_id.as_deref() == Some(delivery.inboxID.as_str()) {
                             own_delivery = true;
-                        } else {
+                            if !cancelled_during_submit {
+                                detached_delivered = true;
+                                responder.started()?;
+                            }
+                        } else if !own_delivery {
                             execution_observed = false;
                         }
                     }
@@ -2288,6 +2665,9 @@ impl AgentService {
                 if completed_record.is_some() {
                     break;
                 }
+                continue;
+            }
+            if detached && !detached_delivered && outcome.is_some() && !draining {
                 continue;
             }
 
@@ -2399,7 +2779,7 @@ impl AgentService {
 
             tracing::debug!(session = %req.session_id, event = ?event, "sse event");
 
-            if !draining && entry.cancel.load(Ordering::Acquire) {
+            if !draining && cancelled() {
                 draining = true;
                 drain_deadline = std::time::Instant::now() + self.drain_window;
                 tracing::info!(
@@ -3917,6 +4297,7 @@ impl AgentService {
         let Some(entry) = entry else {
             return Ok(());
         };
+        entry.cancel_epoch.fetch_add(1, Ordering::AcqRel);
         entry.cancel.store(true, Ordering::Release);
         entry.background_cancel_done.store(false, Ordering::Release);
         tracing::info!(session = %session_id, "session/cancel received");
@@ -5400,6 +5781,7 @@ mod tests {
             text: &str,
             files: &[dto::PromptFile],
             skills: &[String],
+            _resume: Option<bool>,
         ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
             self.prompt_bodies.lock().expect("prompt lock").push((
                 session_id.to_string(),
@@ -5491,6 +5873,19 @@ mod tests {
                 .expect("inbox lock")
                 .contains(session_id);
             Box::pin(async move { Ok(!pending) })
+        }
+
+        fn cancel_inbox_item(
+            &self,
+            session_id: &str,
+            inbox_id: &str,
+        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+            let event = dto::SessionEvent::InboxCancelled(dto::InboxDelivered {
+                sessionID: session_id.into(),
+                inboxID: inbox_id.into(),
+            });
+            let _ = self.events_tx.lock().expect("tx lock").send(event);
+            Box::pin(async { Ok(()) })
         }
 
         fn cancel_session_inbox(
@@ -10031,6 +10426,145 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn steering_confirms_delivery_or_returns_input_to_the_client() {
+        let backend = MockBackend::new();
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _) = run_client(svc, backend, |backend, _, cx| async move {
+            let init = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            assert_eq!(
+                init.meta.unwrap().get("steering"),
+                Some(&serde_json::json!({"supported": true}))
+            );
+            let session = cx
+                .send_request(acp::NewSessionRequest::new(std::env::temp_dir()))
+                .block_task()
+                .await?;
+            let response = cx
+                .send_request(agent_client_protocol::UntypedMessage::new(
+                    "_session/steering",
+                    serde_json::json!({
+                        "sessionId": session.session_id,
+                        "prompt": [{"type": "text", "text": "Adjust the plan"}],
+                        "_meta": {"steering": {"idleBehavior": "promptRequired"}}
+                    }),
+                )?)
+                .block_task()
+                .await?;
+            assert_eq!(
+                response,
+                serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
+            );
+            assert!(backend.prompt_bodies.lock().unwrap().is_empty());
+
+            backend
+                .active_sessions
+                .lock()
+                .unwrap()
+                .insert(session.session_id.0.to_string());
+            backend.set_prompt_inbox("msg_steer");
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                sessionID: session.session_id.0.to_string(),
+                inboxID: "msg_steer".into(),
+            }));
+            let prompt = acp::PromptRequest::new(
+                session.session_id.clone(),
+                vec![acp::ContentBlock::Text(acp::TextContent::new("Keep going"))],
+            );
+            let injected = cx
+                .send_request(SteeringRequest(prompt.clone()))
+                .block_task()
+                .await?;
+            assert_eq!(injected, serde_json::json!({"outcome": "injected"}));
+
+            backend.set_prompt_inbox("msg_steer_race");
+            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: session.session_id.0.to_string(),
+            }));
+            let prompt = prompt.meta(serde_json::Map::from_iter([(
+                "steering".into(),
+                serde_json::json!({"idleBehavior": "promptRequired"}),
+            )]));
+            let withdrawn = cx
+                .send_request(SteeringRequest(prompt))
+                .block_task()
+                .await?;
+            assert_eq!(withdrawn, response);
+            assert_eq!(backend.prompt_bodies.lock().unwrap().len(), 2);
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn steering_started_new_turn_reports_failure_in_a_session_update() {
+        let backend = MockBackend::new();
+        let svc = Arc::new(AgentService::new(backend.clone()));
+        let (outcome, _) = run_client(svc, backend, |backend, collected, cx| async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session_id = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?
+                .session_id;
+            backend.set_prompt_inbox("msg_steer_idle");
+            backend.push(dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
+                session: dto::SessionRef {
+                    sessionID: session_id.0.to_string(),
+                },
+                error: dto::StructuredError {
+                    kind: Some("provider.auth".into()),
+                    message: Some("previous turn failed".into()),
+                },
+            }));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                sessionID: session_id.0.to_string(),
+                inboxID: "msg_steer_idle".into(),
+            }));
+            backend.push(dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
+                session: dto::SessionRef {
+                    sessionID: session_id.0.to_string(),
+                },
+                error: dto::StructuredError {
+                    kind: Some("provider.auth".into()),
+                    message: Some("provider is not authenticated".into()),
+                },
+            }));
+
+            let response = cx
+                .send_request(SteeringRequest(acp::PromptRequest::new(
+                    session_id.clone(),
+                    vec![acp::ContentBlock::Text(acp::TextContent::new("Start work"))],
+                )))
+                .block_task()
+                .await?;
+            assert_eq!(response, serde_json::json!({"outcome": "startedNewTurn"}));
+            wait_for(&collected, |updates| {
+                updates.iter().any(|update| {
+                    update.session_id == session_id
+                        && matches!(&update.update, acp::SessionUpdate::SessionInfoUpdate(info)
+                        if info.meta.as_ref().is_some_and(|meta| {
+                                meta["opencode/steering"]["error"]["data"]["message"]
+                                    == "provider is not authenticated"
+                        }))
+                })
+            })
+            .await;
+            assert_eq!(backend.recorded_prompt_bodies().len(), 1);
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run ok");
     }
 
     #[tokio::test]

@@ -239,6 +239,7 @@ mod tests {
             ModelSelected(_) => "session.model.selected",
             InboxEnqueued(_) => "session.inbox.enqueued",
             InboxDelivered(_) => "session.inbox.delivered",
+            InboxCancelled(_) => "session.inbox.cancelled",
             FormCreated(_) => "form.created",
             FormReplied(_) => "form.replied",
             FormCancelled(_) => "form.cancelled",

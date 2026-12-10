@@ -1710,6 +1710,7 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         // `sessionID` is optional on the wire; absent → unroutable).
         dto::SessionEvent::InboxEnqueued(e) => e.sessionID.as_deref(),
         dto::SessionEvent::InboxDelivered(e) => Some(&e.sessionID),
+        dto::SessionEvent::InboxCancelled(e) => Some(&e.sessionID),
         dto::SessionEvent::FormCreated(f) => Some(&f.form.sessionID),
         dto::SessionEvent::FormReplied(f) => Some(&f.sessionID),
         dto::SessionEvent::FormCancelled(f) => Some(&f.sessionID),

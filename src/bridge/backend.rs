@@ -133,6 +133,7 @@ impl OpenCodeBackend for HttpBackend {
         text: &str,
         files: &[crate::dto::PromptFile],
         skills: &[String],
+        resume: Option<bool>,
     ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
         let session_id = session_id.to_string();
         let text = text.to_string();
@@ -157,6 +158,7 @@ impl OpenCodeBackend for HttpBackend {
                             .collect::<Vec<_>>()
                     }),
                     metadata: None,
+                    resume,
                 };
                 let inbox = client.prompt(&session_id, &req).await?;
                 Ok((!inbox.id.is_empty()).then_some(inbox.id))
@@ -337,11 +339,36 @@ impl OpenCodeBackend for HttpBackend {
         Box::pin(self.call(|client| async move { Ok(client.active_sessions().await?) }))
     }
 
+    fn has_pending_permissions(
+        &self,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+        let session_id = session_id.to_string();
+        Box::pin(self.call(move |client| {
+            let session_id = session_id.clone();
+            async move { Ok(!client.list_permissions(&session_id).await?.is_empty()) }
+        }))
+    }
+
     fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
         let session_id = session_id.to_string();
         Box::pin(self.call(move |client| {
             let session_id = session_id.clone();
             async move { Ok(client.session_inbox(&session_id).await?.is_empty()) }
+        }))
+    }
+
+    fn cancel_inbox_item(
+        &self,
+        session_id: &str,
+        inbox_id: &str,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let session_id = session_id.to_string();
+        let inbox_id = inbox_id.to_string();
+        Box::pin(self.call(move |client| {
+            let session_id = session_id.clone();
+            let inbox_id = inbox_id.clone();
+            async move { Ok(client.cancel_inbox(&session_id, &inbox_id).await?) }
         }))
     }
 

@@ -163,6 +163,8 @@ pub struct PromptRequest {
     pub skills: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<bool>,
 }
 
 /// A `POST /api/session/{id}/prompt` `files[]` entry — the official 2.0.21
@@ -1197,6 +1199,7 @@ pub enum SessionEvent {
     ModelSelected(SessionModelSelected),
     InboxEnqueued(InboxEnqueued),
     InboxDelivered(InboxDelivered),
+    InboxCancelled(InboxDelivered),
     FormCreated(FormCreated),
     FormReplied(FormReplied),
     FormCancelled(FormCancelled),
@@ -1271,6 +1274,7 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
         "session.model.selected" => parse(kind, data).map(SessionEvent::ModelSelected),
         "session.inbox.enqueued" => parse(kind, data).map(SessionEvent::InboxEnqueued),
         "session.inbox.delivered" => parse(kind, data).map(SessionEvent::InboxDelivered),
+        "session.inbox.cancelled" => parse(kind, data).map(SessionEvent::InboxCancelled),
         "form.created" => parse(kind, data).map(SessionEvent::FormCreated),
         "form.replied" => parse(kind, data).map(SessionEvent::FormReplied),
         "form.cancelled" => parse(kind, data).map(SessionEvent::FormCancelled),

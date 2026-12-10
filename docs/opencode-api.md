@@ -30,7 +30,7 @@ only — the wire contract is what this document says.
 | Get session | `GET /api/session/{id}` | → session info |
 | Update session | `PATCH /api/session/{id}` | `{title?…}` |
 | Delete session | `DELETE /api/session/{id}` | |
-| Prompt | `POST /api/session/{id}/prompt` | `{text, files?, agents?, skills?, metadata?, delivery?}` → inbox user msg (returns **immediately**) |
+| Prompt | `POST /api/session/{id}/prompt` | `{text, files?, agents?, skills?, metadata?, delivery?, resume?}` → inbox user msg (returns **immediately**) |
 | Run command | `POST /api/session/{id}/command` | `{command, arguments?…}` (verify vs openapi) |
 | Compact/summarize | `POST /api/session/{id}/compact` | |
 | Cancel turn | `POST /api/session/{id}/interrupt` | (dev calls this `abort`) |
@@ -270,6 +270,16 @@ The notes above describe the 2.0.21 binary we run; tag v2.0.22
   id. Permission asks, forms, and child tracking are handled even
   pre-admission (before the gate). Compaction is a separate submit path
   (`session.compact` with a client minted message id).
+- **ACP v1 `_session/steering`** submits with `resume: false` while OpenCode
+  is active. A matching `session.inbox.delivered` confirms `injected`. If
+  execution ends first, the bridge withdraws that inbox item and waits for
+  its `session.inbox.cancelled` event before allowing a fallback. With
+  `idleBehavior: "promptRequired"` the client owns the fallback; otherwise,
+  the bridge starts and runs the next turn. Its output uses `session/update`;
+  completion is a `session_info_update` with `_meta["opencode/steering"]`
+  containing `result` (the usual prompt result) or `error` (the turn error).
+  If delivery or withdrawal cannot be confirmed after a disconnect, the
+  bridge reports `failed` without resubmitting the input.
 - **Permission previews are computed live on ask** (reads the file for
   write/edit, `Patch.derive` for patch hunks; title from input; locations
   fall back to `resources` minus `*`), not from cached input.
