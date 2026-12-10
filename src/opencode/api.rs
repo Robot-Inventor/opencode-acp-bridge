@@ -617,6 +617,42 @@ impl OpencodeClient {
             .data)
     }
 
+    pub async fn view_terminal(&self, session_id: &str, message_id: &str) -> Result<(), ApiError> {
+        let session = self.get_session(session_id).await?;
+        let Some(idle) = session
+            .time
+            .as_ref()
+            .and_then(|time| time.get("idle"))
+            .and_then(Value::as_number)
+        else {
+            return Ok(());
+        };
+
+        let path = format!("/session/{}", encode_segment(session_id));
+        let mut url = self.endpoint_url(&format!("{path}/message"));
+        url.query_pairs_mut()
+            .extend_pairs([("type", "idle"), ("limit", "1"), ("order", "desc")]);
+        let records = self
+            .send_json::<Vec<MessageRecord>>(Method::GET, url, None)
+            .await?;
+        if records.data.first().is_none_or(|record| {
+            record.kind != "idle"
+                || record.id != message_id
+                || record
+                    .time
+                    .as_ref()
+                    .and_then(|time| time.get("created"))
+                    .and_then(Value::as_number)
+                    != Some(idle)
+        }) {
+            return Ok(());
+        }
+
+        let url = self.endpoint_url(&format!("{path}/view"));
+        let body = serde_json::json!({ "idle": idle }).to_string();
+        self.send_unit(Method::POST, url, Some(body)).await
+    }
+
     /// `DELETE /api/session/{id}/message/{messageID}` (204).
     pub async fn delete_message(&self, session_id: &str, message_id: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!(
@@ -1000,6 +1036,85 @@ mod tests {
         assert_eq!(encode_segment("msg_x~1"), "msg_x~1");
     }
 
+    #[tokio::test]
+    async fn view_terminal_posts_only_for_the_matching_latest_idle_record() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for latest_id in ["msg_other", "msg_expected"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut exchanges = vec![
+                    (
+                        "GET /api/session/ses_test HTTP/1.1",
+                        r#"{"data":{"id":"ses_test","time":{"idle":12345}}}"#.to_owned(),
+                    ),
+                    (
+                        "GET /api/session/ses_test/message?type=idle&limit=1&order=desc HTTP/1.1",
+                        serde_json::json!({"data": [{
+                            "id": latest_id, "type": "idle", "time": {"created": 12345}
+                        }]})
+                        .to_string(),
+                    ),
+                ];
+                if latest_id == "msg_expected" {
+                    exchanges.push(("POST /api/session/ses_test/view HTTP/1.1", String::new()));
+                }
+
+                for (request, response) in exchanges {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    assert_eq!(line.trim_end(), request);
+                    let mut content_length = 0;
+                    loop {
+                        line.clear();
+                        socket.read_line(&mut line).await.unwrap();
+                        if line.trim_end().is_empty() {
+                            break;
+                        }
+                        if let Some(length) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = length.trim().parse().unwrap();
+                        }
+                    }
+                    if request.starts_with("POST") {
+                        let mut body = vec![0; content_length];
+                        socket.read_exact(&mut body).await.unwrap();
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&body).unwrap(),
+                            serde_json::json!({"idle": 12345})
+                        );
+                    }
+                    let status = if response.is_empty() {
+                        "204 No Content"
+                    } else {
+                        "200 OK"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let client = OpencodeClient::new(&url, "").unwrap();
+                client
+                    .view_terminal("ses_test", "msg_expected")
+                    .await
+                    .unwrap();
+                server.await.unwrap();
+            })
+            .await
+            .expect("view request and mock server complete");
+        }
+    }
+
     #[test]
     fn cursor_token_prefers_next() {
         let both = Cursor {
@@ -1262,25 +1377,28 @@ mod tests {
         let mut tool_successes: Vec<crate::dto::FileDiff> = Vec::new();
 
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(Some(ev)) => match &ev {
-                    SessionEvent::ExecutionSucceeded(s) if s.sessionID == session_id => {
-                        succeeded = true;
-                        break;
+            let Ok(Some(event)) = tokio::time::timeout_at(deadline, stream.next()).await else {
+                break;
+            };
+            let event = match &event {
+                SessionEvent::TerminalRecord { event, .. } => event.as_ref(),
+                event => event,
+            };
+            match event {
+                SessionEvent::ExecutionSucceeded(s) if s.sessionID == session_id => {
+                    succeeded = true;
+                    break;
+                }
+                SessionEvent::ExecutionFailed(f) if f.session.sessionID == session_id => {
+                    failed = f.error.message.clone();
+                    break;
+                }
+                SessionEvent::ToolSuccess(t) if t.base.sessionID == session_id => {
+                    if let Some(fd) = t.metadata.as_ref().and_then(|m| m.filediff.clone()) {
+                        tool_successes.push(fd);
                     }
-                    SessionEvent::ExecutionFailed(f) if f.session.sessionID == session_id => {
-                        failed = f.error.message.clone();
-                        break;
-                    }
-                    SessionEvent::ToolSuccess(t) if t.base.sessionID == session_id => {
-                        if let Some(fd) = t.metadata.as_ref().and_then(|m| m.filediff.clone()) {
-                            tool_successes.push(fd);
-                        }
-                    }
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(_) => break, // deadline elapsed
+                }
+                _ => {}
             }
         }
 

@@ -44,6 +44,24 @@ fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
                 location: envelope.location,
             }))
         }
+        "session.execution.succeeded"
+        | "session.execution.failed"
+        | "session.execution.interrupted" => {
+            let event = decode_event(&envelope.kind, &envelope.data)?;
+            Some(
+                match envelope
+                    .id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("evt_"))
+                {
+                    Some(id) => SessionEvent::TerminalRecord {
+                        event: Box::new(event),
+                        message_id: format!("msg_{id}"),
+                    },
+                    None => event,
+                },
+            )
+        }
         _ => decode_event(&envelope.kind, &envelope.data),
     }
 }
@@ -232,6 +250,7 @@ mod tests {
     fn event_kind(ev: &SessionEvent) -> &'static str {
         match ev {
             StreamDisconnected => "stream.disconnected",
+            TerminalRecord { event, .. } => event_kind(event),
             ExecutionStarted(_) => "session.execution.started",
             ExecutionSucceeded(_) => "session.execution.succeeded",
             ExecutionFailed(_) => "session.execution.failed",
@@ -424,6 +443,10 @@ mod tests {
         let failed = events
             .iter()
             .find_map(|ev| match ev {
+                TerminalRecord { event, .. } => match event.as_ref() {
+                    ExecutionFailed(f) => Some(f),
+                    _ => None,
+                },
                 ExecutionFailed(f) => Some(f),
                 _ => None,
             })
@@ -433,6 +456,18 @@ mod tests {
             "failure carries an error message"
         );
         assert!(!kinds.contains(&"session.execution.succeeded"));
+    }
+
+    #[test]
+    fn terminal_event_retains_the_persisted_idle_message_id() {
+        let raw = include_str!("../../tests/fixtures/subagent-child.sse.jsonl");
+        let events = decode_fixture(raw);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TerminalRecord { event, message_id }
+                if message_id == "msg_0fbcc7981001DbOTd7oKj31XK6"
+                    && matches!(event.as_ref(), ExecutionSucceeded(_))
+        )));
     }
 
     #[test]

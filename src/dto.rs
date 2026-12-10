@@ -1376,6 +1376,10 @@ pub struct SessionModelSelected {
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     StreamDisconnected,
+    TerminalRecord {
+        event: Box<SessionEvent>,
+        message_id: String,
+    },
     // turn lifecycle
     ExecutionStarted(SessionRef),
     ExecutionSucceeded(SessionRef),

@@ -300,6 +300,14 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         Box::pin(async { Err(anyhow::anyhow!("set_agent not available on this backend")) })
     }
 
+    fn view_terminal(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Release 0.3.0: the session record (`GET /api/session/{id}`) — the
     /// authoritative `agent` / `model` fields for load/resume config-option
     /// current values (includes post-switch state). Default: unavailable
@@ -954,7 +962,20 @@ impl AgentService {
                         // process `session/cancel` while the turn streams.
                         let svc = Arc::clone(&svc);
                         let cx_task = cx.clone();
-                        cx.spawn(async move { svc.run_prompt(req, responder, cx_task).await })?;
+                        cx.spawn(async move {
+                            let session_id = req.session_id.clone();
+                            let mut terminal_to_view = None;
+                            svc.run_prompt(req, responder, cx_task, &mut terminal_to_view)
+                                .await?;
+                            if let Some((backend, message_id)) = terminal_to_view {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(500),
+                                    backend.view_terminal(&session_id.0, &message_id),
+                                )
+                                .await;
+                            }
+                            Ok(())
+                        })?;
                         Ok(())
                     }
                 },
@@ -2010,6 +2031,7 @@ impl AgentService {
         req: acp::PromptRequest,
         responder: Responder<acp::PromptResponse>,
         cx: ConnectionTo<Client>,
+        terminal_to_view: &mut Option<(Arc<dyn OpenCodeBackend>, String)>,
     ) -> Result<(), AcpError> {
         let Some(entry) = self
             .sessions
@@ -2313,8 +2335,12 @@ impl AgentService {
                 .expect("remote inbox lock")
                 .finish(id);
         }
-        *entry.local_inbox_id.lock().expect("inbox lock") = inbox_id;
-        if entry.cancel.load(Ordering::Acquire) {
+        *entry.local_inbox_id.lock().expect("inbox lock") = inbox_id.clone();
+        let mut execution_observed = false;
+        let mut own_delivery = false;
+        let mut completed_record = None;
+        let cancelled_during_submit = entry.cancel.load(Ordering::Acquire);
+        if cancelled_during_submit {
             let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
             let _ = tokio::join!(
                 tokio::time::timeout(
@@ -2327,7 +2353,6 @@ impl AgentService {
                     self.backend.interrupt(&req.session_id.0),
                 ),
             );
-            return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
         }
 
         // Release 0.8.5: terminal pollers must never outlive the turn —
@@ -2356,8 +2381,9 @@ impl AgentService {
         // Cancel drain: after `session/cancel` the loop keeps consuming the
         // stream for up to `drain_window` (official ~5s wind-down), then
         // abandons still-open tool calls as failed.
-        let mut draining = false;
-        let mut drain_deadline = std::time::Instant::now();
+        let mut draining = cancelled_during_submit;
+        let mut drain_deadline = std::time::Instant::now()
+            + self.drain_window.min(std::time::Duration::from_millis(500));
         let parent_sid: &str = req.session_id.0.as_ref();
         let mut parent_finished = false;
         let mut job_poll_deadline: Option<std::time::Instant> = None;
@@ -2458,6 +2484,9 @@ impl AgentService {
                                             }
                                             entry.active_jobs.lock().expect("jobs lock").clear();
                                             tracing::info!(session = %req.session_id, "turn ended (end_turn)");
+                                            *terminal_to_view = completed_record
+                                                .take()
+                                                .map(|id| (Arc::clone(&turn_backend), id));
                                             return responder.respond(
                                                 self.stop_response(acp::StopReason::EndTurn, &state),
                                             );
@@ -2495,6 +2524,9 @@ impl AgentService {
                 drain_deadline = std::time::Instant::now() + self.drain_window;
             }
             if matches!(event, dto::SessionEvent::StreamDisconnected) {
+                execution_observed = false;
+                own_delivery = false;
+                completed_record = None;
                 if !draining && state.has_open_compaction() {
                     empty_job_checks = 0;
                     job_poll_deadline =
@@ -2502,7 +2534,44 @@ impl AgentService {
                 }
                 continue;
             }
+            let (event, terminal_record) = match event {
+                dto::SessionEvent::TerminalRecord { event, message_id } => {
+                    (*event, Some(message_id))
+                }
+                event => (event, None),
+            };
             let event_sid = updates::event_session_id(&event).map(str::to_string);
+            let outcome = updates::stop_update(&event);
+            if event_sid.as_deref() == Some(parent_sid) {
+                match &event {
+                    dto::SessionEvent::ExecutionStarted(_) => {
+                        execution_observed = true;
+                        own_delivery = false;
+                        completed_record = None;
+                    }
+                    dto::SessionEvent::InboxDelivered(delivery) => {
+                        if inbox_id.as_deref() == Some(delivery.inboxID.as_str()) {
+                            own_delivery = true;
+                        } else {
+                            execution_observed = false;
+                        }
+                    }
+                    _ if outcome.is_some() => {
+                        completed_record =
+                            terminal_record.filter(|_| execution_observed && own_delivery);
+                        execution_observed = false;
+                        own_delivery = false;
+                    }
+                    _ => {}
+                }
+            }
+            if cancelled_during_submit {
+                if completed_record.is_some() {
+                    break;
+                }
+                continue;
+            }
+
             if event_sid.as_deref() == Some(parent_sid) {
                 entry
                     .remote_inbox
@@ -2962,10 +3031,19 @@ impl AgentService {
                 _ => {}
             }
 
+            if event_sid.as_deref() == Some(parent_sid)
+                && outcome.is_some()
+                && (draining || !matches!(outcome, Some(updates::TurnEnd::EndTurn)))
+            {
+                *terminal_to_view = completed_record
+                    .take()
+                    .map(|id| (Arc::clone(&turn_backend), id));
+            }
+
             // ---------- turn end ----------
             // While draining, the first parent terminal event ends the drain
             // — the cancel already won, the response is Cancelled either way.
-            if draining && updates::stop_update(&event).is_some() {
+            if draining && outcome.is_some() {
                 self.wait_for_background_cancel(&entry).await;
                 self.abandon_open_tools(&req, &mut state, &cx)?;
                 return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
@@ -2980,7 +3058,6 @@ impl AgentService {
                 ))?;
                 continue;
             }
-            let outcome = updates::stop_update(&event);
             if outcome.is_some()
                 && !matches!(outcome, Some(updates::TurnEnd::Cancelled))
                 && let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed)
@@ -3127,6 +3204,10 @@ impl AgentService {
         // backend did not emit execution.succeeded/failed — or the cancel
         // drain window elapsed. Both end cancelled when draining.
         if draining {
+            *terminal_to_view = completed_record.map(|id| (Arc::clone(&turn_backend), id));
+            if cancelled_during_submit {
+                return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
+            }
             self.wait_for_background_cancel(&entry).await;
             self.abandon_open_tools(&req, &mut state, &cx)?;
             return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
@@ -4420,11 +4501,15 @@ impl AgentService {
         // (never registered sessions) and gate them on the PARENT's turn.
         let mut child_parents: HashMap<String, (String, String)> = HashMap::new();
         while let Some(event) = stream.next().await {
+            let event = match &event {
+                dto::SessionEvent::TerminalRecord { event, .. } => event.as_ref(),
+                event => event,
+            };
             if matches!(event, dto::SessionEvent::StreamDisconnected) {
                 continue;
             }
             if !self
-                .handle_background_event(&event, &mut projectors, &mut child_parents, &cx)
+                .handle_background_event(event, &mut projectors, &mut child_parents, &cx)
                 .await
             {
                 tracing::debug!("background listener ending: client connection gone");
@@ -5754,6 +5839,8 @@ mod tests {
         /// `prompt`.
         prompt_bodies: Mutex<Vec<PromptRecord>>,
         prompt_inbox: Mutex<Option<String>>,
+        prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
+        viewed_terminals: Mutex<Vec<(String, String)>>,
         cancelled_inboxes: Mutex<Vec<(String, String)>>,
         /// Release 0.8.5: every (session_id, name, text, files) passed to
         /// `command` (the slash-command route).
@@ -5829,6 +5916,8 @@ mod tests {
                 set_agent_calls: Mutex::new(Vec::new()),
                 prompt_bodies: Mutex::new(Vec::new()),
                 prompt_inbox: Mutex::new(None),
+                prompt_release: Mutex::new(None),
+                viewed_terminals: Mutex::new(Vec::new()),
                 cancelled_inboxes: Mutex::new(Vec::new()),
                 command_calls: Mutex::new(Vec::new()),
                 compact_calls: Mutex::new(Vec::new()),
@@ -6158,7 +6247,17 @@ mod tests {
                 skills.to_vec(),
             ));
             let inbox = self.prompt_inbox.lock().expect("inbox lock").clone();
-            Box::pin(async move { Ok(inbox) })
+            let release = self
+                .prompt_release
+                .lock()
+                .expect("prompt release lock")
+                .take();
+            Box::pin(async move {
+                if let Some(release) = release {
+                    release.await?;
+                }
+                Ok(inbox)
+            })
         }
 
         fn command(
@@ -6546,6 +6645,18 @@ mod tests {
                 .lock()
                 .expect("set_agent lock")
                 .push((session_id.to_string(), agent.to_string()));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn view_terminal(
+            &self,
+            session_id: &str,
+            message_id: &str,
+        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+            self.viewed_terminals
+                .lock()
+                .expect("viewed terminals lock")
+                .push((session_id.to_owned(), message_id.to_owned()));
             Box::pin(async { Ok(()) })
         }
 
@@ -15751,6 +15862,102 @@ mod tests {
                 "text and links share the inbox id as message id"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn prompt_marks_only_its_own_confirmed_terminal_as_viewed() {
+        let backend = MockBackend::new();
+        backend.set_prompt_inbox("msg_own_prompt");
+        let svc = Arc::new(AgentService::new(backend.clone()));
+        let (outcome, _) = run_client(svc, backend, |backend, _, cx| async move {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let sid = cx
+                .send_request(NewSessionRequest::new(test_cwd()))
+                .block_task()
+                .await?
+                .session_id;
+
+            for (saw_start, delivery_id, terminal_id) in [
+                (true, "msg_other_prompt", "msg_other_terminal"),
+                (false, "msg_own_prompt", "msg_already_running"),
+                (true, "msg_own_prompt", "msg_own_terminal"),
+            ] {
+                if terminal_id == "msg_own_terminal" {
+                    backend.push(dto::SessionEvent::TerminalRecord {
+                        event: Box::new(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
+                            sessionID: sid.0.to_string(),
+                        })),
+                        message_id: "msg_buffered_foreign_terminal".into(),
+                    });
+                }
+                if saw_start {
+                    backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                        sessionID: sid.0.to_string(),
+                    }));
+                }
+                backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                    inboxID: delivery_id.into(),
+                    sessionID: sid.0.to_string(),
+                }));
+                backend.push(dto::SessionEvent::TerminalRecord {
+                    event: Box::new(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
+                        sessionID: sid.0.to_string(),
+                    })),
+                    message_id: terminal_id.into(),
+                });
+                let submission = if terminal_id == "msg_own_terminal" {
+                    let (release, submitted) = oneshot::channel();
+                    *backend.prompt_release.lock().expect("prompt release lock") = Some(submitted);
+                    Some((release, backend.install_interrupt_seen()))
+                } else {
+                    None
+                };
+                let prompt = cx.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new("local prompt"))],
+                ));
+                if let Some((release, interrupt_seen)) = submission {
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while backend.recorded_prompt_bodies().len() < 3 {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        cx.send_notification(CancelNotification::new(sid.clone()))?;
+                        interrupt_seen.await.expect("interrupt observed");
+                        release.send(()).expect("prompt waiting for release");
+                        Ok::<(), AcpError>(())
+                    })
+                    .await
+                    .expect("cancel while prompt submission is pending")?;
+                }
+                let response = prompt.block_task().await?;
+                assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
+            }
+
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while backend
+                    .viewed_terminals
+                    .lock()
+                    .expect("viewed terminals lock")
+                    .is_empty()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("viewed terminal received");
+            assert_eq!(
+                *backend
+                    .viewed_terminals
+                    .lock()
+                    .expect("viewed terminals lock"),
+                vec![(sid.0.to_string(), "msg_own_terminal".to_owned())]
+            );
+            Ok(())
+        })
+        .await;
+        outcome.expect("client run");
     }
 
     /// While a LOCAL turn is in flight on a session, the background

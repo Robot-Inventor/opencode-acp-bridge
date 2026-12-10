@@ -533,6 +533,20 @@ impl OpenCodeBackend for HttpBackend {
         })
     }
 
+    fn view_terminal(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        let session_id = session_id.to_string();
+        let message_id = message_id.to_string();
+        Box::pin(self.call(move |client| {
+            let session_id = session_id.clone();
+            let message_id = message_id.clone();
+            async move { Ok(client.view_terminal(&session_id, &message_id).await?) }
+        }))
+    }
+
     fn get_session(
         &self,
         session_id: &str,

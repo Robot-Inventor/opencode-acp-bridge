@@ -2037,7 +2037,7 @@ pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
 /// or `None` for events without one (`SessionCreated`).
 pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
     match event {
-        dto::SessionEvent::StreamDisconnected => None,
+        dto::SessionEvent::StreamDisconnected | dto::SessionEvent::TerminalRecord { .. } => None,
         dto::SessionEvent::ExecutionStarted(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionSucceeded(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionInterrupted(r) => Some(&r.sessionID),
