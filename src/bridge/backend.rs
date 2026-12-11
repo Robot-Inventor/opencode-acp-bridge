@@ -8,6 +8,8 @@
 //! Retries of turn submissions are handled at the ACP boundary so the
 //! replacement event stream is ready before the prompt is posted.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::acp::agent::{AttachedSessions, BoxFuture, EventStream, OpenCodeBackend, SessionList};
@@ -96,6 +98,118 @@ fn is_connect_failure(err: &anyhow::Error) -> bool {
         err.downcast_ref::<ApiError>(),
         Some(ApiError::Transport { source, .. }) if source.is_connect()
     )
+}
+
+/// Command name → whether its template expands `$ARGUMENTS` or positional
+/// placeholders. Entries arrive in ascending precedence, so a later source
+/// overrides an earlier definition of the same name.
+fn configured_argument_commands(entries: &[serde_json::Value]) -> HashMap<String, bool> {
+    let mut commands = HashMap::new();
+    for entry in entries {
+        match entry.get("type").and_then(serde_json::Value::as_str) {
+            Some("document") => {
+                let Some(defined) = entry
+                    .pointer("/info/commands")
+                    .and_then(serde_json::Value::as_object)
+                else {
+                    continue;
+                };
+                for (name, command) in defined {
+                    let takes = command
+                        .get("template")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(takes_arguments);
+                    commands.insert(name.clone(), takes);
+                }
+            }
+            Some("directory") => {
+                let Some(root) = entry.get("path").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                for (name, template) in markdown_command_templates(Path::new(root)) {
+                    commands.insert(name, takes_arguments(&template));
+                }
+            }
+            _ => {}
+        }
+    }
+    commands
+}
+
+/// `(name, template)` pairs from `{command,commands}/**/*.md` under `root`,
+/// mirroring the server's discovery: the `command(s)/` prefix and the `.md`
+/// suffix are stripped from the relative path.
+fn markdown_command_templates(root: &Path) -> Vec<(String, String)> {
+    let mut templates = Vec::new();
+    for base in ["command", "commands"] {
+        let base = root.join(base);
+        collect_markdown(&base, &base, &mut templates);
+    }
+    templates
+}
+
+fn collect_markdown(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_markdown(base, &path, out);
+        } else if path.extension().is_some_and(|extension| extension == "md")
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            out.push((
+                command_name(base, &path),
+                template_body(&content).to_string(),
+            ));
+        }
+    }
+}
+
+fn command_name(base: &Path, path: &Path) -> String {
+    let relative = path
+        .strip_prefix(base)
+        .expect("walked paths live under the scanned base");
+    let file = relative
+        .file_stem()
+        .expect(".md files have a file stem")
+        .to_string_lossy()
+        .into_owned();
+    let parent = relative.parent().expect(".md files have a parent");
+    let mut segments: Vec<String> = parent
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    segments.push(file);
+    segments.join("/")
+}
+
+fn template_body(markdown: &str) -> &str {
+    let Some(rest) = markdown
+        .strip_prefix("---\n")
+        .or_else(|| markdown.strip_prefix("---\r\n"))
+    else {
+        return markdown;
+    };
+    match rest.find("\n---") {
+        Some(end) => rest[end + 4..].trim_start_matches(['\r', '\n']),
+        None => markdown,
+    }
+}
+
+fn takes_arguments(template: &str) -> bool {
+    let bytes = template.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'$'
+            && let rest = &bytes[index + 1..]
+            && (rest.starts_with(b"ARGUMENTS")
+                || matches!(rest.first(), Some(digit) if (b'1'..=b'9').contains(digit)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl OpenCodeBackend for HttpBackend {
@@ -190,8 +304,8 @@ impl OpenCodeBackend for HttpBackend {
                 skills: None,
                 delivery: Some("steer".to_string()),
             };
-            let inbox = client.command(&session_id, &req).await?;
-            Ok(inbox_id(inbox))
+            client.command(&session_id, &req).await?;
+            Ok(None)
         }))
     }
 
@@ -409,6 +523,16 @@ impl OpenCodeBackend for HttpBackend {
         self.best_effort(async move |c| c.commands(&directory).await)
     }
 
+    fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
+        let directory = directory.to_string();
+        Box::pin(async move {
+            self.best_effort(async move |c| c.config_in(&directory).await)
+                .await
+                .map(|entries| configured_argument_commands(&entries))
+                .unwrap_or_default()
+        })
+    }
+
     fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
         let directory = directory.to_string();
         self.best_effort(async move |c| c.skills(&directory).await)
@@ -592,6 +716,71 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SERVER_ERROR: &str = "boom";
+
+    #[test]
+    fn takes_arguments_detects_placeholders() {
+        for template in [
+            "Review $ARGUMENTS for bugs.",
+            "Check $1. Focus on $2.",
+            "Diff:\n!`git log --oneline -$1`",
+            "cost $100",
+        ] {
+            assert!(takes_arguments(template), "{template:?} takes arguments");
+        }
+        for template in [
+            "Explain this code.",
+            "at $HOME with 100% scope",
+            "$0 leaves it unset",
+        ] {
+            assert!(!takes_arguments(template), "{template:?} takes none");
+        }
+    }
+
+    #[test]
+    fn template_body_strips_a_frontmatter_block() {
+        assert_eq!(
+            template_body("---\ndescription: x\n---\nAudit $ARGUMENTS."),
+            "Audit $ARGUMENTS."
+        );
+        assert_eq!(template_body("Audit $1."), "Audit $1.");
+        assert_eq!(template_body("---\nno closing\n"), "---\nno closing\n");
+    }
+
+    #[test]
+    fn configured_argument_commands_scan_documents_and_command_files() {
+        let root = std::env::temp_dir().join(format!("oacb-arg-cmds-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("commands/team")).unwrap();
+        std::fs::write(
+            root.join("commands/review.md"),
+            "---\ndescription: review\n---\nReview $ARGUMENTS.",
+        )
+        .unwrap();
+        std::fs::write(root.join("commands/team/lint.md"), "Lint the code.").unwrap();
+
+        let entries = vec![
+            serde_json::json!({
+                "type": "document",
+                "path": "/global/opencode.json",
+                "info": {"commands": {"review": {"template": "Review $1"}}}
+            }),
+            serde_json::json!({
+                "type": "directory",
+                "path": root.to_string_lossy(),
+            }),
+            serde_json::json!({
+                "type": "document",
+                "path": "/project/opencode.json",
+                "info": {"commands": {"review": {"template": "Review only staged changes."}}}
+            }),
+        ];
+
+        let commands = configured_argument_commands(&entries);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert_eq!(commands["review"], false, "project override wins");
+        assert_eq!(commands["team/lint"], false);
+    }
 
     fn flaky_op(
         calls: Arc<AtomicUsize>,

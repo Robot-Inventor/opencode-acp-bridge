@@ -322,8 +322,10 @@ async fn wave6a_session_management_e2e() {
                 );
                 assert!(push.available_commands.iter().all(|c| !c.name.is_empty()));
                 assert!(
-                    push.available_commands.iter().all(|c| c.input.is_none()),
-                    "opencode commands carry no input schema"
+                    push.available_commands
+                        .iter()
+                        .all(|c| c.input.is_some() == (c.name == "review")),
+                    "review advertises an argument input"
                 );
 
                 client

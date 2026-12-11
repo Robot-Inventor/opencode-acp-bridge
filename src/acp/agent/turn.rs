@@ -131,7 +131,9 @@ impl AgentService {
                     }
                 }
             }
-            if prompt_required {
+            if prompt_required
+                || detect_slash_command(&text).is_some_and(|(name, _)| name != "compact")
+            {
                 return Ok(Some(no_running_turn));
             }
             let svc = Arc::clone(self);

@@ -265,6 +265,8 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
 
     fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
 
+    fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>>;
+
     fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
 
     fn list_sessions(
@@ -1776,6 +1778,7 @@ impl AgentService {
         let _permit = entry.catalog_reload.lock().await;
         let commands = self.backend.list_commands(&entry.cwd).await;
         let skills = self.backend.list_skills(&entry.cwd).await;
+        let argument_commands = self.backend.argument_commands(&entry.cwd).await;
         // Per-endpoint degrade (LOAD-BEARING): a server without the skill
         // endpoint (or a one-off skills fetch failure) must still push its
         // commands, so a partial failure proceeds with an empty half. The
@@ -1791,7 +1794,7 @@ impl AgentService {
             tracing::warn!(session = %session_id, "commands push skipped: no command catalog");
             return;
         };
-        let available = build_available_commands(&commands, &skills);
+        let available = build_available_commands(&commands, &skills, &argument_commands);
         let sessions = self.sessions.lock().expect("sessions lock");
         if !sessions
             .get(session_id)
@@ -2067,12 +2070,19 @@ fn detect_slash_command(text: &str) -> Option<(String, String)> {
 /// name). Descriptions: commands default to "" (ACP requires one); skills
 /// fall back to the display name (the wire `Skill.Info.name`), then the id —
 /// a deliberate superset of the official `?? ""` (settled requirement: the
-/// display name is more informative in the editor). No `input` — neither
-/// source carries an input schema.
+/// display name is more informative in the editor). A command advertises an
+/// unstructured input hint when its template expands `$ARGUMENTS`/positional
+/// placeholders (config scan via `argument_commands`). Bundled plugin
+/// commands fall back to `ARGUMENT_BUILTINS` because their templates are not
+/// exposed over the API (v2.5.1: `init`/`review`/`automation` expand
+/// `$ARGUMENTS`; `goal` fails without its control argument).
 fn build_available_commands(
     commands: &[serde_json::Value],
     skills: &[serde_json::Value],
+    argument_commands: &HashMap<String, bool>,
 ) -> Vec<acp::AvailableCommand> {
+    const ARGUMENT_BUILTINS: [&str; 4] = ["automation", "goal", "init", "review"];
+
     let mut available: Vec<acp::AvailableCommand> = Vec::new();
     let mut command_names: HashSet<&str> = HashSet::new();
     for c in commands {
@@ -2088,7 +2098,17 @@ fn build_available_commands(
             .and_then(|d| d.as_str())
             .unwrap_or("")
             .to_string();
-        available.push(acp::AvailableCommand::new(name.to_string(), description));
+        let takes_arguments = argument_commands
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| ARGUMENT_BUILTINS.contains(&name));
+        let mut command = acp::AvailableCommand::new(name, description);
+        if takes_arguments {
+            command = command.input(acp::AvailableCommandInput::Unstructured(
+                acp::UnstructuredCommandInput::new("Arguments (optional)"),
+            ));
+        }
+        available.push(command);
     }
     available.push(acp::AvailableCommand::new(
         "compact".to_string(),
@@ -2266,6 +2286,7 @@ mod tests {
         deleted: Mutex<Vec<String>>,
         commands: Mutex<Option<Vec<serde_json::Value>>>,
         skills: Mutex<Option<Vec<serde_json::Value>>>,
+        argument_commands: Mutex<HashMap<String, bool>>,
         listed_directories: Mutex<Vec<(String, String)>>,
         commands_gate: Mutex<Option<oneshot::Receiver<()>>>,
         agents_out: Mutex<Option<Vec<dto::AgentInfo>>>,
@@ -2328,6 +2349,7 @@ mod tests {
                 deleted: Mutex::new(Vec::new()),
                 commands: Mutex::new(None),
                 skills: Mutex::new(None),
+                argument_commands: Mutex::new(HashMap::new()),
                 listed_directories: Mutex::new(Vec::new()),
                 commands_gate: Mutex::new(None),
                 agents_out: Mutex::new(None),
@@ -2438,6 +2460,13 @@ mod tests {
 
         fn set_skills(&self, skills: Vec<serde_json::Value>) {
             *self.skills.lock().expect("skills lock") = Some(skills);
+        }
+
+        fn set_argument_commands(&self, commands: &[(&str, bool)]) {
+            *self.argument_commands.lock().expect("argument lock") = commands
+                .iter()
+                .map(|(name, takes)| ((*name).to_string(), *takes))
+                .collect();
         }
 
         fn set_agents(&self, agents: Vec<dto::AgentInfo>) {
@@ -2949,6 +2978,15 @@ mod tests {
                 }
                 commands
             })
+        }
+
+        fn argument_commands(&self, _directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
+            let commands = self
+                .argument_commands
+                .lock()
+                .expect("argument lock")
+                .clone();
+            Box::pin(async move { commands })
         }
 
         fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
@@ -7294,6 +7332,7 @@ mod tests {
     #[tokio::test]
     async fn steering_confirms_delivery_or_returns_input_to_the_client() {
         let backend = MockBackend::new();
+        backend.set_commands(vec![serde_json::json!({"name": "review"})]);
         let svc = Arc::new(AgentService::new(
             Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
         ));
@@ -7326,6 +7365,20 @@ mod tests {
                 serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
             );
             assert!(backend.prompt_bodies.lock().unwrap().is_empty());
+
+            let review = acp::PromptRequest::new(
+                session.session_id.clone(),
+                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    "/review main",
+                ))],
+            );
+            let deferred_review = cx
+                .send_request(SteeringRequest(review))
+                .block_task()
+                .await?;
+            assert_eq!(deferred_review, response);
+            assert!(backend.recorded_command_calls().is_empty());
+            assert!(backend.recorded_prompt_bodies().is_empty());
 
             backend
                 .active_sessions
@@ -8305,6 +8358,7 @@ mod tests {
             serde_json::json!({ "name": "review", "description": "review changes" }),
             serde_json::json!({ "name": "changelog" }),
         ]);
+        backend.set_argument_commands(&[("review", true), ("changelog", false)]);
         let gate = backend.gate_commands();
         let svc = Arc::new(AgentService::new(
             Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
@@ -8346,7 +8400,11 @@ mod tests {
         let c0 = &pushes[0].available_commands[0];
         assert_eq!(c0.name.as_str(), "review");
         assert_eq!(c0.description.as_str(), "review changes");
-        assert!(c0.input.is_none());
+        assert!(matches!(
+            &c0.input,
+            Some(acp::AvailableCommandInput::Unstructured(input))
+                if input.hint == "Arguments (optional)"
+        ));
         let c1 = &pushes[0].available_commands[1];
         assert_eq!(c1.name.as_str(), "changelog");
         assert_eq!(
@@ -8354,6 +8412,7 @@ mod tests {
             "",
             "missing wire description defaults to empty"
         );
+        assert!(c1.input.is_none());
         let c2 = &pushes[0].available_commands[2];
         assert_eq!(c2.name.as_str(), "compact");
         assert_eq!(c2.description.as_str(), "Compact the session");
@@ -8481,7 +8540,8 @@ mod tests {
             pushes[0]
                 .available_commands
                 .iter()
-                .all(|c| c.input.is_none())
+                .all(|c| c.input.is_some() == (c.name.as_str() == "review")),
+            "bundled review falls back to the argument builtin; nothing else is hinted"
         );
         assert_eq!(
             backend.recorded_listed_directories(),

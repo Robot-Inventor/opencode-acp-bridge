@@ -393,13 +393,9 @@ impl OpencodeClient {
         self.post_data(url, req).await
     }
 
-    pub async fn command(
-        &self,
-        session_id: &str,
-        req: &CommandRequest,
-    ) -> Result<InboxUserMessage, ApiError> {
+    pub async fn command(&self, session_id: &str, req: &CommandRequest) -> Result<(), ApiError> {
         let url = self.session_url(session_id, "command");
-        self.post_data(url, req).await
+        self.send_json_unit(Method::POST, url, req).await
     }
 
     pub async fn compact(&self, session_id: &str) -> Result<InboxUserMessage, ApiError> {
@@ -640,6 +636,13 @@ impl OpencodeClient {
         let url = self.endpoint_url("/config");
         self.send_json(Method::GET, url, None).await
     }
+
+    pub async fn config_in(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
+        let mut url = self.endpoint_url("/config");
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        self.send_json(Method::GET, url, None).await
+    }
 }
 
 fn cursor_token(cursor: Option<&Cursor>) -> Option<String> {
@@ -799,6 +802,80 @@ mod tests {
         assert_eq!(encode_segment("ses_abc123"), "ses_abc123");
         assert_eq!(encode_segment("a b/c?d"), "a%20b%2Fc%3Fd");
         assert_eq!(encode_segment("msg_x~1"), "msg_x~1");
+    }
+
+    #[tokio::test]
+    async fn command_accepts_no_content_response() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line.trim_end(),
+                "POST /api/session/ses_test/command HTTP/1.1"
+            );
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let result = client
+            .command(
+                "ses_test",
+                &CommandRequest {
+                    name: "review".into(),
+                    text: "main".into(),
+                    files: None,
+                    agents: None,
+                    skills: None,
+                    delivery: Some("steer".into()),
+                },
+            )
+            .await;
+        server.await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_entries_are_scoped_to_the_requested_directory() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut lines = (&mut socket).lines();
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "GET /api/config?location%5Bdirectory%5D=%2Fproject HTTP/1.1"
+            );
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|line| !line.is_empty())
+            {}
+            let body = r#"[{"type":"document","path":"/p/opencode.json","info":{"commands":{"audit":{"template":"Audit $1"}}}}]"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let entries = client.config_in("/project").await.unwrap();
+        server.await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["type"], "document");
     }
 
     #[tokio::test]
