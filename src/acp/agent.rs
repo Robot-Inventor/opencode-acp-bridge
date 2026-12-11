@@ -42,6 +42,32 @@ pub type AttachedSessions =
 #[serde(transparent)]
 struct SteeringRequest(acp::PromptRequest);
 
+/// Issue #11 `_session/read` — Codex ACP-style read-only history preview:
+/// streams a stored session's history WITHOUT attaching it for live sync.
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(method = "_session/read", response = serde_json::Value)]
+#[serde(rename_all = "camelCase")]
+struct SessionReadRequest {
+    session_id: acp::SessionId,
+    #[serde(default)]
+    cwd: Option<std::path::PathBuf>,
+    #[serde(default)]
+    replay_from: Option<SessionReadOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum SessionReadOrigin {
+    Start,
+    Cursor { cursor_id: String },
+}
+
 enum PromptResponder {
     Client {
         responder: Responder<acp::PromptResponse>,
@@ -392,6 +418,9 @@ pub struct AgentService {
     /// Child sessions always keep the marker (official parity).
     compaction_supported: AtomicBool,
     cursors_supported: AtomicBool,
+    /// Issue #11: session ids with a `_session/read` in flight — a read
+    /// must not race another read of the same session on this connection.
+    reads: Mutex<HashSet<acp::SessionId>>,
 }
 
 struct DiscoveredChild {
@@ -780,6 +809,7 @@ impl AgentService {
             form_elicitation_supported: AtomicBool::new(false),
             subagent_supported: AtomicBool::new(false),
             compaction_supported: AtomicBool::new(false),
+            reads: Mutex::new(HashSet::new()),
         }
     }
 
@@ -998,6 +1028,17 @@ impl AgentService {
             .on_receive_request(
                 {
                     let svc = Arc::clone(&self);
+                    async move |req: SessionReadRequest,
+                                responder: Responder<serde_json::Value>,
+                                cx| {
+                        svc.session_read(req, responder, cx).await
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let svc = Arc::clone(&self);
                     async move |req: acp::PromptRequest, responder, cx| {
                         let cancel_epoch = svc
                             .sessions
@@ -1172,10 +1213,16 @@ impl AgentService {
         let response = acp::InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(caps)
             .agent_info(info)
-            .meta(serde_json::Map::from_iter([(
-                "steering".into(),
-                serde_json::json!({"supported": true}),
-            )]));
+            .meta(serde_json::Map::from_iter([
+                ("steering".into(), serde_json::json!({"supported": true})),
+                (
+                    // Issue #11: Codex ACP `_session/read` capability flag —
+                    // a client may preview a stored session (or one open in
+                    // another window) without attaching it.
+                    "sessionRead".into(),
+                    serde_json::json!({"supported": true}),
+                ),
+            ]));
         responder.respond(response)
     }
 
@@ -2019,15 +2066,7 @@ impl AgentService {
             .iter()
             .flat_map(|child| child.metas.iter().cloned())
             .collect();
-        if self.subagent_supported.load(Ordering::SeqCst) {
-            let cwd = req.cwd.to_string_lossy();
-            for child in &children {
-                cx.send_notification(acp::SessionNotification::new(
-                    req.session_id.clone(),
-                    updates::subagent_announce(&child.session_id, &child.title, &cwd, false),
-                ))?;
-            }
-        }
+        let cwd = req.cwd.to_string_lossy();
         let project = |records: &[dto::MessageRecord]| {
             replay::replay_updates(
                 records,
@@ -2035,7 +2074,7 @@ impl AgentService {
                 self.session_compaction_supported(session_info.as_ref()),
                 &child_metas,
                 self.show_synthetic,
-                Some(req.cwd.to_string_lossy().as_ref()),
+                Some(cwd.as_ref()),
             )
         };
         let updates = if let Some(timeline) = &mut timeline {
@@ -2043,30 +2082,7 @@ impl AgentService {
         } else {
             project(&records)
         };
-        for update in updates {
-            cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
-                update,
-            ))?;
-        }
-        if self.subagent_supported.load(Ordering::SeqCst) {
-            for child in &children {
-                let child_session = acp::SessionId::from(child.session_id.clone());
-                for update in replay::replay_updates(
-                    &child.records,
-                    self.no_aft,
-                    false,
-                    &[],
-                    self.show_synthetic,
-                    Some(req.cwd.to_string_lossy().as_ref()),
-                ) {
-                    cx.send_notification(acp::SessionNotification::new(
-                        child_session.clone(),
-                        update,
-                    ))?;
-                }
-            }
-        }
+        self.stream_stored_history(&req.session_id, updates, &children, Some(cwd.as_ref()), &cx)?;
         let agents = self.fetch_agents(&req.cwd.to_string_lossy()).await;
         let models = if self.config_options_supported.load(Ordering::SeqCst) {
             self.backend.list_models(&req.cwd.to_string_lossy()).await
@@ -2154,6 +2170,222 @@ impl AgentService {
         responder.respond(response)?;
         self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
         Ok(())
+    }
+
+    /// Announce discovered children, stream the replayed parent updates,
+    /// then replay each child's stored history — the wire order shared by
+    /// `session/load` (attached) and `_session/read` (preview).
+    fn stream_stored_history(
+        self: &Arc<Self>,
+        session_id: &acp::SessionId,
+        updates: Vec<acp::SessionUpdate>,
+        children: &[DiscoveredChild],
+        cwd: Option<&str>,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            let announce_cwd = cwd.unwrap_or_default();
+            for child in children {
+                cx.send_notification(acp::SessionNotification::new(
+                    session_id.clone(),
+                    updates::subagent_announce(
+                        &child.session_id,
+                        &child.title,
+                        announce_cwd,
+                        false,
+                    ),
+                ))?;
+            }
+        }
+        for update in updates {
+            cx.send_notification(acp::SessionNotification::new(session_id.clone(), update))?;
+        }
+        if self.subagent_supported.load(Ordering::SeqCst) {
+            for child in children {
+                let child_session = acp::SessionId::from(child.session_id.clone());
+                for update in replay::replay_updates(
+                    &child.records,
+                    self.no_aft,
+                    false,
+                    &[],
+                    self.show_synthetic,
+                    cwd,
+                ) {
+                    cx.send_notification(acp::SessionNotification::new(
+                        child_session.clone(),
+                        update,
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Issue #11 `_session/read`: read-only stored-history preview (Codex
+    /// ACP parity). Streams the SAME replayed updates as `session/load` —
+    /// through the shared `replay::replay_updates` renderer — but never
+    /// registers the session: no live sync, no work started, no permission
+    /// ownership (asks of a running turn keep flowing to its owning
+    /// connection). The response is the completion marker and reaches the
+    /// client after every replayed update. Incremental cursors are
+    /// evaluated separately (issue scope): the bridge never issues read
+    /// cursors, so a `cursor` origin fails `invalid_cursor`, while a
+    /// `start` origin performs the same full read (spec: `{}` is valid
+    /// when there is no usable root anchor).
+    async fn session_read(
+        self: &Arc<Self>,
+        req: SessionReadRequest,
+        responder: Responder<serde_json::Value>,
+        cx: ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        if req.session_id.0.is_empty() {
+            return responder.respond_with_error(AcpError::invalid_params().data(
+                serde_json::json!({
+                    "message": "_session/read sessionId must be a non-empty string"
+                }),
+            ));
+        }
+        let cwd = match req.cwd {
+            None => None,
+            Some(cwd) if cwd.is_absolute() => Some(cwd.to_string_lossy().to_string()),
+            Some(_) => {
+                return responder.respond_with_error(AcpError::invalid_params().data(
+                    serde_json::json!({
+                        "message": "_session/read cwd must be an absolute path"
+                    }),
+                ));
+            }
+        };
+        if let Some(SessionReadOrigin::Cursor { cursor_id }) = &req.replay_from {
+            return responder.respond_with_error(AcpError::invalid_params().data(
+                serde_json::json!({
+                    "reason": "invalid_cursor",
+                    "message": format!(
+                        "the bridge never issues read cursors, so {cursor_id} cannot continue this read; read without replayFrom instead"
+                    ),
+                }),
+            ));
+        }
+        let open = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .contains_key(&req.session_id);
+        // `insert` returns false when the id is already claimed — a single
+        // locked step that rejects a second concurrent read of the session.
+        if open
+            || !self
+                .reads
+                .lock()
+                .expect("read guard lock")
+                .insert(req.session_id.clone())
+        {
+            return responder.respond_with_error(
+                AcpError::new(
+                    agent_client_protocol::ErrorCode::INVALID_REQUEST,
+                    format!("session {} is open on this connection", req.session_id),
+                )
+                .data(serde_json::json!({"reason": "session_already_open"})),
+            );
+        }
+        let streamed: Result<(), AcpError> = async {
+            let info = match self.backend.get_session(&req.session_id.0).await {
+                Ok(info) => Some(info),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<crate::opencode::api::ApiError>(),
+                        Some(crate::opencode::api::ApiError::Http { status: 404, .. })
+                    ) =>
+                {
+                    return Err(acp::Error::session_not_found(req.session_id.clone()).into());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        session = %req.session_id,
+                        "read: get_session failed — streaming the stored history anyway"
+                    );
+                    None
+                }
+            };
+            if info.as_ref().is_some_and(|info| info.parentID.is_some()) {
+                return Err(AcpError::invalid_params().data(serde_json::json!({
+                    "message": "subagent child sessions replay as part of their parent session"
+                })));
+            }
+            // No request cwd → the location recorded on the opencode session.
+            let cwd = cwd.or_else(|| {
+                info.as_ref()
+                    .and_then(|info| info.location.as_ref())
+                    .map(|location| location.directory.clone())
+                    .filter(|directory| !directory.is_empty())
+            });
+            let records = match self.backend.messages(&req.session_id.0).await {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::error!(
+                        error = %error,
+                        session = %req.session_id,
+                        "read: messages fetch failed"
+                    );
+                    return Err(AcpError::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        format!("failed to load session messages: {error}"),
+                    ));
+                }
+            };
+            let children = self.discover_children(&req.session_id.0, &records).await;
+            let child_metas: Vec<replay::ReplayChildMeta> = children
+                .iter()
+                .flat_map(|child| child.metas.iter().cloned())
+                .collect();
+            let updates = replay::replay_updates(
+                &records,
+                self.no_aft,
+                self.session_compaction_supported(info.as_ref()),
+                &child_metas,
+                self.show_synthetic,
+                cwd.as_deref(),
+            );
+            self.stream_stored_history(&req.session_id, updates, &children, cwd.as_deref(), &cx)?;
+            Ok(())
+        }
+        .await;
+        // An attach that interleaves the read fails the response, marking
+        // the preview as invalidated rather than authoritative.
+        let streamed = match streamed {
+            Ok(())
+                if self
+                    .sessions
+                    .lock()
+                    .expect("sessions lock")
+                    .contains_key(&req.session_id) =>
+            {
+                Err(AcpError::new(
+                    agent_client_protocol::ErrorCode::INVALID_REQUEST,
+                    format!(
+                        "session {} was opened concurrently during the read",
+                        req.session_id
+                    ),
+                )
+                .data(serde_json::json!({"reason": "session_already_open"})))
+            }
+            outcome => outcome,
+        };
+        self.reads
+            .lock()
+            .expect("read guard lock")
+            .remove(&req.session_id);
+        match streamed {
+            Ok(()) => {
+                tracing::info!(
+                    session = %req.session_id,
+                    "ACP _session/read -> stored history replayed (read-only)"
+                );
+                responder.respond(serde_json::json!({}))
+            }
+            Err(error) => responder.respond_with_error(error),
+        }
     }
 
     async fn steer(
@@ -5834,6 +6066,7 @@ mod tests {
         set_agent_calls: Mutex<Vec<(String, String)>>,
         session_out: Mutex<Option<dto::SessionInfo>>,
         get_session_calls: Mutex<Vec<String>>,
+        session_not_found: AtomicBool,
         prompt_bodies: Mutex<Vec<PromptRecord>>,
         prompt_inbox: Mutex<Option<String>>,
         prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
@@ -5904,6 +6137,7 @@ mod tests {
                 shell_output_calls: Mutex::new(Vec::new()),
                 session_out: Mutex::new(None),
                 get_session_calls: Mutex::new(Vec::new()),
+                session_not_found: AtomicBool::new(false),
                 set_model_calls: Mutex::new(Vec::new()),
                 set_model_fail: AtomicBool::new(false),
                 fork_out: Mutex::new(None),
@@ -6106,6 +6340,10 @@ mod tests {
 
         fn set_session(&self, info: dto::SessionInfo) {
             *self.session_out.lock().expect("session lock") = Some(info);
+        }
+
+        fn set_session_not_found(&self) {
+            self.session_not_found.store(true, Ordering::SeqCst);
         }
 
         fn recorded_get_session_calls(&self) -> Vec<String> {
@@ -6622,6 +6860,17 @@ mod tests {
                 .lock()
                 .expect("get_session lock")
                 .push(session_id.to_string());
+            if self.session_not_found.load(Ordering::SeqCst) {
+                let path = format!("/session/{session_id}");
+                return Box::pin(async move {
+                    Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
+                        status: 404,
+                        method: "GET".to_string(),
+                        path,
+                        body: String::new(),
+                    }))
+                });
+            }
             let out = self.session_out.lock().expect("session lock").clone();
             Box::pin(async move {
                 out.ok_or_else(|| anyhow::anyhow!("mock get_session not configured"))
@@ -7244,6 +7493,316 @@ mod tests {
             c.message_id.as_ref().map(|m| &*m.0),
             Some("msg_0fac22cb7001wso3ZZF1AWkVXt")
         );
+    }
+
+    fn session_read_request(session_id: &str) -> SessionReadRequest {
+        SessionReadRequest {
+            session_id: acp::SessionId::from(session_id.to_string()),
+            cwd: Some(fixture_cwd().into()),
+            replay_from: None,
+        }
+    }
+
+    fn load_read_fixture(backend: &MockBackend) {
+        let raw = include_str!("../../tests/fixtures/messages-tool-turn.json");
+        let env: dto::MessagesEnvelope = serde_json::from_str(raw).expect("fixture parses");
+        let records: Vec<dto::MessageRecord> = env
+            .data
+            .into_iter()
+            .filter(|r| r.kind == "user" || r.kind == "assistant")
+            .collect();
+        backend.set_messages(records);
+    }
+
+    #[test]
+    fn session_read_parses_the_documented_wire_shape() {
+        let req: SessionReadRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "ses_wire",
+            "replayFrom": {"type": "cursor", "cursorId": "ses_wire/after/msg_1"}
+        }))
+        .expect("spec-shaped params parse");
+        assert_eq!(req.session_id.0.as_ref(), "ses_wire");
+        assert_eq!(
+            req.replay_from,
+            Some(SessionReadOrigin::Cursor {
+                cursor_id: "ses_wire/after/msg_1".into()
+            })
+        );
+
+        let start: SessionReadRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "ses_wire",
+            "cwd": fixture_cwd(),
+            "replayFrom": {"type": "start"}
+        }))
+        .expect("start origin parses");
+        assert_eq!(start.replay_from, Some(SessionReadOrigin::Start));
+        assert_eq!(
+            start.cwd.as_deref(),
+            Some(std::path::Path::new(fixture_cwd().as_str()))
+        );
+    }
+
+    #[tokio::test]
+    async fn session_read_streams_history_without_attaching() {
+        let backend = MockBackend::new();
+        load_read_fixture(&backend);
+        backend.set_session(
+            serde_json::from_value(serde_json::json!({
+                "id": "ses_mock_1",
+                "location": {"directory": fixture_cwd()}
+            }))
+            .expect("session info parses"),
+        );
+
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = svc.serve(agent_side).await;
+            }
+        });
+        let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+
+        let outcome: Result<(), AcpError> = Client
+            .v1()
+            .name("acp-test-client")
+            .on_receive_notification(
+                {
+                    let collected = Arc::clone(&collected);
+                    async move |notif: SessionNotification, _cx| {
+                        collected.lock().expect("collected lock").push(notif);
+                        Ok(())
+                    }
+                },
+                on_receive_notification!(),
+            )
+            .connect_with(client_side, async move |cx| {
+                let init = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let supported = init
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("sessionRead"))
+                    .and_then(|flag| flag.get("supported"))
+                    .and_then(serde_json::Value::as_bool);
+                assert_eq!(supported, Some(true), "initialize advertises sessionRead");
+
+                let resp = cx
+                    // No cwd: the recorded session location is the fallback.
+                    .send_request(SessionReadRequest {
+                        cwd: None,
+                        ..session_read_request("ses_mock_1")
+                    })
+                    .block_task()
+                    .await
+                    .expect("read succeeds");
+                assert_eq!(resp, serde_json::json!({}), "empty result marks completion");
+                Ok(())
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+
+        let notifications = collected.lock().expect("collected lock");
+        assert!(
+            notifications.len() >= 5,
+            "user msgs + tool call + updates + final text, got {}",
+            notifications.len()
+        );
+        assert!(matches!(
+            &notifications[0].update,
+            acp::SessionUpdate::UserMessageChunk(_)
+        ));
+        assert!(notifications.iter().any(|n| matches!(
+            &n.update,
+            acp::SessionUpdate::ToolCall(t) if t.tool_call_id.0.as_ref() == "call_9663d4974690464f98d40e7c"
+        )));
+        let sid = acp::SessionId::from("ses_mock_1".to_string());
+        assert!(
+            !svc.sessions
+                .lock()
+                .expect("sessions lock")
+                .contains_key(&sid),
+            "a read must not attach the session for live sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_read_rejects_open_sessions_and_bad_params() {
+        let backend = MockBackend::new();
+        load_read_fixture(&backend);
+
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = svc.serve(agent_side).await;
+            }
+        });
+
+        let outcome: Result<(), AcpError> = Client
+            .v1()
+            .name("acp-test-client")
+            .connect_with(client_side, async move |cx| {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let _ = cx
+                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
+                    .block_task()
+                    .await?;
+
+                let open_error = cx
+                    .send_request(session_read_request("ses_mock_1"))
+                    .block_task()
+                    .await
+                    .expect_err("an open session must be rejected");
+                assert_eq!(
+                    open_error.code,
+                    agent_client_protocol::ErrorCode::INVALID_REQUEST
+                );
+                assert_eq!(
+                    open_error.data.as_ref().and_then(|data| data.get("reason")),
+                    Some(&serde_json::json!("session_already_open"))
+                );
+
+                let relative = SessionReadRequest {
+                    cwd: Some("relative/dir".into()),
+                    ..session_read_request("ses_mock_2")
+                };
+                let cwd_error = cx
+                    .send_request(relative)
+                    .block_task()
+                    .await
+                    .expect_err("relative cwd must be rejected");
+                assert_eq!(
+                    cwd_error.code,
+                    agent_client_protocol::ErrorCode::INVALID_PARAMS
+                );
+
+                let cursor = SessionReadRequest {
+                    replay_from: Some(SessionReadOrigin::Cursor {
+                        cursor_id: "ses_mock_2/after/msg_1".into(),
+                    }),
+                    ..session_read_request("ses_mock_2")
+                };
+                let cursor_error = cx
+                    .send_request(cursor)
+                    .block_task()
+                    .await
+                    .expect_err("cursor origins are not issued by this bridge");
+                assert_eq!(
+                    cursor_error.code,
+                    agent_client_protocol::ErrorCode::INVALID_PARAMS
+                );
+                assert_eq!(
+                    cursor_error
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("reason")),
+                    Some(&serde_json::json!("invalid_cursor"))
+                );
+                Ok(())
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn session_read_unknown_session_reports_not_found() {
+        let backend = MockBackend::new();
+        backend.set_session_not_found();
+
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = svc.serve(agent_side).await;
+            }
+        });
+
+        let outcome: Result<(), AcpError> = Client
+            .v1()
+            .name("acp-test-client")
+            .connect_with(client_side, async move |cx| {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let error = cx
+                    .send_request(session_read_request("ses_missing"))
+                    .block_task()
+                    .await
+                    .expect_err("unknown sessions report not-found");
+                assert_eq!(
+                    error.code,
+                    agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+                );
+                Ok(())
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn session_read_rejects_subagent_child() {
+        let backend = MockBackend::new();
+        backend.set_session(
+            serde_json::from_value(serde_json::json!({
+                "id": "ses_child",
+                "parentID": "ses_parent"
+            }))
+            .expect("session info parses"),
+        );
+
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+        let agent_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let _ = svc.serve(agent_side).await;
+            }
+        });
+
+        let outcome: Result<(), AcpError> = Client
+            .v1()
+            .name("acp-test-client")
+            .connect_with(client_side, async move |cx| {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let error = cx
+                    .send_request(session_read_request("ses_child"))
+                    .block_task()
+                    .await
+                    .expect_err("child sessions are read through their parent");
+                assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+                Ok(())
+            })
+            .await;
+
+        agent_task.abort();
+        outcome.expect("client run ok");
     }
 
     #[tokio::test]

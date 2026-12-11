@@ -134,6 +134,18 @@ All of these are off by default:
   opencode fork with full-transcript copy). Zed's *Import External Agent
   Threads* lists the server's sessions via `session/list` and imports them as
   archived threads that replay on open.
+- **Read-only history preview** (`_session/read`) — a Codex ACP-style
+  experiment: streams a stored session's history as ordinary
+  `session/update` notifications WITHOUT attaching it — no live sync, no
+  work started, no permission ownership — for peeking at a session that is
+  open in another window or otherwise not loadable. Advertised as
+  `_meta.sessionRead` in `initialize`; the empty response arrives after the
+  last replayed update and marks completion. Reading a session that is open
+  on the same connection fails with `session_already_open`, unknown sessions
+  with `-32002`, and subagent child sessions with `-32602` (they replay as
+  part of their parent). Incremental read cursors are not issued: a
+  `cursor` `replayFrom` origin fails `invalid_cursor`, while a `start`
+  origin performs the same full read.
 - **Streaming turns** — text, reasoning (one chunk per part, official-parity
   message ids), and tool calls; cancel maps to `interrupt` with a bounded
   drain of in-flight tools.
