@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, ErrorStopReason, IdleStateUpdate, IdleStopReason,
-    RunningStateUpdate, SessionReference, SessionUpdate, StateUpdate, SubagentUpdate, TextContent,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ContentBlock, ErrorStopReason, IdleStateUpdate, IdleStopReason, RunningStateUpdate,
+    SessionReference, SessionUpdate, StateUpdate, SubagentUpdate, TextContent, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 
 use crate::dto;
 
-use super::{MappingState, compaction_marker, event_session_id, to_updates, to_updates_annotated};
+use super::{
+    MappingState, compaction_marker, event_session_id, text_chunk, to_updates, to_updates_annotated,
+};
 
 // Wire facts the pairing relies on (live capture):
 // - The spawner tool is named `subagent` (aliased) or `task` (stock); its
@@ -172,6 +174,19 @@ pub struct ChildTrack {
     card_settled: bool,
 }
 
+fn record_counted(
+    set: &mut std::collections::HashSet<String>,
+    entries: &mut usize,
+    id: &str,
+) -> usize {
+    if set.insert(id.to_string()) {
+        *entries += 1;
+        1
+    } else {
+        0
+    }
+}
+
 impl ChildTrack {
     pub(super) fn new(child_id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
@@ -182,21 +197,11 @@ impl ChildTrack {
     }
 
     pub fn record_message(&mut self, id: &str) -> usize {
-        if self.counted_messages.insert(id.to_string()) {
-            self.entries += 1;
-            1
-        } else {
-            0
-        }
+        record_counted(&mut self.counted_messages, &mut self.entries, id)
     }
 
     pub fn record_tool(&mut self, id: &str) -> usize {
-        if self.counted_tools.insert(id.to_string()) {
-            self.entries += 1;
-            1
-        } else {
-            0
-        }
+        record_counted(&mut self.counted_tools, &mut self.entries, id)
     }
 
     pub fn push_card_line(&mut self, label: String) {
@@ -499,31 +504,13 @@ pub fn track_event(
             TrackerOutcome::default()
         }
         dto::SessionEvent::ToolInputEnded(t) => {
-            if tracker.call_child(&t.base.id).is_some() {
-                return TrackerOutcome::default();
+            match serde_json::from_str::<serde_json::Value>(&t.text) {
+                Ok(parsed) => pair_from_input(tracker, parent_id, &t.base.id, &parsed),
+                Err(_) => TrackerOutcome::default(),
             }
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text)
-                && let Some(child) = input_session_id(&parsed)
-                && links_child(parent_id, child)
-            {
-                let name = "subagent";
-                let title = spawner_display_title(name, Some(&parsed));
-                return pair_announce(tracker, &t.base.id, child, Some(&title));
-            }
-            TrackerOutcome::default()
         }
         dto::SessionEvent::ToolCalled(t) => {
-            if tracker.call_child(&t.base.id).is_some() {
-                return TrackerOutcome::default();
-            }
-            if let Some(child) = input_session_id(&t.input)
-                && links_child(parent_id, child)
-            {
-                let name = "subagent";
-                let title = spawner_display_title(name, Some(&t.input));
-                return pair_announce(tracker, &t.base.id, child, Some(&title));
-            }
-            TrackerOutcome::default()
+            pair_from_input(tracker, parent_id, &t.base.id, &t.input)
         }
         dto::SessionEvent::ToolProgress(p) => {
             if p.base.sessionID != parent_id {
@@ -551,13 +538,7 @@ pub fn track_event(
             let Some(end) = child_end_of(event) else {
                 return TrackerOutcome::default();
             };
-            match tracker.mark_child_finished(child, end) {
-                Some(settle) => TrackerOutcome {
-                    settle: Some(settle),
-                    ..TrackerOutcome::default()
-                },
-                None => TrackerOutcome::default(),
-            }
+            settle_outcome(tracker, child, end)
         }
         dto::SessionEvent::ExecutionSucceeded(_)
         | dto::SessionEvent::ExecutionFailed(_)
@@ -568,15 +549,37 @@ pub fn track_event(
             let Some(end) = child_end_of(event) else {
                 return TrackerOutcome::default();
             };
-            match tracker.mark_child_finished(sid, end) {
-                Some(settle) => TrackerOutcome {
-                    settle: Some(settle),
-                    ..TrackerOutcome::default()
-                },
-                None => TrackerOutcome::default(),
-            }
+            settle_outcome(tracker, sid, end)
         }
         _ => TrackerOutcome::default(),
+    }
+}
+
+fn pair_from_input(
+    tracker: &mut SubagentTracker,
+    parent_id: &str,
+    call_id: &str,
+    input: &serde_json::Value,
+) -> TrackerOutcome {
+    if tracker.call_child(call_id).is_some() {
+        return TrackerOutcome::default();
+    }
+    if let Some(child) = input_session_id(input)
+        && links_child(parent_id, child)
+    {
+        let title = spawner_display_title("subagent", Some(input));
+        return pair_announce(tracker, call_id, child, Some(&title));
+    }
+    TrackerOutcome::default()
+}
+
+fn settle_outcome(tracker: &mut SubagentTracker, child: &str, end: ChildEnd) -> TrackerOutcome {
+    match tracker.mark_child_finished(child, end) {
+        Some(settle) => TrackerOutcome {
+            settle: Some(settle),
+            ..TrackerOutcome::default()
+        },
+        None => TrackerOutcome::default(),
     }
 }
 
@@ -663,8 +666,7 @@ pub fn to_child_updates(
                 return (Vec::new(), None);
             };
             track.record_message(&inbox.inboxID);
-            let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
-                .message_id(inbox.inboxID.as_str());
+            let chunk = text_chunk(&text, inbox.inboxID.as_str());
             (vec![SessionUpdate::UserMessageChunk(chunk)], None)
         }
         dto::SessionEvent::TextDelta(d) | dto::SessionEvent::ReasoningDelta(d) => {
@@ -724,18 +726,15 @@ fn child_tool_boundary(
             track.push_card_line(t.name.clone());
         }
         dto::SessionEvent::ToolCalled(t) => {
-            let name = state.tool_title(&t.base.id).unwrap_or("tool").to_string();
+            let name = state.tool_name(&t.base.id).unwrap_or("tool").to_string();
             let arg = t
                 .input
                 .as_object()
                 .and_then(|o| o.values().find_map(|v| v.as_str().map(str::to_string)))
                 .filter(|a| !a.is_empty());
             let label = match arg {
-                Some(arg) if arg.len() <= 60 => format!("{name} {arg}"),
-                Some(mut arg) => {
-                    arg.truncate(60);
-                    format!("{name} {arg}…")
-                }
+                Some(arg) if arg.chars().count() <= 60 => format!("{name} {arg}"),
+                Some(arg) => format!("{name} {}…", arg.chars().take(60).collect::<String>()),
                 None => name,
             };
             track.push_card_line(label);

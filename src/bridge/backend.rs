@@ -63,15 +63,32 @@ impl HttpBackend {
                         supervisor_err
                     ));
                 }
-                let client = self
-                    .conn
-                    .client()
-                    .expect("ensure_ready success established a connection");
-                op(client).await
+                self.call_once(&op).await
             }
             other => other,
         }
     }
+
+    /// Best-effort catalog fetch: no connection yet or any failure → `None`
+    /// (never triggers a daemon start).
+    fn best_effort<'a, T, Fut>(
+        &'a self,
+        op: impl FnOnce(OpencodeClient) -> Fut + Send + 'a,
+    ) -> BoxFuture<'a, Option<T>>
+    where
+        Fut: Future<Output = Result<T, ApiError>> + Send,
+    {
+        let client = self.client();
+        Box::pin(async move {
+            let client = client?;
+            op(client).await.ok()
+        })
+    }
+}
+
+/// The enqueued inbox id, when the server reported a non-empty one.
+fn inbox_id(inbox: crate::dto::InboxUserMessage) -> Option<String> {
+    (!inbox.id.is_empty()).then_some(inbox.id)
 }
 
 fn is_connect_failure(err: &anyhow::Error) -> bool {
@@ -104,14 +121,10 @@ impl OpenCodeBackend for HttpBackend {
         let cwd = cwd.to_string();
         Box::pin(self.call(async move |client| {
             let req = SessionCreateRequest {
-                id: None,
-                title: None,
-                agent: None,
-                model: None,
                 location: Location {
                     directory: cwd.clone(),
                 },
-                metadata: None,
+                ..Default::default()
             };
             Ok(client.create_session(&req).await?.id)
         }))
@@ -133,7 +146,6 @@ impl OpenCodeBackend for HttpBackend {
             let req = crate::dto::PromptRequest {
                 text,
                 files: (!files.is_empty()).then_some(files),
-                agents: None,
                 // Skill attachment = `{id}` (the wire's only REQUIRED key —
                 // `name`/`text`/`mention` are optional echo metadata).
                 skills: (!skills.is_empty()).then(|| {
@@ -142,11 +154,11 @@ impl OpenCodeBackend for HttpBackend {
                         .map(|id| serde_json::json!({ "id": id }))
                         .collect::<Vec<_>>()
                 }),
-                metadata: None,
                 resume,
+                ..Default::default()
             };
             let inbox = client.prompt(&session_id, &req).await?;
-            Ok((!inbox.id.is_empty()).then_some(inbox.id))
+            Ok(inbox_id(inbox))
         }))
     }
 
@@ -173,18 +185,13 @@ impl OpenCodeBackend for HttpBackend {
             let req = crate::opencode::api::CommandRequest {
                 name,
                 text,
-                files: (!files.is_empty()).then(|| {
-                    files
-                        .iter()
-                        .map(|f| serde_json::to_value(f).unwrap_or_default())
-                        .collect::<Vec<_>>()
-                }),
+                files: (!files.is_empty()).then_some(files),
                 agents: None,
                 skills: None,
                 delivery: Some("steer".to_string()),
             };
             let inbox = client.command(&session_id, &req).await?;
-            Ok((!inbox.id.is_empty()).then_some(inbox.id))
+            Ok(inbox_id(inbox))
         }))
     }
 
@@ -192,7 +199,7 @@ impl OpenCodeBackend for HttpBackend {
         let session_id = session_id.to_string();
         Box::pin(self.call_once(async move |client| {
             let inbox = client.compact(&session_id).await?;
-            Ok((!inbox.id.is_empty()).then_some(inbox.id))
+            Ok(inbox_id(inbox))
         }))
     }
 
@@ -398,25 +405,13 @@ impl OpenCodeBackend for HttpBackend {
     }
 
     fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-        let client = self.client();
         let directory = directory.to_string();
-        Box::pin(async move {
-            match client {
-                Some(client) => client.commands(&directory).await.ok(),
-                None => None,
-            }
-        })
+        self.best_effort(async move |c| c.commands(&directory).await)
     }
 
     fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-        let client = self.client();
         let directory = directory.to_string();
-        Box::pin(async move {
-            match client {
-                Some(client) => client.skills(&directory).await.ok(),
-                None => None,
-            }
-        })
+        self.best_effort(async move |c| c.skills(&directory).await)
     }
 
     fn list_sessions(
@@ -516,9 +511,8 @@ impl OpenCodeBackend for HttpBackend {
     }
 
     fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<crate::dto::ModelInfo>>> {
-        let client = self.client();
         let directory = directory.to_owned();
-        Box::pin(async move { client?.models(&directory).await.ok() })
+        self.best_effort(async move |c| c.models(&directory).await)
     }
 
     fn default_model(&self, directory: &str) -> BoxFuture<'_, Option<crate::dto::ModelInfo>> {

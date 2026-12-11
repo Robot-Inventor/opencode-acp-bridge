@@ -34,8 +34,30 @@ impl From<ParsedDiff> for Diff {
     }
 }
 
+#[cfg(test)]
 pub fn diff_blocks(meta: &ToolMetadata) -> Vec<ToolCallContent> {
     diff_blocks_at(meta, None)
+}
+
+/// Shared section-parse outcome: success passes through, no-hunks and
+/// parse-failure warn (with the caller's wording) and skip the section.
+fn warn_parse(
+    result: Result<Option<ParsedDiff>, String>,
+    file: &str,
+    no_hunks: &str,
+    failed: &str,
+) -> Option<ParsedDiff> {
+    match result {
+        Ok(Some(d)) => Some(d),
+        Ok(None) => {
+            warn!(file = %file, "{no_hunks}");
+            None
+        }
+        Err(e) => {
+            warn!(file = %file, error = %e, "{failed}");
+            None
+        }
+    }
 }
 
 pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallContent> {
@@ -101,21 +123,18 @@ fn diff_blocks_from_files(
             Some(l) if l.starts_with("Index: ") => &lines[1..],
             _ => &lines,
         };
-        match parse_section(&resolved, body) {
-            Ok(Some(mut d)) => {
-                match entry.kind() {
-                    Some("add" | "added") => d.old_text = None,
-                    Some("delete" | "deleted") => d.new_text = String::new(),
-                    _ => {}
-                }
-                out.push(ToolCallContent::Diff(d.into()));
+        if let Some(mut d) = warn_parse(
+            parse_section(&resolved, body),
+            &resolved,
+            "files[] entry has no hunks — skipping",
+            "files[] entry parse failed — skipping",
+        ) {
+            match entry.kind() {
+                Some("add" | "added") => d.old_text = None,
+                Some("delete" | "deleted") => d.new_text = String::new(),
+                _ => {}
             }
-            Ok(None) => warn!(file = %resolved, "files[] entry has no hunks — skipping"),
-            Err(e) => warn!(
-                file = %resolved,
-                error = %e,
-                "files[] entry parse failed — skipping"
-            ),
+            out.push(ToolCallContent::Diff(d.into()));
         }
     }
     out
@@ -169,10 +188,13 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<ParsedDiff> {
             warn!("diff section without a file path — skipping section");
             continue;
         };
-        match parse_section(&file, body) {
-            Ok(Some(d)) => out.push(d),
-            Ok(None) => warn!(file = %file, "diff section has no hunks — skipping"),
-            Err(e) => warn!(file = %file, error = %e, "diff hunk parse failed — skipping section"),
+        if let Some(d) = warn_parse(
+            parse_section(&file, body),
+            &file,
+            "diff section has no hunks — skipping",
+            "diff hunk parse failed — skipping section",
+        ) {
+            out.push(d);
         }
     }
     out
@@ -314,8 +336,6 @@ mod tests {
             filediff: None,
             files: None,
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
@@ -538,8 +558,6 @@ mod tests {
             filediff: None,
             files: None,
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
@@ -595,8 +613,6 @@ mod tests {
             filediff: None,
             files: None,
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         assert!(diff_blocks(&meta).is_empty());
@@ -608,8 +624,6 @@ mod tests {
             filediff: None,
             files: None,
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         }
     }
@@ -648,8 +662,6 @@ mod tests {
             filediff: None,
             files: Some(vec![fixture_entry()]),
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
@@ -678,8 +690,6 @@ mod tests {
             filediff: None,
             files: Some(vec![fixture_entry()]),
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
@@ -710,8 +720,6 @@ mod tests {
                 ..fixture_entry()
             }]),
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
@@ -734,8 +742,6 @@ mod tests {
             filediff: None,
             files: Some(vec![bad, good]),
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);

@@ -381,10 +381,7 @@ impl AgentService {
                     .is_some_and(|state| state.is_introduced(&card.0))
             })
         {
-            cx.send_notification(acp::SessionNotification::new(
-                parent_sid,
-                self.child_card_update(child_id, card),
-            ))?;
+            notify(cx, &parent_sid, self.child_card_update(child_id, card))?;
         }
         Ok(())
     }
@@ -427,9 +424,6 @@ impl AgentService {
         session: &acp::SessionId,
         entry: &SessionEntry,
     ) -> updates::MappingState {
-        self.mapping_state(entry, entry.replayed_message(&session.0))
-            .with_compaction(
-                entry.kind == SessionKind::Root && self.compaction_supported.load(Ordering::SeqCst),
-            )
+        self.full_state(entry, entry.replayed_message(&session.0))
     }
 }

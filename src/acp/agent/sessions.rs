@@ -19,11 +19,8 @@ impl AgentService {
     ) -> Result<(), AcpError> {
         let cwd = req.cwd;
         if !cwd.is_absolute() {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "newSession.cwd must be an absolute path"
-                }),
-            ));
+            return responder
+                .respond_with_error(invalid("newSession.cwd must be an absolute path"));
         }
         let cwd = cwd.to_string_lossy().to_string();
         let session_id = match self.backend.create_session(&cwd).await {
@@ -34,13 +31,7 @@ impl AgentService {
                     .respond_with_internal_error(format!("opencode session creation failed: {e}"));
             }
         };
-        let agents = match self.backend.agents(&cwd).await {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(error = %e, "agents fetch failed — empty mode list");
-                Vec::new()
-            }
-        };
+        let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
         let config_options_supported = self.config_options_supported.load(Ordering::SeqCst);
@@ -127,11 +118,7 @@ impl AgentService {
         responder: Responder<acp::SetSessionTitleResponse>,
     ) -> Result<(), AcpError> {
         if req.title.is_empty() {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "Title must not be empty"
-                }),
-            ));
+            return responder.respond_with_error(invalid("Title must not be empty"));
         }
 
         match self
@@ -252,11 +239,9 @@ impl AgentService {
             tracing::info!(session = %req.session_id, "ACP session/close (unknown session — no-op)");
             return responder.respond(acp::CloseSessionResponse::new());
         };
-        entry.cancel_epoch.fetch_add(1, Ordering::AcqRel);
-        entry.cancel.store(true, Ordering::Release);
-        entry.background_cancel_done.store(false, Ordering::Release);
+        entry.begin_cancel();
         self.cancel_session_work(&req.session_id.0, &entry).await;
-        entry.background_cancel_done.store(true, Ordering::Release);
+        entry.end_cancel();
         tracing::info!(session = %req.session_id, "ACP session/close -> unregistered (opencode session kept)");
         responder.respond(acp::CloseSessionResponse::new())
     }
@@ -279,11 +264,7 @@ impl AgentService {
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         if !req.cwd.is_absolute() {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "fork.cwd must be an absolute path"
-                }),
-            ));
+            return responder.respond_with_error(invalid("fork.cwd must be an absolute path"));
         }
         let boundary = if let Some(cursor) = &req.cursor_id {
             // Reject a foreign or malformed cursor before any backend I/O.
@@ -297,11 +278,8 @@ impl AgentService {
                 Ok(records) => records,
                 Err(error) => {
                     tracing::warn!(%error, session = %req.session_id, "could not read cursor history");
-                    return responder.respond_with_error(
-                        AcpError::invalid_params().data(
-                            serde_json::json!({"message": "could not resolve session cursor"}),
-                        ),
-                    );
+                    return responder
+                        .respond_with_error(invalid("could not resolve session cursor"));
                 }
             };
             let registered_root = {
@@ -534,19 +512,20 @@ impl AgentService {
         if self.subagent_supported.load(Ordering::SeqCst) {
             let announce_cwd = cwd.unwrap_or_default();
             for child in children {
-                cx.send_notification(acp::SessionNotification::new(
-                    session_id.clone(),
+                notify(
+                    cx,
+                    session_id,
                     updates::subagent_announce(
                         &child.session_id,
                         &child.title,
                         announce_cwd,
                         false,
                     ),
-                ))?;
+                )?;
             }
         }
         for update in updates {
-            cx.send_notification(acp::SessionNotification::new(session_id.clone(), update))?;
+            notify(cx, session_id, update)?;
         }
         if self.subagent_supported.load(Ordering::SeqCst) {
             for child in children {
@@ -559,10 +538,7 @@ impl AgentService {
                     self.show_synthetic,
                     cwd,
                 ) {
-                    cx.send_notification(acp::SessionNotification::new(
-                        child_session.clone(),
-                        update,
-                    ))?;
+                    notify(cx, &child_session, update)?;
                 }
             }
         }
@@ -576,21 +552,16 @@ impl AgentService {
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         if req.session_id.0.is_empty() {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "_session/read sessionId must be a non-empty string"
-                }),
+            return responder.respond_with_error(invalid(
+                "_session/read sessionId must be a non-empty string",
             ));
         }
         let cwd = match req.cwd {
             None => None,
             Some(cwd) if cwd.is_absolute() => Some(cwd.to_string_lossy().to_string()),
             Some(_) => {
-                return responder.respond_with_error(AcpError::invalid_params().data(
-                    serde_json::json!({
-                        "message": "_session/read cwd must be an absolute path"
-                    }),
-                ));
+                return responder
+                    .respond_with_error(invalid("_session/read cwd must be an absolute path"));
             }
         };
         if let Some(SessionReadOrigin::Cursor { cursor_id }) = &req.replay_from {
@@ -603,11 +574,7 @@ impl AgentService {
                 }),
             ));
         }
-        let open = self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .contains_key(&req.session_id);
+        let open = self.session_open(&req.session_id);
         // `insert` returns false when the id is already claimed — a single
         // locked step that rejects a second concurrent read of the session.
         if open
@@ -646,9 +613,9 @@ impl AgentService {
                 }
             };
             if info.as_ref().is_some_and(|info| info.parentID.is_some()) {
-                return Err(AcpError::invalid_params().data(serde_json::json!({
-                    "message": "subagent child sessions replay as part of their parent session"
-                })));
+                return Err(invalid(
+                    "subagent child sessions replay as part of their parent session",
+                ));
             }
             // No request cwd → the location recorded on the opencode session.
             let cwd = cwd.or_else(|| {
@@ -691,22 +658,14 @@ impl AgentService {
         // An attach that interleaves the read fails the response, marking
         // the preview as invalidated rather than authoritative.
         let streamed = match streamed {
-            Ok(())
-                if self
-                    .sessions
-                    .lock()
-                    .expect("sessions lock")
-                    .contains_key(&req.session_id) =>
-            {
-                Err(AcpError::new(
-                    agent_client_protocol::ErrorCode::INVALID_REQUEST,
-                    format!(
-                        "session {} was opened concurrently during the read",
-                        req.session_id
-                    ),
-                )
-                .data(serde_json::json!({"reason": "session_already_open"})))
-            }
+            Ok(()) if self.session_open(&req.session_id) => Err(AcpError::new(
+                agent_client_protocol::ErrorCode::INVALID_REQUEST,
+                format!(
+                    "session {} was opened concurrently during the read",
+                    req.session_id
+                ),
+            )
+            .data(serde_json::json!({"reason": "session_already_open"}))),
             outcome => outcome,
         };
         self.reads

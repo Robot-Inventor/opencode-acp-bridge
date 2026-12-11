@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Location {
     pub directory: String,
 }
@@ -17,11 +17,10 @@ pub struct Envelope<T> {
     pub cursor: Option<Cursor>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Cursor {
-    #[serde(default)]
     pub previous: Option<String>,
-    #[serde(default)]
     pub next: Option<String>,
 }
 
@@ -67,7 +66,7 @@ where
     Ok(variant.filter(|variant| variant != DEFAULT_VARIANT))
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionCreateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -82,19 +81,13 @@ pub struct SessionCreateRequest {
     pub metadata: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
     #[serde(default)]
     pub fork: Option<SessionFork>,
     #[serde(default)]
-    pub projectID: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
-    pub version: Option<Value>,
-    #[serde(default)]
-    pub subpath: Option<Value>,
     #[serde(default)]
     pub parentID: Option<String>,
     #[serde(default)]
@@ -103,12 +96,6 @@ pub struct SessionInfo {
     pub agent: Option<String>,
     #[serde(default)]
     pub model: Option<ModelRef>,
-    #[serde(default)]
-    pub summary: Option<Value>,
-    #[serde(default)]
-    pub cost: Option<f64>,
-    #[serde(default)]
-    pub tokens: Option<Usage>,
     #[serde(default)]
     pub time: Option<Value>,
 }
@@ -155,23 +142,7 @@ pub struct ModelLimit {
     pub context: Option<u64>,
 }
 
-/// GET /api/provider item. `settings` deliberately NOT modeled (contains
-/// credentials the bridge never needs).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ProviderInfo {
-    pub id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub activation: Option<String>,
-    #[serde(default)]
-    pub package: Option<String>,
-}
-
-pub type CommandInfo = Value;
-pub type SkillInfo = Value;
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PromptRequest {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,23 +200,12 @@ impl PromptFile {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboxUserMessage {
     pub id: String,
-    #[serde(default)]
-    pub sessionID: Option<String>,
-    #[serde(default)]
-    pub time: Option<Value>,
-    #[serde(default, rename = "type")]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub payload: Option<InboxPayload>,
-    #[serde(default)]
-    pub delivery: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct InboxPayload {
-    #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
     pub files: Option<Vec<AttachmentFile>>,
 }
 
@@ -299,9 +259,11 @@ pub enum FormField {
     External(FormExternalField),
 }
 
+/// Fields shared by every form-field variant (`key` stays required — a
+/// field without one must fail the decode, as before).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FormStringField {
+pub struct FormFieldBase {
     pub key: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -313,6 +275,13 @@ pub struct FormStringField {
     pub hidden: Option<bool>,
     #[serde(default)]
     pub when: Option<Vec<FormWhen>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormStringField {
+    #[serde(flatten)]
+    pub base: FormFieldBase,
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
@@ -332,17 +301,8 @@ pub struct FormStringField {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormNumberField {
-    pub key: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub required: Option<bool>,
-    #[serde(default)]
-    pub hidden: Option<bool>,
-    #[serde(default)]
-    pub when: Option<Vec<FormWhen>>,
+    #[serde(flatten)]
+    pub base: FormFieldBase,
     #[serde(default)]
     pub minimum: Option<f64>,
     #[serde(default)]
@@ -354,17 +314,8 @@ pub struct FormNumberField {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormIntegerField {
-    pub key: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub required: Option<bool>,
-    #[serde(default)]
-    pub hidden: Option<bool>,
-    #[serde(default)]
-    pub when: Option<Vec<FormWhen>>,
+    #[serde(flatten)]
+    pub base: FormFieldBase,
     #[serde(default)]
     pub minimum: Option<i64>,
     #[serde(default)]
@@ -376,17 +327,8 @@ pub struct FormIntegerField {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormBooleanField {
-    pub key: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub required: Option<bool>,
-    #[serde(default)]
-    pub hidden: Option<bool>,
-    #[serde(default)]
-    pub when: Option<Vec<FormWhen>>,
+    #[serde(flatten)]
+    pub base: FormFieldBase,
     #[serde(default)]
     pub default: Option<bool>,
 }
@@ -394,17 +336,8 @@ pub struct FormBooleanField {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormMultiselectField {
-    pub key: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub required: Option<bool>,
-    #[serde(default)]
-    pub hidden: Option<bool>,
-    #[serde(default)]
-    pub when: Option<Vec<FormWhen>>,
+    #[serde(flatten)]
+    pub base: FormFieldBase,
     pub options: Vec<FormOption>,
     #[serde(default)]
     pub min_items: Option<u64>,
@@ -419,12 +352,9 @@ pub struct FormMultiselectField {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormExternalField {
-    pub key: String,
+    #[serde(flatten)]
+    pub base: FormFieldBase,
     pub url: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -474,7 +404,7 @@ pub struct PermissionReplyRequest {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessageRecord {
     #[serde(rename = "type")]
     pub kind: String,
@@ -500,12 +430,6 @@ pub struct MessageRecord {
     #[serde(default)]
     pub finish: Option<String>,
     #[serde(default)]
-    pub rawFinish: Option<String>,
-    #[serde(default)]
-    pub cost: Option<f64>,
-    #[serde(default)]
-    pub tokens: Option<Usage>,
-    #[serde(default)]
     pub time: Option<Value>,
     #[serde(default)]
     pub status: Option<String>,
@@ -517,7 +441,8 @@ pub struct MessageRecord {
     pub error: Option<StructuredError>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct AttachmentFile {
     /// Display name (the chip label, e.g. `notes.txt`). OPTIONAL on the wire
     /// (openapi `Prompt.FileAttachment` requires only `data`/`mime`/`source`):
@@ -525,19 +450,16 @@ pub struct AttachmentFile {
     /// 2026-12-10) — a required `name` made the whole `POST …/prompt` decode
     /// fail AFTER the turn was already enqueued (`missing field \`name``),
     /// surfacing an internal error although the model had received the image.
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub mime: Option<String>,
-    #[serde(default)]
     pub source: Option<AttachmentSource>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct AttachmentSource {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     pub kind: Option<String>,
-    #[serde(default)]
     pub uri: Option<String>,
 }
 
@@ -638,11 +560,11 @@ impl ToolContent {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct StructuredError {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     pub kind: Option<String>,
-    #[serde(default)]
     pub message: Option<String>,
 }
 
@@ -652,26 +574,17 @@ pub struct StructuredError {
 /// UNVERIFIED: multi-file tools (apply_patch) — may carry a different layout;
 /// if a live probe shows one, extend with a `filediffs: Vec<FileDiff>` field.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ToolMetadata {
-    #[serde(default)]
     pub diff: Option<String>,
-    #[serde(default)]
     pub filediff: Option<FileDiff>,
-    #[serde(default)]
     pub files: Option<Vec<FileEntry>>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub truncated: Option<bool>,
-    #[serde(default)]
     pub diagnostics: Option<Value>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub exit: Option<i64>,
-    #[serde(default)]
     pub signal: Option<String>,
-    #[serde(default)]
     pub shellID: Option<String>,
 }
 
@@ -693,27 +606,19 @@ pub struct ToolMetadata {
 /// (aft only) made a single core-dialect record abort the WHOLE message-list
 /// decode, so `session/load` failed with "missing field `filePath`".
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct FileEntry {
-    #[serde(default)]
     pub file_path: Option<String>,
-    #[serde(default)]
     pub file: Option<String>,
-    #[serde(default)]
     pub relative_path: Option<String>,
     /// aft dialect kind: `"add"` is wire-verified; `"delete"` is modeled
     /// from the core source, not wire-verified.
-    #[serde(default, rename = "type")]
+    #[serde(rename = "type")]
     pub r#type: Option<String>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub patch: Option<String>,
-    #[serde(default)]
     pub additions: Option<u64>,
-    #[serde(default)]
     pub deletions: Option<u64>,
-    #[serde(default)]
     pub move_path: Option<String>,
 }
 
@@ -730,35 +635,28 @@ impl FileEntry {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct FileDiff {
-    #[serde(default)]
     pub file: Option<String>,
-    #[serde(default)]
     pub patch: Option<String>,
-    #[serde(default)]
     pub additions: Option<u64>,
-    #[serde(default)]
     pub deletions: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Usage {
-    #[serde(default)]
     pub input: Option<u64>,
-    #[serde(default)]
     pub output: Option<u64>,
-    #[serde(default)]
     pub reasoning: Option<u64>,
-    #[serde(default)]
     pub cache: Option<CacheUsage>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct CacheUsage {
-    #[serde(default)]
     pub read: Option<u64>,
-    #[serde(default)]
     pub write: Option<u64>,
 }
 
@@ -819,10 +717,6 @@ pub struct StepStarted {
     #[serde(default)]
     pub model: Option<ModelRef>,
     pub assistantMessageID: String,
-    #[serde(default)]
-    pub snapshot: Option<String>,
-    #[serde(default)]
-    pub started: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -858,28 +752,23 @@ fn step_ended_files<'de, D>(de: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(de)?;
-    match value {
-        None => Ok(None),
-        Some(serde_json::Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    serde_json::Value::String(s) => out.push(s),
-                    _ => {
-                        tracing::warn!(
-                            "step.ended files: non-string entry — treating the lane as absent"
-                        );
-                        return Ok(None);
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
-        Some(_) => {
-            tracing::warn!("step.ended files: unexpected shape — treating the lane as absent");
-            Ok(None)
-        }
+    let Some(value) = Option::<serde_json::Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let serde_json::Value::Array(items) = value else {
+        tracing::warn!("step.ended files: unexpected shape — treating the lane as absent");
+        return Ok(None);
+    };
+    if items.iter().all(|item| item.is_string()) {
+        Ok(Some(
+            items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+        ))
+    } else {
+        tracing::warn!("step.ended files: non-string entry — treating the lane as absent");
+        Ok(None)
     }
 }
 
@@ -955,12 +844,10 @@ pub struct ToolProgress {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
 pub struct ToolProgressMeta {
-    #[serde(default)]
     pub sessionID: Option<String>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub shellID: Option<String>,
 }
 
@@ -1081,22 +968,10 @@ pub struct SessionRenamed {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct SessionCreated {
-    #[serde(default)]
     pub sessionID: Option<String>,
-    #[serde(default)]
-    pub slug: Option<Value>,
-    #[serde(default)]
-    pub version: Option<Value>,
-    #[serde(default)]
-    pub projectID: Option<Value>,
-    #[serde(default)]
-    pub location: Option<Value>,
-    #[serde(default)]
-    pub subpath: Option<Value>,
-    #[serde(default)]
     pub parentID: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
 }
 
@@ -1251,51 +1126,56 @@ fn parse<T: serde::de::DeserializeOwned>(kind: &str, x: &Value) -> Option<T> {
 }
 
 pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
-    match kind {
-        "session.execution.started" => parse(kind, data).map(SessionEvent::ExecutionStarted),
-        "session.execution.succeeded" => parse(kind, data).map(SessionEvent::ExecutionSucceeded),
-        "session.execution.failed" => parse(kind, data).map(SessionEvent::ExecutionFailed),
-        "session.execution.interrupted" => {
-            parse(kind, data).map(SessionEvent::ExecutionInterrupted)
-        }
-        "experimental.job.updated" => parse(kind, data).map(SessionEvent::JobUpdated),
-        "permission.asked" => parse(kind, data).map(SessionEvent::PermissionAsked),
-        "permission.replied" => parse(kind, data).map(SessionEvent::PermissionReplied),
-        "session.step.started" => parse(kind, data).map(SessionEvent::StepStarted),
-        "session.step.streamed" => parse(kind, data).map(SessionEvent::StepStreamed),
-        "session.step.ended" => parse(kind, data).map(SessionEvent::StepEnded),
-        "session.text.started" => parse(kind, data).map(SessionEvent::TextStarted),
-        "session.text.delta" => parse(kind, data).map(SessionEvent::TextDelta),
-        "session.text.ended" => parse(kind, data).map(SessionEvent::TextEnded),
-        "session.reasoning.started" => parse(kind, data).map(SessionEvent::ReasoningStarted),
-        "session.reasoning.delta" => parse(kind, data).map(SessionEvent::ReasoningDelta),
-        "session.reasoning.ended" => parse(kind, data).map(SessionEvent::ReasoningEnded),
-        "session.tool.input.started" => parse(kind, data).map(SessionEvent::ToolInputStarted),
-        "session.tool.input.ended" => parse(kind, data).map(SessionEvent::ToolInputEnded),
-        "session.tool.called" => parse(kind, data).map(SessionEvent::ToolCalled),
-        "session.tool.progress" => parse(kind, data).map(SessionEvent::ToolProgress),
-        "session.tool.success" => parse(kind, data).map(SessionEvent::ToolSuccess),
-        "session.tool.failed" => parse(kind, data).map(SessionEvent::ToolFailed),
-        "session.step.failed" => parse(kind, data).map(SessionEvent::StepFailed),
-        "session.retry.scheduled" => parse(kind, data).map(SessionEvent::RetryScheduled),
-        "session.compaction.started" => parse(kind, data).map(SessionEvent::CompactionStarted),
-        "session.compaction.delta" => parse(kind, data).map(SessionEvent::CompactionDelta),
-        "session.compaction.ended" => parse(kind, data).map(SessionEvent::CompactionEnded),
-        "session.compaction.failed" => parse(kind, data).map(SessionEvent::CompactionFailed),
-        "model.updated" => parse(kind, data).map(SessionEvent::ModelUpdated),
-        "provider.updated" => parse(kind, data).map(SessionEvent::ProviderUpdated),
-        "session.usage.updated" => parse(kind, data).map(SessionEvent::UsageUpdated),
-        "session.renamed" => parse(kind, data).map(SessionEvent::Renamed),
-        "session.created" => parse(kind, data).map(SessionEvent::SessionCreated),
-        "session.agent.selected" => parse(kind, data).map(SessionEvent::AgentSelected),
-        "session.model.selected" => parse(kind, data).map(SessionEvent::ModelSelected),
-        "session.inbox.enqueued" => parse(kind, data).map(SessionEvent::InboxEnqueued),
-        "session.inbox.delivered" => parse(kind, data).map(SessionEvent::InboxDelivered),
-        "session.inbox.cancelled" => parse(kind, data).map(SessionEvent::InboxCancelled),
-        "form.created" => parse(kind, data).map(SessionEvent::FormCreated),
-        "form.replied" => parse(kind, data).map(SessionEvent::FormReplied),
-        "form.cancelled" => parse(kind, data).map(SessionEvent::FormCancelled),
-        _ => None,
+    macro_rules! table {
+        ($($wire:literal => $variant:ident),+ $(,)?) => {
+            match kind {
+                $($wire => parse(kind, data).map(SessionEvent::$variant),)+
+                _ => None,
+            }
+        };
+    }
+    table! {
+        "session.execution.started" => ExecutionStarted,
+        "session.execution.succeeded" => ExecutionSucceeded,
+        "session.execution.failed" => ExecutionFailed,
+        "session.execution.interrupted" => ExecutionInterrupted,
+        "experimental.job.updated" => JobUpdated,
+        "permission.asked" => PermissionAsked,
+        "permission.replied" => PermissionReplied,
+        "session.step.started" => StepStarted,
+        "session.step.streamed" => StepStreamed,
+        "session.step.ended" => StepEnded,
+        "session.text.started" => TextStarted,
+        "session.text.delta" => TextDelta,
+        "session.text.ended" => TextEnded,
+        "session.reasoning.started" => ReasoningStarted,
+        "session.reasoning.delta" => ReasoningDelta,
+        "session.reasoning.ended" => ReasoningEnded,
+        "session.tool.input.started" => ToolInputStarted,
+        "session.tool.input.ended" => ToolInputEnded,
+        "session.tool.called" => ToolCalled,
+        "session.tool.progress" => ToolProgress,
+        "session.tool.success" => ToolSuccess,
+        "session.tool.failed" => ToolFailed,
+        "session.step.failed" => StepFailed,
+        "session.retry.scheduled" => RetryScheduled,
+        "session.compaction.started" => CompactionStarted,
+        "session.compaction.delta" => CompactionDelta,
+        "session.compaction.ended" => CompactionEnded,
+        "session.compaction.failed" => CompactionFailed,
+        "model.updated" => ModelUpdated,
+        "provider.updated" => ProviderUpdated,
+        "session.usage.updated" => UsageUpdated,
+        "session.renamed" => Renamed,
+        "session.created" => SessionCreated,
+        "session.agent.selected" => AgentSelected,
+        "session.model.selected" => ModelSelected,
+        "session.inbox.enqueued" => InboxEnqueued,
+        "session.inbox.delivered" => InboxDelivered,
+        "session.inbox.cancelled" => InboxCancelled,
+        "form.created" => FormCreated,
+        "form.replied" => FormReplied,
+        "form.cancelled" => FormCancelled
     }
 }
 
@@ -1377,13 +1257,13 @@ mod tests {
         let FormField::String(s0) = &created.form.fields[0] else {
             panic!("q0 is a string field")
         };
-        assert_eq!(s0.key, "q0");
+        assert_eq!(s0.base.key, "q0");
         assert_eq!(s0.custom, Some(true));
         assert_eq!(s0.options.as_ref().map(|o| o.len()), Some(2));
         let FormField::Multiselect(s1) = &created.form.fields[1] else {
             panic!("q1 is a multiselect field")
         };
-        assert_eq!(s1.key, "q1");
+        assert_eq!(s1.base.key, "q1");
         assert_eq!(s1.custom, Some(true));
 
         assert!(matches!(&events[1], SessionEvent::FormReplied(_)));

@@ -33,6 +33,14 @@ pub enum SupervisorError {
     StartFailed { probe: String, attempt: String },
 }
 
+impl SupervisorError {
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable {
+            message: message.into(),
+        }
+    }
+}
+
 pub trait SupervisorIo: Send + Sync {
     fn env(&self) -> &dyn EnvLike;
     fn read_registration(&self) -> Option<Registration>;
@@ -201,12 +209,10 @@ impl Supervisor {
         let result = timeout_at(deadline, self.connect(deadline))
             .await
             .unwrap_or_else(|_| {
-                Err(SupervisorError::Unavailable {
-                    message: format!(
-                        "OpenCode readiness timed out after {}s; check `opencode service status`",
-                        budget.as_secs()
-                    ),
-                })
+                Err(SupervisorError::unavailable(format!(
+                    "OpenCode readiness timed out after {}s; check `opencode service status`",
+                    budget.as_secs()
+                )))
             });
         *attempt = Some(result.clone());
         result
@@ -226,27 +232,22 @@ impl Supervisor {
                     if !conn.config.from_service_file()
                         || !matches!(e, ProbeError::Unreachable { .. }) =>
                 {
-                    return Err(SupervisorError::Unavailable {
-                        message: e.to_string(),
-                    });
+                    return Err(SupervisorError::unavailable(e.to_string()));
                 }
                 Err(_) => {}
             }
         }
         let Some(mode) = self.mode.as_ref() else {
-            return Err(SupervisorError::Unavailable {
-                message: "the opencode server is not reachable and this bridge has no connection \
-                          source to (re)resolve or restart"
-                    .to_string(),
-            });
+            return Err(SupervisorError::unavailable(
+                "the opencode server is not reachable and this bridge has no connection \
+                 source to (re)resolve or restart",
+            ));
         };
         match resolve_config(mode, self.io.env()) {
             Ok(cfg) => match self.io.probe(&cfg.base_url, &cfg.password).await {
                 Ok(()) => self.adopt(cfg),
                 Err(e) if !matches!(e, ProbeError::Unreachable { .. }) => {
-                    Err(SupervisorError::Unavailable {
-                        message: e.to_string(),
-                    })
+                    Err(SupervisorError::unavailable(e.to_string()))
                 }
                 Err(e) => self.start_if_allowed(&cfg, e, deadline).await,
             },
@@ -256,9 +257,7 @@ impl Supervisor {
                     .to_string();
                 self.run_start_attempt(None, probe, deadline).await
             }
-            Err(e) => Err(SupervisorError::Unavailable {
-                message: e.to_string(),
-            }),
+            Err(e) => Err(SupervisorError::unavailable(e.to_string())),
         }
     }
 
@@ -268,9 +267,10 @@ impl Supervisor {
 
     fn adopt(&self, cfg: ConnectionConfig) -> Result<(), SupervisorError> {
         let client = OpencodeClient::new(&cfg.base_url, &cfg.password).map_err(|e| {
-            SupervisorError::Unavailable {
-                message: format!("invalid opencode server URL `{}`: {e}", cfg.base_url),
-            }
+            SupervisorError::unavailable(format!(
+                "invalid opencode server URL `{}`: {e}",
+                cfg.base_url
+            ))
         })?;
         tracing::info!(base_url = %cfg.base_url, source = %cfg.source, "opencode server connection established");
         *self.state.write().expect("state lock") = Some(ActiveConnection {
@@ -290,13 +290,11 @@ impl Supervisor {
         deadline: Instant,
     ) -> Result<(), SupervisorError> {
         if !cfg.from_service_file() {
-            return Err(SupervisorError::Unavailable {
-                message: format!(
-                    "{probe}; the connection comes from {} — the bridge only starts a server for \
-                     the default service-file setup, start/restart it manually and retry",
-                    cfg.source,
-                ),
-            });
+            return Err(SupervisorError::unavailable(format!(
+                "{probe}; the connection comes from {} — the bridge only starts a server for \
+                 the default service-file setup, start/restart it manually and retry",
+                cfg.source,
+            )));
         }
         self.run_start_attempt(Some(cfg.clone()), probe.to_string(), deadline)
             .await
@@ -321,9 +319,7 @@ impl Supervisor {
             match self.io.probe(&cfg.base_url, &cfg.password).await {
                 Ok(()) => return self.adopt(cfg.clone()),
                 Err(e) if !matches!(e, ProbeError::Unreachable { .. }) => {
-                    return Err(SupervisorError::Unavailable {
-                        message: e.to_string(),
-                    });
+                    return Err(SupervisorError::unavailable(e.to_string()));
                 }
                 Err(e) => probe = e.to_string(),
             }

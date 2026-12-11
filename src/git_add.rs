@@ -59,8 +59,8 @@ impl GitAddState {
         self.pending.is_empty()
     }
 
-    pub fn pending(&self) -> Vec<String> {
-        self.pending.iter().cloned().collect()
+    pub fn pending(&self) -> &HashSet<String> {
+        &self.pending
     }
 
     pub fn clear(&mut self) {
@@ -69,7 +69,7 @@ impl GitAddState {
 }
 
 pub fn is_inside(dir: &Path, abs: &Path) -> bool {
-    abs == dir || abs.starts_with(dir)
+    abs.starts_with(dir)
 }
 
 pub fn resolve_worktree(top: &Path, p: &str) -> Option<PathBuf> {
@@ -223,7 +223,7 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "hello").unwrap();
         let mut state = GitAddState::default();
         state.add("sub/a.txt");
-        let outcome = stage_paths(&sub, &state.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&sub, &state.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["sub/a.txt"]);
     }
@@ -235,7 +235,7 @@ mod tests {
         std::fs::write(repo.join("unrelated.txt"), "user manual edit").unwrap();
         let mut state = GitAddState::default();
         state.add("notes.txt");
-        let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&repo, &state.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["notes.txt"]);
     }
@@ -245,13 +245,13 @@ mod tests {
         let (_guard_dir, nonrepo) = scaffold(false);
         let mut state = GitAddState::default();
         state.add("no-such.txt");
-        let outcome = stage_paths(&nonrepo, &state.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&nonrepo, &state.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
 
         let (_guard_repo, repo) = scaffold(true);
         let mut state2 = GitAddState::default();
         state2.add("never-created.txt");
-        let outcome = stage_paths(&repo, &state2.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&repo, &state2.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
 
         let (_guard_repo2, repo2) = scaffold(true);
@@ -260,7 +260,7 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let mut state3 = GitAddState::default();
         state3.add("sibling.txt");
-        let outcome = stage_paths(&sub, &state3.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&sub, &state3.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
     }
 
@@ -272,14 +272,14 @@ mod tests {
         state.add("a.txt");
         std::fs::write(repo.join(".git/index.lock"), "held by another process").unwrap();
         let started = std::time::Instant::now();
-        let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&repo, &state.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::Failed);
         assert!(
             started.elapsed() >= STAGING_RETRY_DELAY * (STAGING_ATTEMPTS as u32 - 1),
             "retried with the configured delay"
         );
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
-        let outcome = stage_paths(&repo, &state.pending().into_iter().collect()).await;
+        let outcome = stage_paths(&repo, &state.pending().clone()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
     }
 

@@ -147,13 +147,7 @@ impl AgentService {
                 let mut terminal_to_view = None;
                 svc.run_prompt(req, responder, cx_task, &mut terminal_to_view)
                     .await?;
-                if let Some((backend, message_id)) = terminal_to_view {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        backend.view_terminal(&turn_session_id.0, &message_id),
-                    )
-                    .await;
-                }
+                view_terminal_after(terminal_to_view, &turn_session_id).await;
                 Ok(())
             })?;
             Ok::<_, anyhow::Error>(None)
@@ -295,10 +289,8 @@ impl AgentService {
         terminal_to_view: &mut Option<(Arc<dyn OpenCodeBackend>, String)>,
     ) -> Result<(), AcpError> {
         let Some(entry) = self.session_entry(&req.session_id) else {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "unknown session (call session/new or session/load first)"
-                }),
+            return responder.respond_with_error(invalid(
+                "unknown session (call session/new or session/load first)",
             ));
         };
         let _turn_slot = entry.turn_lock.lock().await;
@@ -400,10 +392,7 @@ impl AgentService {
         let terminal_registry = Arc::new(std::sync::Mutex::new(Vec::new()));
         let _terminal_guard = TerminalStopGuard(Arc::clone(&terminal_registry));
         let mut state = self
-            .mapping_state(&entry, None)
-            .with_compaction(
-                entry.kind == SessionKind::Root && self.compaction_supported.load(Ordering::SeqCst),
-            )
+            .full_state(&entry, None)
             .with_terminal_registry(Arc::clone(&terminal_registry));
         state.open_compaction = Arc::clone(&entry.open_compaction);
         let mut child_states: HashMap<String, updates::MappingState> = HashMap::new();
@@ -510,7 +499,7 @@ impl AgentService {
                                          continue;
                                      }
                                      if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
-                                         cx.send_notification(acp::SessionNotification::new(req.session_id.clone(), update))?;
+                                         notify(&cx, &req.session_id, update)?;
                                      }
                                      entry.active_jobs.lock().expect("jobs lock").clear();
                                      tracing::info!(session = %req.session_id, "turn ended (end_turn)");
@@ -951,20 +940,14 @@ impl AgentService {
                 && matches!(&event, dto::SessionEvent::CompactionFailed(_))
                 && let Some(update) = state.settle_compaction(acp::CompactionStatus::Cancelled)
             {
-                cx.send_notification(acp::SessionNotification::new(
-                    req.session_id.clone(),
-                    update,
-                ))?;
+                notify(&cx, &req.session_id, update)?;
                 continue;
             }
             if outcome.is_some()
                 && !matches!(outcome, Some(updates::TurnEnd::Cancelled))
                 && let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed)
             {
-                cx.send_notification(acp::SessionNotification::new(
-                    req.session_id.clone(),
-                    update,
-                ))?;
+                notify(&cx, &req.session_id, update)?;
             }
             match outcome {
                 Some(updates::TurnEnd::EndTurn) => {}
@@ -1057,10 +1040,7 @@ impl AgentService {
         }
         tracing::warn!(session = %req.session_id, "event stream ended without a terminal event");
         if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
-            cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
-                update,
-            ))?;
+            notify(&cx, &req.session_id, update)?;
         }
         responder.respond_with_internal_error(
             "event stream ended before the execution completed".to_string(),

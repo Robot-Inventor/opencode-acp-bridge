@@ -52,9 +52,10 @@ pub const CONNECTION_EXAMPLES: &str = "\
   3) environment variables (used when the service file is absent):
        OPENCODE_URL=http://127.0.0.1:44041 OPENCODE_PASSWORD=<password> opencode-acp-bridge";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ConnectMode {
     ExplicitUrl(String),
+    #[default]
     Default,
 }
 
@@ -66,7 +67,7 @@ pub enum ParseOutcome {
     Error(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
     pub mode: ConnectMode,
     pub no_aft: bool,
@@ -79,8 +80,7 @@ pub fn parse_args<I>(args: I) -> ParseOutcome
 where
     I: IntoIterator<Item = String>,
 {
-    let args: Vec<_> = args.into_iter().skip(1).collect();
-    let mut args = args.into_iter().peekable();
+    let mut args = args.into_iter().skip(1).peekable();
     let mut attach: Option<Option<String>> = None;
     let mut no_aft = false;
     let mut zed_git_add = false;
@@ -162,10 +162,7 @@ mod tests {
             parse(&["prog", "--attach", "http://127.0.0.1:44041"]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::ExplicitUrl("http://127.0.0.1:44041".into()),
-                no_aft: false,
-                zed_git_add: false,
-                show_synthetic: false,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
     }
@@ -192,10 +189,7 @@ mod tests {
             parse(&["prog"]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
-                no_aft: false,
-                zed_git_add: false,
-                show_synthetic: false,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
     }
@@ -207,9 +201,7 @@ mod tests {
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
                 no_aft: true,
-                zed_git_add: false,
-                show_synthetic: false,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -217,9 +209,7 @@ mod tests {
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::ExplicitUrl("http://127.0.0.1:44041".into()),
                 no_aft: true,
-                zed_git_add: false,
-                show_synthetic: false,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
         match parse(&["prog", "--attach", "--no-aft"]) {
@@ -244,10 +234,8 @@ mod tests {
             parse(&["prog", "--zed-git-add"]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
-                no_aft: false,
                 zed_git_add: true,
-                show_synthetic: false,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -262,18 +250,16 @@ mod tests {
                 mode: ConnectMode::ExplicitUrl("http://127.0.0.1:44041".into()),
                 no_aft: true,
                 zed_git_add: true,
-                show_synthetic: false,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
         assert_eq!(
             parse(&["prog", "--show-synthetic", "--zed-git-add"]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
-                no_aft: false,
                 zed_git_add: true,
                 show_synthetic: true,
-                shell_terminal: false,
+                ..Default::default()
             })
         );
     }
@@ -292,10 +278,8 @@ mod tests {
             parse(&["prog", "--shell-terminal"]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
-                no_aft: false,
-                zed_git_add: false,
-                show_synthetic: false,
                 shell_terminal: true,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -303,9 +287,8 @@ mod tests {
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
                 no_aft: true,
-                zed_git_add: false,
-                show_synthetic: false,
                 shell_terminal: true,
+                ..Default::default()
             })
         );
         match parse(&["prog", "--shell-terminal", "--shell-terminal"]) {

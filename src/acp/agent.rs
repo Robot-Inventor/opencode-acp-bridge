@@ -127,12 +127,13 @@ impl PromptResponder {
             if let Some((responder, _serial)) = started {
                 responder.respond(serde_json::json!({"outcome": "failed"}))?;
             } else {
-                cx.send_notification(acp::SessionNotification::new(
-                    session_id,
+                notify(
+                    &cx,
+                    &session_id,
                     acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().meta(
                         serde_json::Map::from_iter([("opencode/steering".into(), result)]),
                     )),
-                ))?;
+                )?;
             }
         }
         Ok(())
@@ -187,17 +188,9 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     fn event_stream_global(
         &self,
         _attached: AttachedSessions,
-    ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
-        Box::pin(async {
-            Err(anyhow::anyhow!(
-                "event_stream_global not available on this backend"
-            ))
-        })
-    }
+    ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>>;
 
-    fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        Box::pin(async { Ok(()) })
-    }
+    fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
     fn recover_turn(&self, _error: &anyhow::Error) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
         Box::pin(async { Ok(false) })
@@ -239,14 +232,9 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     fn pending_jobs(
         &self,
         session_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<dto::JobInfo>, anyhow::Error>> {
-        let _ = session_id;
-        Box::pin(async { Ok(Vec::new()) })
-    }
+    ) -> BoxFuture<'_, Result<Vec<dto::JobInfo>, anyhow::Error>>;
 
-    fn active_sessions(&self) -> BoxFuture<'_, Result<HashSet<String>, anyhow::Error>> {
-        Box::pin(async { Ok(HashSet::new()) })
-    }
+    fn active_sessions(&self) -> BoxFuture<'_, Result<HashSet<String>, anyhow::Error>>;
 
     fn has_pending_permissions(
         &self,
@@ -255,83 +243,43 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
-    fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
-        let _ = session_id;
-        Box::pin(async { Ok(true) })
-    }
+    fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>>;
 
     fn cancel_session_inbox(
         &self,
         session_id: &str,
         local_inbox_id: Option<&str>,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        let _ = (session_id, local_inbox_id);
-        Box::pin(async { Ok(()) })
-    }
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
     fn cancel_inbox_item(
         &self,
         session_id: &str,
         inbox_id: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        let _ = (session_id, inbox_id);
-        Box::pin(async { anyhow::bail!("single-item inbox cancellation is unavailable") })
-    }
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
-    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        let _ = job_id;
-        Box::pin(async { Ok(()) })
-    }
+    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
-    fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
-        Box::pin(async { None })
-    }
+    fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>>;
 
-    fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
-        Box::pin(async { None })
-    }
+    fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>>;
 
-    fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-        let _ = directory;
-        Box::pin(async { None })
-    }
+    fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
 
-    fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-        let _ = directory;
-        Box::pin(async { None })
-    }
+    fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
 
     fn list_sessions(
         &self,
         _directory: Option<&str>,
         _cursor: Option<&str>,
-    ) -> BoxFuture<'_, Result<SessionList, anyhow::Error>> {
-        Box::pin(async {
-            Err(anyhow::anyhow!(
-                "list_sessions not available on this backend"
-            ))
-        })
-    }
+    ) -> BoxFuture<'_, Result<SessionList, anyhow::Error>>;
 
-    fn delete_session(&self, _session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        Box::pin(async {
-            Err(anyhow::anyhow!(
-                "delete_session not available on this backend"
-            ))
-        })
-    }
+    fn delete_session(&self, _session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
     fn fork_session(
         &self,
         _session_id: &str,
         _boundary: Option<dto::ForkBoundary>,
-    ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>> {
-        Box::pin(async {
-            Err(anyhow::anyhow!(
-                "fork_session not available on this backend"
-            ))
-        })
-    }
+    ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>>;
 
     fn cursor_messages(
         &self,
@@ -341,35 +289,25 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         self.messages(session_id)
     }
 
-    fn agents(
-        &self,
-        _directory: &str,
-    ) -> BoxFuture<'_, Result<Vec<dto::AgentInfo>, anyhow::Error>> {
-        Box::pin(async { Err(anyhow::anyhow!("agents not available on this backend")) })
-    }
+    fn agents(&self, _directory: &str)
+    -> BoxFuture<'_, Result<Vec<dto::AgentInfo>, anyhow::Error>>;
 
     fn set_agent(
         &self,
         _session_id: &str,
         _agent: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        Box::pin(async { Err(anyhow::anyhow!("set_agent not available on this backend")) })
-    }
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
     fn view_terminal(
         &self,
         _session_id: &str,
         _message_id: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        Box::pin(async { Ok(()) })
-    }
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 
     fn get_session(
         &self,
         _session_id: &str,
-    ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>> {
-        Box::pin(async { Err(anyhow::anyhow!("get_session not available on this backend")) })
-    }
+    ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>>;
 
     fn set_session_title(
         &self,
@@ -386,21 +324,13 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     fn list_children(
         &self,
         _parent_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<dto::SessionInfo>, anyhow::Error>> {
-        Box::pin(async {
-            Err(anyhow::anyhow!(
-                "list_children not available on this backend"
-            ))
-        })
-    }
+    ) -> BoxFuture<'_, Result<Vec<dto::SessionInfo>, anyhow::Error>>;
 
     fn set_model(
         &self,
         _session_id: &str,
         _model: &dto::ModelRef,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        Box::pin(async { Err(anyhow::anyhow!("set_model not available on this backend")) })
-    }
+    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
 }
 
 pub struct AgentService {
@@ -486,6 +416,16 @@ impl SessionEntry {
         }
     }
 
+    fn begin_cancel(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
+        self.cancel.store(true, Ordering::Release);
+        self.background_cancel_done.store(false, Ordering::Release);
+    }
+
+    fn end_cancel(&self) {
+        self.background_cancel_done.store(true, Ordering::Release);
+    }
+
     fn replayed_message(&self, session_id: &str) -> Option<&dto::MessageRecord> {
         self.recovery_floors
             .iter()
@@ -540,7 +480,7 @@ impl SessionEntry {
         if let Some(timeline) = timeline.as_mut() {
             timeline.observe(&update);
         }
-        cx.send_notification(acp::SessionNotification::new(session.clone(), update))
+        notify(cx, session, update)
     }
 
     fn publish_cursor(
@@ -552,10 +492,26 @@ impl SessionEntry {
         if let Some(timeline) = &self.cursors
             && let Some(update) = cursor(&mut timeline.lock().expect("cursor timeline lock"))
         {
-            cx.send_notification(acp::SessionNotification::new(session.clone(), update))?;
+            notify(cx, session, update)?;
         }
         Ok(())
     }
+}
+
+fn observed_jobs(active_jobs: &Mutex<HashSet<String>>) -> Vec<String> {
+    active_jobs
+        .lock()
+        .expect("jobs lock")
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn retain_uncancelled(active_jobs: &Mutex<HashSet<String>>, cancelled: &HashSet<String>) {
+    active_jobs
+        .lock()
+        .expect("jobs lock")
+        .retain(|id| !cancelled.contains(id));
 }
 
 struct CompletionProbe {
@@ -585,6 +541,13 @@ struct RemoteInbox {
 impl RemoteInbox {
     const LIMIT: usize = 1024;
 
+    fn push_capped<T>(queue: &mut VecDeque<T>, item: T) {
+        queue.push_back(item);
+        if queue.len() > Self::LIMIT {
+            queue.pop_front();
+        }
+    }
+
     fn observe<'a>(&mut self, event: &'a dto::SessionEvent) -> Option<&'a str> {
         match event {
             dto::SessionEvent::InboxEnqueued(inbox) => {
@@ -595,20 +558,14 @@ impl RemoteInbox {
                 let payload = item.payload.as_ref()?;
                 let id = &inbox.inboxID;
                 if !self.finished.contains(id) && !self.pending.iter().any(|(key, _)| key == id) {
-                    self.pending.push_back((id.clone(), payload.clone()));
-                    if self.pending.len() > Self::LIMIT {
-                        self.pending.pop_front();
-                    }
+                    Self::push_capped(&mut self.pending, (id.clone(), payload.clone()));
                 }
                 Some(id)
             }
             dto::SessionEvent::InboxDelivered(inbox) => {
                 let id = &inbox.inboxID;
                 if !self.finished.contains(id) && !self.delivered.contains(id) {
-                    self.delivered.push_back(id.clone());
-                    if self.delivered.len() > Self::LIMIT {
-                        self.delivered.pop_front();
-                    }
+                    Self::push_capped(&mut self.delivered, id.clone());
                 }
                 Some(id)
             }
@@ -624,10 +581,7 @@ impl RemoteInbox {
         self.pending.retain(|(key, _)| key != id);
         self.delivered.retain(|key| key != id);
         if !self.finished.iter().any(|key| key == id) {
-            self.finished.push_back(id.to_owned());
-            if self.finished.len() > Self::LIMIT {
-                self.finished.pop_front();
-            }
+            Self::push_capped(&mut self.finished, id.to_owned());
         }
     }
 
@@ -685,6 +639,19 @@ impl RemoteInbox {
     }
 }
 
+fn invalid(message: impl Into<String>) -> AcpError {
+    let message: String = message.into();
+    AcpError::invalid_params().data(serde_json::json!({ "message": message }))
+}
+
+fn notify(
+    cx: &ConnectionTo<Client>,
+    session: &acp::SessionId,
+    update: acp::SessionUpdate,
+) -> Result<(), AcpError> {
+    cx.send_notification(acp::SessionNotification::new(session.clone(), update))
+}
+
 fn publish_inbox_message(
     entry: &SessionEntry,
     payload: &dto::InboxPayload,
@@ -693,8 +660,7 @@ fn publish_inbox_message(
     cx: &ConnectionTo<Client>,
 ) -> Result<(), AcpError> {
     if let Some(text) = &payload.text {
-        let chunk = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
-            .message_id(id);
+        let chunk = updates::text_chunk(text, id);
         entry.publish_update(session_id, acp::SessionUpdate::UserMessageChunk(chunk), cx)?;
     }
     for file in payload.files.iter().flatten() {
@@ -740,6 +706,13 @@ impl Drop for InTurnGuard<'_> {
 }
 
 impl AgentService {
+    fn session_open(&self, session: &acp::SessionId) -> bool {
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .contains_key(session)
+    }
+
     fn session_entry(&self, session: &acp::SessionId) -> Option<Arc<SessionEntry>> {
         self.sessions
             .lock()
@@ -758,6 +731,16 @@ impl AgentService {
             .with_no_aft(self.no_aft)
             .with_cwd(entry.cwd.clone())
             .with_shell_terminal(self.shell_terminal)
+    }
+
+    fn full_state(
+        &self,
+        entry: &SessionEntry,
+        replayed: Option<&dto::MessageRecord>,
+    ) -> updates::MappingState {
+        self.mapping_state(entry, replayed).with_compaction(
+            entry.kind == SessionKind::Root && self.compaction_supported.load(Ordering::SeqCst),
+        )
     }
 
     fn publish_tracked_updates(
@@ -790,10 +773,7 @@ impl AgentService {
                 .expect("subagents lock")
                 .child_end(child_id)
                 .expect("`complete` implies an observed child end");
-            cx.send_notification(acp::SessionNotification::new(
-                session.clone(),
-                updates::subagent_idle(child_id, end),
-            ))?;
+            notify(cx, session, updates::subagent_idle(child_id, end))?;
         }
         if let Some(settle) = &outcome.settle {
             self.settle_subagent_card(session, settle, entry, cx)?;
@@ -906,17 +886,16 @@ impl AgentService {
             if pending.is_empty() {
                 return;
             }
-            pending.pending()
+            pending.pending().clone()
         };
         let cwd = std::path::PathBuf::from(&entry.cwd);
-        let set: std::collections::HashSet<String> = paths.iter().cloned().collect();
-        match crate::git_add::stage_paths(&cwd, &set).await {
+        match crate::git_add::stage_paths(&cwd, &paths).await {
             crate::git_add::StagingOutcome::Staged => {
                 entry.git_add.lock().expect("git_add lock").clear();
                 tracing::info!(
                     session = %root_sid,
                     count = paths.len(),
-                    first = %paths[0],
+                    first = %paths.iter().next().expect("non-empty staging set"),
                     "zed-git-add: staged"
                 );
             }
@@ -942,7 +921,7 @@ impl AgentService {
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_drain_window(mut self, drain_window: std::time::Duration) -> Self {
         self.drain_window = drain_window;
         self
@@ -1003,13 +982,7 @@ impl AgentService {
                             &mut terminal_to_view,
                         )
                         .await?;
-                        if let Some((backend, message_id)) = terminal_to_view {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_millis(500),
-                                backend.view_terminal(&session_id.0, &message_id),
-                            )
-                            .await;
-                        }
+                        view_terminal_after(terminal_to_view, &session_id).await;
                         Ok(())
                     })?;
                     Ok(())
@@ -1192,7 +1165,7 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         if !state.is_introduced(call_id) {
-            let name = state.tool_title(call_id).unwrap_or("subagent");
+            let name = state.tool_name(call_id).unwrap_or("subagent");
             let title = updates::spawner_display_title(name, state.tool_input(call_id));
             if let Some(decl) = state.introduce_tool(
                 call_id,
@@ -1202,7 +1175,7 @@ impl AgentService {
                 None,
                 None,
             ) {
-                cx.send_notification(acp::SessionNotification::new(parent_sid.clone(), decl))?;
+                notify(cx, parent_sid, decl)?;
             }
         }
         // Release 0.9.0: announce the CHILD SESSION itself on the parent
@@ -1220,17 +1193,15 @@ impl AgentService {
                 .lock()
                 .expect("subagents lock")
                 .child_display_title(child_id);
-            cx.send_notification(acp::SessionNotification::new(
-                parent_sid.clone(),
+            notify(
+                cx,
+                parent_sid,
                 updates::subagent_announce(child_id, &title, &entry.cwd, true),
-            ))?;
+            )?;
         }
         let mut update = acp::ToolCallUpdate::new(call_id.to_string(), fields);
         update.meta = meta;
-        cx.send_notification(acp::SessionNotification::new(
-            parent_sid.clone(),
-            acp::SessionUpdate::ToolCallUpdate(update),
-        ))
+        notify(cx, parent_sid, acp::SessionUpdate::ToolCallUpdate(update))
     }
 
     fn preserve_subagent_reference(&self, entry: &SessionEntry, update: &mut acp::SessionUpdate) {
@@ -1272,10 +1243,11 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         if self.subagent_supported.load(Ordering::SeqCst) {
-            cx.send_notification(acp::SessionNotification::new(
-                parent_sid.clone(),
+            notify(
+                cx,
+                parent_sid,
                 updates::subagent_idle(&settle.child_id, settle.end),
-            ))?;
+            )?;
         }
         let meta = {
             let tracker = entry.subagents.lock().expect("subagents lock");
@@ -1284,10 +1256,11 @@ impl AgentService {
                 .expect("a settle only originates from a tracked child");
             track.meta_closed()
         };
-        cx.send_notification(acp::SessionNotification::new(
-            parent_sid.clone(),
+        notify(
+            cx,
+            parent_sid,
             updates::subagent_card_settle(&settle.call_id, &meta, settle.end),
-        ))?;
+        )?;
         tracing::info!(
             session = %parent_sid,
             child = %settle.child_id,
@@ -1318,10 +1291,7 @@ impl AgentService {
         };
         publish_child_updates(child_updates, &child_session, registered_inbox, cx)?;
         if let Some(card) = card {
-            cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
-                self.child_card_update(child_id, card),
-            ))?;
+            notify(cx, &req.session_id, self.child_card_update(child_id, card))?;
         }
         Ok(())
     }
@@ -1508,23 +1478,18 @@ impl AgentService {
                 .map(|c| acp::SessionId::from(c.to_string()))
                 .unwrap_or_else(|| parent_session_id.clone()),
             update,
-            Vec::from([
-                acp::PermissionOption::new(
-                    "once",
-                    "Allow once",
-                    acp::PermissionOptionKind::AllowOnce,
-                ),
-                acp::PermissionOption::new(
+            [
+                ("once", "Allow once", acp::PermissionOptionKind::AllowOnce),
+                (
                     "always",
                     "Always allow",
                     acp::PermissionOptionKind::AllowAlways,
                 ),
-                acp::PermissionOption::new(
-                    "reject",
-                    "Reject",
-                    acp::PermissionOptionKind::RejectOnce,
-                ),
-            ]),
+                ("reject", "Reject", acp::PermissionOptionKind::RejectOnce),
+            ]
+            .iter()
+            .map(|(id, name, kind)| acp::PermissionOption::new(*id, *name, *kind))
+            .collect(),
         );
 
         let decision = match cx.send_request(request).block_task().await {
@@ -1698,9 +1663,7 @@ impl AgentService {
             let send = |data: String| {
                 stream.streamed.store(true, Ordering::SeqCst);
                 let update = updates::terminal_output_update(&call_id, &terminal_id, data);
-                task_cx
-                    .send_notification(acp::SessionNotification::new(session_id.clone(), update))
-                    .is_err()
+                notify(&task_cx, &session_id, update).is_err()
             };
             loop {
                 if stream.stop.load(Ordering::SeqCst) {
@@ -1748,16 +1711,10 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         if let Some(update) = state.settle_compaction(acp::CompactionStatus::Cancelled) {
-            cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
-                update,
-            ))?;
+            notify(cx, &req.session_id, update)?;
         }
         for update in state.abandon_open_tools() {
-            cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
-                update,
-            ))?;
+            notify(cx, &req.session_id, update)?;
         }
         Ok(())
     }
@@ -1767,18 +1724,12 @@ impl AgentService {
         reason: acp::StopReason,
         state: &updates::MappingState,
     ) -> acp::PromptResponse {
-        let response = acp::PromptResponse::new(reason);
-        match state.retry_meta() {
-            Some(meta) => {
-                let mut response = response;
-                response.meta = Some(serde_json::Map::from_iter([(
-                    "opencode/retry".to_string(),
-                    meta.clone(),
-                )]));
-                response
-            }
-            None => response,
-        }
+        let mut response = acp::PromptResponse::new(reason);
+        response.meta = state
+            .retry_meta()
+            .cloned()
+            .map(|meta| serde_json::Map::from_iter([("opencode/retry".to_string(), meta)]));
+        response
     }
 
     fn spawn_commands_push(
@@ -1845,7 +1796,7 @@ impl AgentService {
             skills = skills.len(),
             "available_commands_update push"
         );
-        let _ = cx.send_notification(acp::SessionNotification::new(session_id.clone(), update));
+        let _ = notify(cx, session_id, update);
         *pushed = Some(available);
     }
 
@@ -1920,10 +1871,7 @@ impl AgentService {
             match tokio::time::timeout(remaining, self.backend.pending_jobs(session_id)).await {
                 Ok(Ok(jobs)) if jobs.is_empty() => {
                     if saw_job || std::time::Instant::now() >= empty_grace_deadline {
-                        active_jobs
-                            .lock()
-                            .expect("jobs lock")
-                            .retain(|id| !cancelled.contains(id));
+                        retain_uncancelled(active_jobs, &cancelled);
                         break;
                     }
                 }
@@ -1947,12 +1895,7 @@ impl AgentService {
                         session = %session_id,
                         "background job lookup during cancel failed"
                     );
-                    let observed: Vec<String> = active_jobs
-                        .lock()
-                        .expect("jobs lock")
-                        .iter()
-                        .cloned()
-                        .collect();
+                    let observed = observed_jobs(active_jobs);
                     if self
                         .cancel_job_set(session_id, observed, &mut cancelled, deadline)
                         .await
@@ -1965,22 +1908,14 @@ impl AgentService {
                         session = %session_id,
                         "background job lookup timed out during cancel"
                     );
-                    let observed: Vec<String> = active_jobs
-                        .lock()
-                        .expect("jobs lock")
-                        .iter()
-                        .cloned()
-                        .collect();
+                    let observed = observed_jobs(active_jobs);
                     let _ = self
                         .cancel_job_set(session_id, observed, &mut cancelled, deadline)
                         .await;
                     break;
                 }
             }
-            active_jobs
-                .lock()
-                .expect("jobs lock")
-                .retain(|id| !cancelled.contains(id));
+            retain_uncancelled(active_jobs, &cancelled);
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -1994,41 +1929,39 @@ impl AgentService {
         }
     }
 
+    async fn cancel_step(
+        &self,
+        session_id: &str,
+        failed: &str,
+        timed_out: &str,
+        call: impl Future<Output = Result<(), anyhow::Error>> + Send,
+    ) {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), call).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, session = %session_id, "{failed}");
+            }
+            Err(_) => {
+                tracing::warn!(session = %session_id, "{timed_out}");
+            }
+        }
+    }
+
     async fn cancel_session_work(&self, session_id: &str, entry: &SessionEntry) {
         let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
-        let inbox = async {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                self.backend
-                    .cancel_session_inbox(session_id, inbox_id.as_deref()),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, session = %session_id, "inbox cancel failed");
-                }
-                Err(_) => {
-                    tracing::warn!(session = %session_id, "inbox cancel timed out");
-                }
-            }
-        };
-        let interrupt = async {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                self.backend.interrupt(session_id),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, session = %session_id, "interrupt call failed");
-                }
-                Err(_) => {
-                    tracing::warn!(session = %session_id, "interrupt timed out");
-                }
-            }
-        };
+        let inbox = self.cancel_step(
+            session_id,
+            "inbox cancel failed",
+            "inbox cancel timed out",
+            self.backend
+                .cancel_session_inbox(session_id, inbox_id.as_deref()),
+        );
+        let interrupt = self.cancel_step(
+            session_id,
+            "interrupt call failed",
+            "interrupt timed out",
+            self.backend.interrupt(session_id),
+        );
         tokio::join!(
             inbox,
             interrupt,
@@ -2044,12 +1977,10 @@ impl AgentService {
         let Some(entry) = self.session_entry(&session_id) else {
             return Ok(());
         };
-        entry.cancel_epoch.fetch_add(1, Ordering::AcqRel);
-        entry.cancel.store(true, Ordering::Release);
-        entry.background_cancel_done.store(false, Ordering::Release);
+        entry.begin_cancel();
         tracing::info!(session = %session_id, "session/cancel received");
         self.cancel_session_work(&session_id.0, &entry).await;
-        entry.background_cancel_done.store(true, Ordering::Release);
+        entry.end_cancel();
         Ok(())
     }
 }
@@ -2068,6 +1999,19 @@ impl Drop for TerminalStopGuard {
     }
 }
 
+async fn view_terminal_after(
+    pending: Option<(Arc<dyn OpenCodeBackend>, String)>,
+    session_id: &acp::SessionId,
+) {
+    if let Some((backend, message_id)) = pending {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            backend.view_terminal(&session_id.0, &message_id),
+        )
+        .await;
+    }
+}
+
 fn publish_child_updates(
     updates: Vec<acp::SessionUpdate>,
     session_id: &acp::SessionId,
@@ -2078,7 +2022,7 @@ fn publish_child_updates(
         if registered_inbox && matches!(update, acp::SessionUpdate::UserMessageChunk(_)) {
             continue;
         }
-        cx.send_notification(acp::SessionNotification::new(session_id.clone(), update))?;
+        notify(cx, session_id, update)?;
     }
     Ok(())
 }
@@ -2090,11 +2034,7 @@ fn detect_slash_command(text: &str) -> Option<(String, String)> {
     }
     let mut tokens = value[1..].split_whitespace();
     let name = tokens.next()?;
-    if name.is_empty() {
-        return None;
-    }
-    let args = tokens.collect::<Vec<_>>().join(" ").trim().to_string();
-    Some((name.to_string(), args))
+    Some((name.to_string(), tokens.collect::<Vec<_>>().join(" ")))
 }
 
 /// Release 0.9.0: the advertised command list — opencode commands first
@@ -2114,25 +2054,23 @@ fn build_available_commands(
     commands: &[serde_json::Value],
     skills: &[serde_json::Value],
 ) -> Vec<acp::AvailableCommand> {
-    let mut available: Vec<acp::AvailableCommand> = commands
-        .iter()
-        .filter_map(|c| {
-            let name = c.get("name")?.as_str()?;
-            if name == "compact" {
-                return None;
-            }
-            let description = c
-                .get("description")
-                .and_then(|d| d.as_str())
-                .unwrap_or("")
-                .to_string();
-            Some(acp::AvailableCommand::new(name.to_string(), description))
-        })
-        .collect();
-    let command_names: HashSet<&str> = commands
-        .iter()
-        .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
-        .collect();
+    let mut available: Vec<acp::AvailableCommand> = Vec::new();
+    let mut command_names: HashSet<&str> = HashSet::new();
+    for c in commands {
+        let Some(name) = c.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        command_names.insert(name);
+        if name == "compact" {
+            continue;
+        }
+        let description = c
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string();
+        available.push(acp::AvailableCommand::new(name.to_string(), description));
+    }
     available.push(acp::AvailableCommand::new(
         "compact".to_string(),
         "Compact the session".to_string(),
@@ -2210,17 +2148,17 @@ pub fn epoch_ms_to_iso(epoch_ms: i64) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z"))
 }
 
+/// The path part of a URI: fragment and query cut off.
+fn uri_path(uri: &str) -> &str {
+    uri.split(['#', '?']).next().unwrap_or(uri)
+}
+
 pub(crate) fn basename_of(uri: Option<&str>) -> Option<String> {
     let uri = uri?;
     if uri.starts_with("data:") {
         return None;
     }
-    let path = uri
-        .split(['#', '?'])
-        .next()
-        .unwrap_or(uri)
-        .strip_prefix("file://")
-        .unwrap_or(uri);
+    let path = uri_path(uri).strip_prefix("file://").unwrap_or(uri);
     path.rsplit('/')
         .next()
         .filter(|b| !b.is_empty())
@@ -2239,15 +2177,8 @@ fn path_and_line(uri: &str) -> (Option<String>, Option<String>) {
     }
     // Fragment first: Zed's shape is `file:///abs/path?column=5#L10:20`, so
     // stripping the query before the fragment would drop the line with it.
-    let (without_fragment, fragment) = match uri.split_once('#') {
-        Some((p, f)) => (p, Some(f)),
-        None => (uri, None),
-    };
-    let path_part = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
-    let path = path_part.strip_prefix("file://");
+    let fragment = uri.split_once('#').map(|(_, f)| f);
+    let path = uri_path(uri).strip_prefix("file://");
     let line = fragment.and_then(|f| {
         let digits = f.strip_prefix('L').unwrap_or(f);
         let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
@@ -4770,11 +4701,6 @@ mod tests {
     fn child_created(parent: &str) -> dto::SessionEvent {
         dto::SessionEvent::SessionCreated(dto::SessionCreated {
             sessionID: Some("ses_child_1".into()),
-            slug: None,
-            version: None,
-            projectID: None,
-            location: None,
-            subpath: None,
             parentID: Some(parent.into()),
             title: Some("List the repo".into()),
         })
@@ -5843,19 +5769,9 @@ mod tests {
                 .await?;
             backend.set_session(dto::SessionInfo {
                 id: "ses_child_1".into(),
-                fork: None,
-                projectID: None,
                 title: Some("child card".into()),
-                version: None,
-                subpath: None,
                 parentID: Some("ses_parent".into()),
-                location: None,
-                agent: None,
-                model: None,
-                summary: None,
-                cost: None,
-                tokens: None,
-                time: None,
+                ..Default::default()
             });
             backend.set_messages(vec![]);
             let _resp = cx
@@ -6568,10 +6484,7 @@ mod tests {
         let spawner_call: dto::MessageRecord = dto::MessageRecord {
             kind: "assistant".into(),
             id: "msg_p".into(),
-            files: None,
-            text: None,
             agent: Some("orchestrator".into()),
-            model: None,
             content: Some(vec![dto::Part::Tool {
                 id: "call_task_1".into(),
                 name: "subagent".into(),
@@ -6586,50 +6499,22 @@ mod tests {
                 time: None,
             }]),
             finish: Some("end_turn".into()),
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         };
         let user_msg = dto::MessageRecord {
             kind: "user".into(),
             id: "msg_u".into(),
-            files: None,
             text: Some("use the subagent".into()),
-            agent: None,
-            model: None,
-            content: None,
-            finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         };
         backend.set_messages(vec![spawner_call, user_msg]);
         backend.repeat_messages_on();
         backend.set_children(vec![dto::SessionInfo {
             id: "ses_child_1".into(),
-            fork: None,
-            projectID: None,
             title: Some("Explore".into()),
-            version: None,
-            subpath: None,
-            parentID: None,
-            location: None,
             agent: Some("explorer".into()),
-            model: None,
-            summary: None,
-            cost: None,
-            tokens: None,
             time: Some(serde_json::json!({ "created": 1000 })),
+            ..Default::default()
         }]);
 
         let svc = Arc::new(AgentService::new(
@@ -6764,10 +6649,7 @@ mod tests {
         let spawner = |call_id: &str, state: dto::ToolState| dto::MessageRecord {
             kind: "assistant".into(),
             id: format!("msg_{call_id}"),
-            files: None,
-            text: None,
             agent: Some("orchestrator".into()),
-            model: None,
             content: Some(vec![dto::Part::Tool {
                 id: call_id.into(),
                 name: "subagent".into(),
@@ -6776,14 +6658,7 @@ mod tests {
                 time: None,
             }]),
             finish: Some("tool-calls".into()),
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         };
         backend.set_messages(vec![
             spawner(
@@ -6808,10 +6683,7 @@ mod tests {
             dto::MessageRecord {
                 kind: "assistant".into(),
                 id: "msg_failed".into(),
-                files: None,
-                text: None,
                 agent: Some("orchestrator".into()),
-                model: None,
                 content: Some(vec![dto::Part::Tool {
                     id: "call_task_failed".into(),
                     name: "subagent".into(),
@@ -6828,49 +6700,21 @@ mod tests {
                     time: None,
                 }]),
                 finish: Some("tool-calls".into()),
-                rawFinish: None,
-                cost: None,
-                tokens: None,
-                time: None,
-                status: None,
-                summary: None,
-                reason: None,
-                error: None,
+                ..Default::default()
             },
             dto::MessageRecord {
                 kind: "user".into(),
                 id: "msg_u".into(),
-                files: None,
                 text: Some("use the subagent".into()),
-                agent: None,
-                model: None,
-                content: None,
-                finish: None,
-                rawFinish: None,
-                cost: None,
-                tokens: None,
-                time: None,
-                status: None,
-                summary: None,
-                reason: None,
-                error: None,
+                ..Default::default()
             },
         ]);
         let child = |id: &str, title: &str, created: u64| dto::SessionInfo {
             id: id.into(),
-            fork: None,
-            projectID: None,
             title: Some(title.into()),
-            version: None,
-            subpath: None,
-            parentID: None,
-            location: None,
             agent: Some("explorer".into()),
-            model: None,
-            summary: None,
-            cost: None,
-            tokens: None,
             time: Some(serde_json::json!({ "created": created })),
+            ..Default::default()
         };
         backend.set_children(vec![
             child("ses_child_1", "Explore", 1000),
@@ -7003,10 +6847,6 @@ mod tests {
         backend.set_messages(vec![dto::MessageRecord {
             kind: "assistant".into(),
             id: "msg_p".into(),
-            files: None,
-            text: None,
-            agent: None,
-            model: None,
             content: Some(vec![dto::Part::Tool {
                 id: "call_task_1".into(),
                 name: "subagent".into(),
@@ -7018,31 +6858,12 @@ mod tests {
                 }),
                 time: None,
             }]),
-            finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         }]);
         let child = |id: &str, created: i64| dto::SessionInfo {
             id: id.into(),
-            fork: None,
-            projectID: None,
-            title: None,
-            version: None,
-            subpath: None,
-            parentID: None,
-            location: None,
-            agent: None,
-            model: None,
-            summary: None,
-            cost: None,
-            tokens: None,
             time: Some(serde_json::json!({ "created": created })),
+            ..Default::default()
         };
         backend.set_children(vec![child("ses_child_a", 1), child("ses_child_b", 2)]);
 
@@ -7363,19 +7184,13 @@ mod tests {
         dto::SessionInfo {
             id: id.into(),
             fork: None,
-            projectID: None,
             title: title.map(str::to_string),
-            version: None,
-            subpath: None,
             parentID: None,
             location: location.map(|d| dto::Location {
                 directory: d.into(),
             }),
             agent: None,
             model: None,
-            summary: None,
-            cost: None,
-            tokens: None,
             time: updated_ms.map(|ms| {
                 serde_json::json!({
                     "created": ms,
@@ -8792,9 +8607,6 @@ mod tests {
             model: None,
             content: None,
             finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
             time: None,
             status: None,
             summary: None,
@@ -8936,9 +8748,6 @@ mod tests {
             model,
             content: None,
             finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
             time: None,
             status: None,
             summary: None,
@@ -9134,8 +8943,6 @@ mod tests {
                         agent: agent.map(str::to_string),
                         model: None,
                         assistantMessageID: "msg_x".into(),
-                        snapshot: None,
-                        started: None,
                     })
                 };
                 backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
@@ -10335,8 +10142,6 @@ mod tests {
                         variant: None,
                     }),
                     assistantMessageID: "msg_1".into(),
-                    snapshot: None,
-                    started: None,
                 }));
                 backend.push(exec_succeeded());
                 let prompt = cx
@@ -10359,8 +10164,6 @@ mod tests {
                         variant: None,
                     }),
                     assistantMessageID: "msg_2".into(),
-                    snapshot: None,
-                    started: None,
                 }));
                 backend.push(exec_succeeded());
                 let prompt = cx

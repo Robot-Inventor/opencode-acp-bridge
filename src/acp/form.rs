@@ -7,7 +7,7 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::{Map, Value};
 
-use crate::dto::{FormField, FormInfo, FormOption};
+use crate::dto::{FormField, FormFieldBase, FormInfo, FormOption};
 
 const ELICITED_KINDS: &[&str] = &["question", "websearch.provider"];
 
@@ -36,71 +36,48 @@ fn looks_credential(haystack: &str) -> bool {
 }
 
 impl FormField {
-    fn key(&self) -> &str {
+    fn base(&self) -> &FormFieldBase {
         match self {
-            FormField::String(f) => &f.key,
-            FormField::Number(f) => &f.key,
-            FormField::Integer(f) => &f.key,
-            FormField::Boolean(f) => &f.key,
-            FormField::Multiselect(f) => &f.key,
-            FormField::External(f) => &f.key,
+            FormField::String(f) => &f.base,
+            FormField::Number(f) => &f.base,
+            FormField::Integer(f) => &f.base,
+            FormField::Boolean(f) => &f.base,
+            FormField::Multiselect(f) => &f.base,
+            FormField::External(f) => &f.base,
         }
+    }
+
+    fn key(&self) -> &str {
+        &self.base().key
     }
 
     fn title(&self) -> Option<&str> {
-        match self {
-            FormField::String(f) => f.title.as_deref(),
-            FormField::Number(f) => f.title.as_deref(),
-            FormField::Integer(f) => f.title.as_deref(),
-            FormField::Boolean(f) => f.title.as_deref(),
-            FormField::Multiselect(f) => f.title.as_deref(),
-            FormField::External(f) => f.title.as_deref(),
-        }
+        self.base().title.as_deref()
     }
 
     fn description(&self) -> Option<&str> {
-        match self {
-            FormField::String(f) => f.description.as_deref(),
-            FormField::Number(f) => f.description.as_deref(),
-            FormField::Integer(f) => f.description.as_deref(),
-            FormField::Boolean(f) => f.description.as_deref(),
-            FormField::Multiselect(f) => f.description.as_deref(),
-            FormField::External(f) => f.description.as_deref(),
-        }
+        self.base().description.as_deref()
     }
 
     fn required(&self) -> bool {
-        match self {
-            FormField::String(f) => f.required.unwrap_or(false),
-            FormField::Number(f) => f.required.unwrap_or(false),
-            FormField::Integer(f) => f.required.unwrap_or(false),
-            FormField::Boolean(f) => f.required.unwrap_or(false),
-            FormField::Multiselect(f) => f.required.unwrap_or(false),
-            FormField::External(_) => false,
-        }
+        !matches!(self, FormField::External(_)) && self.base().required.unwrap_or(false)
     }
 
     fn hidden(&self) -> bool {
-        match self {
-            FormField::String(f) => f.hidden.unwrap_or(false),
-            FormField::Number(f) => f.hidden.unwrap_or(false),
-            FormField::Integer(f) => f.hidden.unwrap_or(false),
-            FormField::Boolean(f) => f.hidden.unwrap_or(false),
-            FormField::Multiselect(f) => f.hidden.unwrap_or(false),
-            FormField::External(_) => false,
-        }
+        !matches!(self, FormField::External(_)) && self.base().hidden.unwrap_or(false)
     }
 
     fn has_when(&self) -> bool {
-        let when = match self {
-            FormField::String(f) => f.when.as_ref(),
-            FormField::Number(f) => f.when.as_ref(),
-            FormField::Integer(f) => f.when.as_ref(),
-            FormField::Boolean(f) => f.when.as_ref(),
-            FormField::Multiselect(f) => f.when.as_ref(),
-            FormField::External(_) => None,
-        };
-        when.is_some_and(|w| !w.is_empty())
+        !matches!(self, FormField::External(_))
+            && self.base().when.as_ref().is_some_and(|w| !w.is_empty())
+    }
+
+    fn custom(&self) -> bool {
+        match self {
+            FormField::String(f) => f.custom.unwrap_or(false),
+            FormField::Multiselect(f) => f.custom.unwrap_or(false),
+            _ => false,
+        }
     }
 
     fn default(&self) -> Option<Value> {
@@ -154,7 +131,7 @@ fn string_text(
             // Official `text()`: core rejects an empty string for a required
             // field, so the client is told it needs at least one character.
             let min_length = f.min_length.map(|n| n.min(u32::MAX as u64) as u32);
-            let min_length = if f.required.unwrap_or(false) {
+            let min_length = if field.required() {
                 Some(min_length.unwrap_or(0).max(1))
             } else {
                 min_length
@@ -239,12 +216,7 @@ fn representable(field: &FormField, keys: &[&str]) -> bool {
     if defaults.iter().any(|d| !values.contains(d)) {
         return false;
     }
-    let custom = match field {
-        FormField::String(f) => f.custom.unwrap_or(false),
-        FormField::Multiselect(f) => f.custom.unwrap_or(false),
-        _ => false,
-    };
-    if !custom {
+    if !field.custom() {
         return true;
     }
     if field.required() || keys.contains(&custom_key(field).as_str()) {
@@ -255,6 +227,29 @@ fn representable(field: &FormField, keys: &[&str]) -> bool {
         FormField::Multiselect(f) => f.min_items.is_none() && f.max_items.is_none(),
         _ => false,
     }
+}
+
+fn single_prop(
+    field: &FormField,
+    prop: ElicitationPropertySchema,
+) -> Vec<(String, ElicitationPropertySchema)> {
+    vec![(field.key().to_owned(), prop)]
+}
+
+fn select_props(
+    field: &FormField,
+    select: ElicitationPropertySchema,
+    other_label: &str,
+) -> Vec<(String, ElicitationPropertySchema)> {
+    let mut props = vec![(field.key().to_owned(), select)];
+    if field.custom() {
+        props.push(other_property(
+            field,
+            field.title().map(str::to_string),
+            other_label,
+        ));
+    }
+    props
 }
 
 fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
@@ -272,7 +267,7 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
                     .max_length(max_length)
                     .pattern(pattern)
                     .default_value(f.default.clone());
-                return vec![(f.key.clone(), prop.into())];
+                return single_prop(field, prop.into());
             }
             let select = StringPropertySchema::new()
                 .one_of(
@@ -284,18 +279,11 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
                 .title(title.clone())
                 .description(description)
                 .default_value(f.default.clone());
-            if f.custom.unwrap_or(false) {
-                vec![
-                    (f.key.clone(), select.into()),
-                    other_property(field, title, "Type your own answer"),
-                ]
-            } else {
-                vec![(f.key.clone(), select.into())]
-            }
+            select_props(field, select.into(), "Type your own answer")
         }
         FormField::Multiselect(f) => {
             // Official: a required multiselect needs at least one item.
-            let min_items = if f.required.unwrap_or(false) {
+            let min_items = if field.required() {
                 Some(f.min_items.unwrap_or(0).max(1))
             } else {
                 f.min_items
@@ -311,14 +299,7 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
             .min_items(min_items)
             .max_items(f.max_items)
             .default_value(f.default.clone());
-            if f.custom.unwrap_or(false) {
-                vec![
-                    (f.key.clone(), select.into()),
-                    other_property(field, title, "Add your own answer"),
-                ]
-            } else {
-                vec![(f.key.clone(), select.into())]
-            }
+            select_props(field, select.into(), "Add your own answer")
         }
         FormField::Number(f) => {
             let prop = NumberPropertySchema::new()
@@ -327,7 +308,7 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
                 .minimum(f.minimum)
                 .maximum(f.maximum)
                 .default_value(f.default);
-            vec![(f.key.clone(), prop.into())]
+            single_prop(field, prop.into())
         }
         FormField::Integer(f) => {
             let prop = IntegerPropertySchema::new()
@@ -336,14 +317,14 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
                 .minimum(f.minimum)
                 .maximum(f.maximum)
                 .default_value(f.default);
-            vec![(f.key.clone(), prop.into())]
+            single_prop(field, prop.into())
         }
         FormField::Boolean(f) => {
             let prop = BooleanPropertySchema::new()
                 .title(title)
                 .description(description)
                 .default_value(f.default);
-            vec![(f.key.clone(), prop.into())]
+            single_prop(field, prop.into())
         }
         FormField::External(_) => Vec::new(),
     }
@@ -408,12 +389,7 @@ fn field_answer(field: &FormField, content: &Map<String, Value>) -> Option<Value
         return field.default();
     }
     let value = content.get(field.key()).cloned();
-    let custom_eligible = has_options(field)
-        && match field {
-            FormField::String(f) => f.custom.unwrap_or(false),
-            FormField::Multiselect(f) => f.custom.unwrap_or(false),
-            _ => false,
-        };
+    let custom_eligible = has_options(field) && field.custom();
     if !custom_eligible {
         return value;
     }

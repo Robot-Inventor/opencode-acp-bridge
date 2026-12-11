@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -10,9 +11,6 @@ use super::args::{CONNECTION_EXAMPLES, ConnectMode};
 pub const PASSWORD_ENV_VARS: [&str; 2] = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
 pub const URL_ENV_VAR: &str = "OPENCODE_URL";
 pub const SERVICE_FILE_REL: [&str; 3] = [".config", "opencode", "service.json"];
-
-pub const SERVICE_FILE_STALE_HINT: &str = "note: a running opencode server keeps its OLD port/password registration on disk; \
-     if the file looks stale, restart the server (or pass --attach <url> explicitly)";
 
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
@@ -44,12 +42,15 @@ impl EnvLike for RealEnv {
     }
 }
 
+/// Test-only in-memory environment (production reads the real process env).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct MapEnv {
     pub vars: HashMap<String, String>,
     pub home: Option<PathBuf>,
 }
 
+#[cfg(test)]
 impl MapEnv {
     pub fn new(vars: impl IntoIterator<Item = (String, String)>, home: Option<PathBuf>) -> Self {
         Self {
@@ -59,6 +60,7 @@ impl MapEnv {
     }
 }
 
+#[cfg(test)]
 impl EnvLike for MapEnv {
     fn get(&self, key: &str) -> Option<String> {
         self.vars.get(key).cloned()

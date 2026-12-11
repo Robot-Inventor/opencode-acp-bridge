@@ -142,11 +142,7 @@ impl Recovery {
             && self.recover_permissions
             && let SessionEvent::PermissionAsked(asked) = &event
         {
-            return match retry("permissions", &asked.sessionID, || async {
-                Ok(client.list_permissions(&asked.sessionID).await?)
-            })
-            .await
-            {
+            return match pending_permissions(client, &asked.sessionID).await {
                 Some(pending) => pending
                     .iter()
                     .any(|request| request["id"].as_str() == Some(&asked.id))
@@ -286,18 +282,15 @@ impl Recovery {
                     return None;
                 }
                 if let Some(id) = crate::acp::updates::event_session_id(event) {
-                    self.executing.remove(id);
-                    self.recovered_running.remove(id);
+                    self.clear_executing(id);
                 }
             }
             SessionEvent::ExecutionSucceeded(session)
             | SessionEvent::ExecutionInterrupted(session) => {
-                self.executing.remove(&session.sessionID);
-                self.recovered_running.remove(&session.sessionID);
+                self.clear_executing(&session.sessionID);
             }
             SessionEvent::ExecutionFailed(failure) => {
-                self.executing.remove(&failure.session.sessionID);
-                self.recovered_running.remove(&failure.session.sessionID);
+                self.clear_executing(&failure.session.sessionID);
             }
             SessionEvent::PermissionAsked(permission)
                 if !self.permissions.insert(permission.id.clone()) =>
@@ -310,6 +303,11 @@ impl Recovery {
             _ => {}
         }
         Some(event)
+    }
+
+    fn clear_executing(&mut self, id: &str) {
+        self.executing.remove(id);
+        self.recovered_running.remove(id);
     }
 
     fn tool(&mut self, id: &str, stage: u8) -> bool {
@@ -365,10 +363,7 @@ impl Recovery {
         let results = stream::iter(targets.into_iter().map(|(session, floor)| async move {
             let records = Self::records(client, &session, since, floor.as_ref()).await;
             let permissions = if recover_permissions {
-                retry("permissions", &session, || async {
-                    Ok(client.list_permissions(&session).await?)
-                })
-                .await
+                pending_permissions(client, &session).await
             } else {
                 Some(Vec::new())
             };
@@ -577,7 +572,6 @@ impl Recovery {
                             sessionID: Some(child.id),
                             parentID: Some(parent.clone()),
                             title: child.title,
-                            ..Default::default()
                         }),
                     ));
                 }
@@ -777,6 +771,13 @@ fn session_id(event: &SessionEvent) -> Option<&str> {
         SessionEvent::TerminalRecord { event, .. } => crate::acp::updates::event_session_id(event),
         event => crate::acp::updates::event_session_id(event),
     }
+}
+
+async fn pending_permissions(client: &OpencodeClient, session: &str) -> Option<Vec<Value>> {
+    retry("permissions", session, || async {
+        Ok(client.list_permissions(session).await?)
+    })
+    .await
 }
 
 fn timestamp(time: Option<&Value>, field: &str) -> u64 {

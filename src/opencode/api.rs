@@ -16,11 +16,9 @@
 //! - `POST …/compact` and `POST …/fork` reject a missing body with
 //!   `InvalidRequestError "Expected object"` — always send `{}`-shaped objects.
 
-#![allow(dead_code)]
-
 use crate::dto::{
     AgentInfo, Cursor, Envelope, FormReplyRequest, InboxUserMessage, JobInfo, MessageRecord,
-    MessagesEnvelope, ModelInfo, ModelRef, PermissionReplyRequest, PromptRequest, ProviderInfo,
+    MessagesEnvelope, ModelInfo, ModelRef, PermissionReplyRequest, PromptRequest,
     SessionCreateRequest, SessionInfo,
 };
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
@@ -140,6 +138,14 @@ impl OpencodeClient {
     fn endpoint_url(&self, path: &str) -> Url {
         Url::parse(&format!("{}{}", self.api_base, path))
             .expect("api_base is a valid URL root; literal path appends stay valid")
+    }
+
+    fn session_url(&self, session_id: &str, action: &str) -> Url {
+        self.endpoint_url(&format!(
+            "/session/{}/{}",
+            encode_segment(session_id),
+            action
+        ))
     }
 
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
@@ -332,16 +338,12 @@ impl OpencodeClient {
     }
 
     pub async fn session_inbox(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/inbox", encode_segment(session_id)));
+        let url = self.session_url(session_id, "inbox");
         self.send_data(Method::GET, url, None).await
     }
 
     fn cancel_inbox_url(&self, session_id: &str, inbox_id: &str) -> Url {
-        self.endpoint_url(&format!(
-            "/session/{}/inbox/{}",
-            encode_segment(session_id),
-            encode_segment(inbox_id)
-        ))
+        self.session_url(session_id, &format!("inbox/{}", encode_segment(inbox_id)))
     }
 
     pub async fn cancel_inbox(&self, session_id: &str, inbox_id: &str) -> Result<(), ApiError> {
@@ -387,7 +389,7 @@ impl OpencodeClient {
         session_id: &str,
         req: &PromptRequest,
     ) -> Result<InboxUserMessage, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/prompt", encode_segment(session_id)));
+        let url = self.session_url(session_id, "prompt");
         self.post_data(url, req).await
     }
 
@@ -396,12 +398,12 @@ impl OpencodeClient {
         session_id: &str,
         req: &CommandRequest,
     ) -> Result<InboxUserMessage, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/command", encode_segment(session_id)));
+        let url = self.session_url(session_id, "command");
         self.post_data(url, req).await
     }
 
     pub async fn compact(&self, session_id: &str) -> Result<InboxUserMessage, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/compact", encode_segment(session_id)));
+        let url = self.session_url(session_id, "compact");
         self.send_data(Method::POST, url, Some("{}".to_string()))
             .await
     }
@@ -429,10 +431,7 @@ impl OpencodeClient {
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<InterruptResponse, ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/interrupt",
-            encode_segment(session_id)
-        ));
+        let url = self.session_url(session_id, "interrupt");
         self.send_json(Method::POST, url, None).await
     }
 
@@ -441,7 +440,7 @@ impl OpencodeClient {
         session_id: &str,
         before: Option<&str>,
     ) -> Result<SessionInfo, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/fork", encode_segment(session_id)));
+        let url = self.session_url(session_id, "fork");
         self.post_data(
             url,
             &ForkRequest {
@@ -452,7 +451,7 @@ impl OpencodeClient {
     }
 
     pub async fn set_model(&self, session_id: &str, model: &ModelRef) -> Result<(), ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/model", encode_segment(session_id)));
+        let url = self.session_url(session_id, "model");
         self.send_json_unit(Method::POST, url, &serde_json::json!({ "model": model }))
             .await
     }
@@ -507,25 +506,11 @@ impl OpencodeClient {
         session_id: &str,
         cursor: Option<&str>,
     ) -> Result<crate::dto::Envelope<Vec<Value>>, ApiError> {
-        let mut url =
-            self.endpoint_url(&format!("/session/{}/message", encode_segment(session_id)));
+        let mut url = self.session_url(session_id, "message");
         if let Some(token) = cursor {
             url.query_pairs_mut().append_pair("cursor", token);
         }
         self.send_json(Method::GET, url, None).await
-    }
-
-    pub async fn message_detail(
-        &self,
-        session_id: &str,
-        message_id: &str,
-    ) -> Result<MessageRecord, ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/message/{}",
-            encode_segment(session_id),
-            encode_segment(message_id)
-        ));
-        self.send_data(Method::GET, url, None).await
     }
 
     pub async fn view_terminal(&self, session_id: &str, message_id: &str) -> Result<(), ApiError> {
@@ -564,20 +549,8 @@ impl OpencodeClient {
         self.send_unit(Method::POST, url, Some(body)).await
     }
 
-    pub async fn delete_message(&self, session_id: &str, message_id: &str) -> Result<(), ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/message/{}",
-            encode_segment(session_id),
-            encode_segment(message_id)
-        ));
-        self.send_unit(Method::DELETE, url, None).await
-    }
-
     pub async fn list_permissions(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/permission",
-            encode_segment(session_id)
-        ));
+        let url = self.session_url(session_id, "permission");
         self.send_data(Method::GET, url, None).await
     }
 
@@ -587,11 +560,10 @@ impl OpencodeClient {
         request_id: &str,
         req: &PermissionReplyRequest,
     ) -> Result<(), ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/permission/{}/reply",
-            encode_segment(session_id),
-            encode_segment(request_id)
-        ));
+        let url = self.session_url(
+            session_id,
+            &format!("permission/{}/reply", encode_segment(request_id)),
+        );
         self.send_json_unit(Method::POST, url, req).await
     }
 
@@ -601,11 +573,10 @@ impl OpencodeClient {
         form_id: &str,
         req: &FormReplyRequest,
     ) -> Result<(), ApiError> {
-        let url = self.endpoint_url(&format!(
-            "/session/{}/form/{}/reply",
-            encode_segment(session_id),
-            encode_segment(form_id)
-        ));
+        let url = self.session_url(
+            session_id,
+            &format!("form/{}/reply", encode_segment(form_id)),
+        );
         self.send_json_unit(Method::POST, url, req).await
     }
 
@@ -615,11 +586,7 @@ impl OpencodeClient {
         form_id: &str,
         message: Option<&str>,
     ) -> Result<(), ApiError> {
-        let mut url = self.endpoint_url(&format!(
-            "/session/{}/form/{}",
-            encode_segment(session_id),
-            encode_segment(form_id)
-        ));
+        let mut url = self.session_url(session_id, &format!("form/{}", encode_segment(form_id)));
         if let Some(message) = message {
             url.query_pairs_mut().append_pair("message", message);
         }
@@ -636,7 +603,7 @@ impl OpencodeClient {
     }
 
     pub async fn set_session_agent(&self, session_id: &str, agent: &str) -> Result<(), ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/agent", encode_segment(session_id)));
+        let url = self.session_url(session_id, "agent");
         self.send_json_unit(
             Method::POST,
             url,
@@ -659,13 +626,6 @@ impl OpencodeClient {
         self.directory_catalog("/model", directory).await
     }
 
-    /// `GET /api/provider` → `{data: [{id, name, activation, package}…]}`
-    /// (settings deliberately not modeled — may hold credentials).
-    pub async fn providers(&self) -> Result<Vec<ProviderInfo>, ApiError> {
-        let url = self.endpoint_url("/provider");
-        self.send_data(Method::GET, url, None).await
-    }
-
     pub async fn default_model(&self, directory: &str) -> Result<Option<ModelInfo>, ApiError> {
         self.directory_catalog("/model/default", directory).await
     }
@@ -673,11 +633,6 @@ impl OpencodeClient {
     pub async fn config(&self) -> Result<Vec<Value>, ApiError> {
         let url = self.endpoint_url("/config");
         self.send_json(Method::GET, url, None).await
-    }
-
-    pub async fn diff(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url(&format!("/session/{}/diff", encode_segment(session_id)));
-        self.send_data(Method::GET, url, None).await
     }
 }
 
@@ -703,7 +658,7 @@ pub struct CommandRequest {
     pub name: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<Value>>,
+    pub files: Option<Vec<crate::dto::PromptFile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1033,14 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_providers_fixture() {
-        let raw = include_str!("../../tests/fixtures/providers.json");
-        let env: Envelope<Vec<ProviderInfo>> = serde_json::from_str(raw).expect("fixture parses");
-        assert!(!env.data.is_empty());
-        assert!(env.data.iter().any(|p| p.id == "astra"));
-    }
-
-    #[test]
     fn deserializes_agents_fixture() {
         let raw = include_str!("../../tests/fixtures/agents.json");
         let env: Envelope<Vec<AgentInfo>> = serde_json::from_str(raw).expect("fixture parses");
@@ -1108,15 +1055,7 @@ mod tests {
             }
         });
         let env: Envelope<InboxUserMessage> = serde_json::from_value(raw).expect("echo decodes");
-        let inbox = env.data;
-        assert_eq!(inbox.id, "msg_probe");
-        let files = inbox
-            .payload
-            .and_then(|p| p.files)
-            .expect("echo carries files");
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, None);
-        assert_eq!(files[0].mime.as_deref(), Some("image/png"));
+        assert_eq!(env.data.id, "msg_probe");
     }
 
     #[test]

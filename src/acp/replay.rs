@@ -8,14 +8,15 @@
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, ResourceLink, SessionUpdate, TextContent, ToolCall, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields,
+    ToolCallUpdateFields,
 };
 
 use crate::acp::agent::basename_of;
 use crate::dto::{AttachmentFile, MessageRecord, Part, ToolState};
 
 use super::updates::{
-    compaction_marker, single_diff_location, subagent_reference, tool_result_blocks,
+    compaction_marker, single_diff_location, subagent_reference, text_chunk, tool_result_blocks,
+    tool_update,
 };
 
 /// Release 0.6.0: a child (subagent) session matched to ONE replayed
@@ -70,19 +71,17 @@ pub fn replay_updates(
                 let mut reasoning_ordinal = 0u32;
                 for part in record.content.iter().flatten() {
                     if matches!(part, Part::Reasoning { .. }) {
+                        reasoning_ordinal += 1;
                         out.extend(assistant_part(
                             part,
                             &record.id,
-                            Some(reasoning_ordinal),
+                            reasoning_ordinal - 1,
                             no_aft,
                             children,
                             cwd,
                         ));
-                        reasoning_ordinal += 1;
                     } else {
-                        out.extend(assistant_part(
-                            part, &record.id, None, no_aft, children, cwd,
-                        ));
+                        out.extend(assistant_part(part, &record.id, 0, no_aft, children, cwd));
                     }
                 }
             }
@@ -103,10 +102,10 @@ pub fn replay_updates(
 fn user_message_chunks(record: &MessageRecord) -> Vec<SessionUpdate> {
     let mut out = Vec::new();
     if let Some(text) = &record.text {
-        out.push(SessionUpdate::UserMessageChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone())))
-                .message_id(record.id.as_str()),
-        ));
+        out.push(SessionUpdate::UserMessageChunk(text_chunk(
+            text,
+            record.id.as_str(),
+        )));
     }
     for file in record.files.iter().flatten() {
         if let Some(update) = user_file_link(file, &record.id) {
@@ -183,24 +182,21 @@ fn compaction_replay_marker(record: &MessageRecord) -> SessionUpdate {
 fn assistant_part(
     part: &Part,
     message_id: &str,
-    reasoning_ordinal: Option<u32>,
+    reasoning_ordinal: u32,
     no_aft: bool,
     children: &[ReplayChildMeta],
     cwd: Option<&str>,
 ) -> Vec<SessionUpdate> {
     match part {
-        Part::Text { text, .. } => vec![SessionUpdate::AgentMessageChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone())))
-                .message_id(message_id),
-        )],
-        Part::Reasoning { text, .. } => vec![SessionUpdate::AgentThoughtChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(text.clone()))).message_id(
-                agent_client_protocol::v1::schema::MessageId::new(format!(
-                    "{message_id}:reasoning:{}",
-                    reasoning_ordinal.unwrap_or(0)
-                )),
-            ),
-        )],
+        Part::Text { text, .. } => {
+            vec![SessionUpdate::AgentMessageChunk(text_chunk(
+                text, message_id,
+            ))]
+        }
+        Part::Reasoning { text, .. } => vec![SessionUpdate::AgentThoughtChunk(text_chunk(
+            text,
+            &format!("{message_id}:reasoning:{reasoning_ordinal}"),
+        ))],
         Part::Tool {
             id, name, state, ..
         } => {
@@ -271,7 +267,7 @@ fn tool_part(
             if !blocks.is_empty() {
                 fields = fields.content(Some(blocks));
             }
-            out.push(tool_update_meta(id, fields, child));
+            out.push(tool_update_for_child(id, fields, child));
         }
 
         ToolState::Error {
@@ -290,7 +286,7 @@ fn tool_part(
                 no_aft,
                 cwd,
             );
-            out.push(tool_update_meta(id, fields, child));
+            out.push(tool_update_for_child(id, fields, child));
         }
     }
 
@@ -305,11 +301,7 @@ fn subagent_meta_of(child: &ReplayChildMeta) -> serde_json::Map<String, serde_js
     super::updates::subagent_meta(&child.session_id, 0, Some(child.entries.saturating_sub(1)))
 }
 
-fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdate {
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id.to_string(), fields))
-}
-
-fn tool_update_meta(
+fn tool_update_for_child(
     tool_call_id: &str,
     mut fields: ToolCallUpdateFields,
     child: Option<&ReplayChildMeta>,
@@ -320,17 +312,13 @@ fn tool_update_meta(
     {
         content.push(subagent_reference(&child.session_id));
     }
-    match child {
-        Some(child) => SessionUpdate::ToolCallUpdate(
-            ToolCallUpdate::new(tool_call_id.to_string(), fields).meta(subagent_meta_of(child)),
-        ),
-        None => tool_update(tool_call_id, fields),
-    }
+    let meta = child.map(subagent_meta_of);
+    super::updates::tool_update_meta(tool_call_id, fields, meta.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol::v1::schema::ToolCallContent;
+    use agent_client_protocol::v1::schema::{ToolCallContent, ToolCallUpdate};
 
     use super::*;
     use crate::dto;
@@ -689,9 +677,6 @@ mod tests {
                 time: None,
             }]),
             finish: Some("end_turn".into()),
-            rawFinish: None,
-            cost: None,
-            tokens: None,
             time: None,
             status: None,
             summary: None,
@@ -764,41 +749,17 @@ mod tests {
         let synthetic = MessageRecord {
             kind: "synthetic".into(),
             id: "msg_syn".into(),
-            files: None,
             text: Some(
                 "<shell id=\"sh_1\" state=\"completed\" command=\"sleep 2\">\ndone\n</shell>"
                     .into(),
             ),
-            agent: None,
-            model: None,
-            content: None,
-            finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         };
         let user = MessageRecord {
             kind: "user".into(),
             id: "msg_user".into(),
-            files: None,
             text: Some("a real prompt".into()),
-            agent: None,
-            model: None,
-            content: None,
-            finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         };
         let records = [synthetic, user];
 
@@ -844,18 +805,7 @@ mod tests {
                 link_file("README.md", Some(""), Some("text/markdown")),
             ]),
             text: Some("read these".into()),
-            agent: None,
-            model: None,
-            content: None,
-            finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
-            time: None,
-            status: None,
-            summary: None,
-            reason: None,
-            error: None,
+            ..Default::default()
         };
         let updates = replay_updates(&[record], false, false, &[], false, None);
 

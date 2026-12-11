@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 mod recovery;
 
 use crate::dto::{self, EventEnvelope, SessionEvent, decode_event};
@@ -46,9 +44,7 @@ fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
 }
 
 pub fn decode_frame(payload: &str) -> Option<SessionEvent> {
-    serde_json::from_str::<EventEnvelope>(payload)
-        .ok()
-        .and_then(decode_envelope)
+    decode_frame_traced(payload).and_then(decode_envelope)
 }
 
 fn decode_frame_traced(payload: &str) -> Option<EventEnvelope> {

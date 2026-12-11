@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, Cost,
-    ImageContent, MessageId, SessionInfoUpdate, SessionUpdate, Terminal, TerminalId, TextContent,
-    ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, UsageUpdate,
+    ImageContent, SessionInfoUpdate, SessionUpdate, Terminal, TerminalId, TextContent, ToolCall,
+    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind, UsageUpdate,
 };
 use tokio::sync::oneshot;
 
@@ -112,13 +112,10 @@ impl MappingState {
     }
 
     pub fn stop_terminal(&self, call_id: &str) -> bool {
-        match self.terminal_streams.get(call_id) {
-            Some(stream) => {
-                stream.stop.store(true, Ordering::SeqCst);
-                true
-            }
-            None => false,
-        }
+        self.terminal_streams.get(call_id).is_some_and(|stream| {
+            stream.stop.store(true, Ordering::SeqCst);
+            true
+        })
     }
 
     pub fn remove_terminal(&mut self, call_id: &str) {
@@ -222,10 +219,6 @@ impl MappingState {
         self.tool_inputs.get(tool_call_id)
     }
 
-    pub(crate) fn tool_title(&self, tool_call_id: &str) -> Option<&str> {
-        self.tool_titles.get(tool_call_id).map(String::as_str)
-    }
-
     pub(crate) fn is_introduced(&self, tool_call_id: &str) -> bool {
         self.introduced_tools.contains(tool_call_id)
     }
@@ -271,7 +264,7 @@ impl MappingState {
         status: ToolCallStatus,
         raw_input: serde_json::Value,
     ) -> Option<SessionUpdate> {
-        let name = self.tool_title(id).unwrap_or_default();
+        let name = self.tool_name(id).unwrap_or_default();
         let title = if is_spawner_name(name) {
             spawner_display_title(name, self.tool_input(id))
         } else {
@@ -356,29 +349,25 @@ pub fn to_updates_annotated(
     completion_meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Vec<SessionUpdate> {
     match event {
-        dto::SessionEvent::TextDelta(d) => vec![SessionUpdate::AgentMessageChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(d.delta.clone())))
-                .message_id(d.base.assistantMessageID.as_str()),
-        )],
+        dto::SessionEvent::TextDelta(d) => vec![SessionUpdate::AgentMessageChunk(text_chunk(
+            &d.delta,
+            d.base.assistantMessageID.as_str(),
+        ))],
 
-        dto::SessionEvent::ReasoningDelta(d) => vec![SessionUpdate::AgentThoughtChunk(
-            ContentChunk::new(ContentBlock::Text(TextContent::new(d.delta.clone()))).message_id(
-                MessageId::new(format!(
-                    "{}:reasoning:{}",
-                    d.base.assistantMessageID,
-                    d.base.ordinal.unwrap_or(0)
-                )),
+        dto::SessionEvent::ReasoningDelta(d) => vec![SessionUpdate::AgentThoughtChunk(text_chunk(
+            &d.delta,
+            &format!(
+                "{}:reasoning:{}",
+                d.base.assistantMessageID,
+                d.base.ordinal.unwrap_or(0)
             ),
-        )],
+        ))],
 
         dto::SessionEvent::ToolInputStarted(_)
         | dto::SessionEvent::ToolInputEnded(_)
         | dto::SessionEvent::ToolCalled(_)
         | dto::SessionEvent::ToolSuccess(_)
         | dto::SessionEvent::ToolFailed(_) => to_tool_updates(event, state, completion_meta),
-        dto::SessionEvent::ToolProgress(_) => {
-            vec![]
-        }
         dto::SessionEvent::RetryScheduled(r) => {
             let mut obj = serde_json::Map::new();
             if let Some(attempt) = r.attempt {
@@ -488,10 +477,6 @@ pub fn to_updates_annotated(
             vec![]
         }
 
-        dto::SessionEvent::ModelUpdated(_) | dto::SessionEvent::ProviderUpdated(_) => {
-            vec![]
-        }
-
         dto::SessionEvent::UsageUpdated(u) => {
             // Release 0.8.4: mirror the official adapter's usage gate — the
             // update is dropped when nothing was used or the current model's
@@ -503,12 +488,13 @@ pub fn to_updates_annotated(
             // verified on the fixture) and would inflate the context gauge.
             // `None` until the first step boundary → no update (official
             // `used == 0 → return` parity).
-            let used = state.last_step_used;
-            let size = state.context_limit;
-            if used.is_none() || used == Some(0) || size.is_none() || size == Some(0) {
+            let (Some(used), Some(size)) = (state.last_step_used, state.context_limit) else {
+                return vec![];
+            };
+            if used == 0 || size == 0 {
                 return vec![];
             }
-            let mut usage = UsageUpdate::new(used.unwrap_or(0), size.unwrap_or(0));
+            let mut usage = UsageUpdate::new(used, size);
             if let Some(cost) = u.cost {
                 usage = usage.cost(Cost::new(cost, "USD"));
             }
@@ -724,14 +710,13 @@ fn to_tool_updates(
                 }
                 state.remove_terminal(&id);
             }
-            let update = tool_update_meta(&id, fields, completion_meta);
             out.push(match terminal_exit {
                 Some(exit) => {
-                    let mut meta = serde_json::Map::new();
+                    let mut meta = completion_meta.cloned().unwrap_or_default();
                     meta.insert("terminal_exit".into(), serde_json::Value::Object(exit));
-                    tool_update_merge_meta(update, meta)
+                    tool_update_meta(&id, fields, Some(&meta))
                 }
-                None => update,
+                None => tool_update_meta(&id, fields, completion_meta),
             });
             out
         }
@@ -947,11 +932,15 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
     }
 }
 
-fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdate {
+pub(crate) fn text_chunk(text: &str, message_id: &str) -> ContentChunk {
+    ContentChunk::new(ContentBlock::Text(TextContent::new(text.to_string()))).message_id(message_id)
+}
+
+pub(crate) fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdate {
     SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id.to_string(), fields))
 }
 
-fn tool_update_meta(
+pub(crate) fn tool_update_meta(
     tool_call_id: &str,
     fields: ToolCallUpdateFields,
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -961,23 +950,6 @@ fn tool_update_meta(
             ToolCallUpdate::new(tool_call_id.to_string(), fields).meta(meta.clone()),
         ),
         None => tool_update(tool_call_id, fields),
-    }
-}
-
-fn tool_update_merge_meta(
-    update: SessionUpdate,
-    extra: serde_json::Map<String, serde_json::Value>,
-) -> SessionUpdate {
-    match update {
-        SessionUpdate::ToolCallUpdate(mut u) => {
-            let mut merged = u.meta.take().unwrap_or_default();
-            for (key, value) in extra {
-                merged.insert(key, value);
-            }
-            u.meta = Some(merged);
-            SessionUpdate::ToolCallUpdate(u)
-        }
-        other => other,
     }
 }
 
@@ -1019,20 +991,17 @@ pub fn shell_terminal(state: &MappingState, id: &str, name: &str) -> Option<Term
     }
 }
 
+fn str_field(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 pub(crate) fn shell_command_title(name: &str, input: &serde_json::Value) -> Option<String> {
     if !is_shell(name) {
         return None;
     }
-    input
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            input
-                .get("cmd")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
+    str_field(input, "command").or_else(|| str_field(input, "cmd"))
 }
 
 pub(crate) fn tool_kind(name: &str) -> ToolKind {
@@ -1057,11 +1026,6 @@ pub(crate) fn tool_kind(name: &str) -> ToolKind {
 /// filepath` (the official event stream only reads the latter two — its own
 /// v1/v2 drift; v2 tool inputs carry `path`). Path-only — no line.
 pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<ToolCallLocation> {
-    fn str_field(v: &serde_json::Value, key: &str) -> Option<String> {
-        v.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    }
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "bash" | "shell" => {
@@ -1111,6 +1075,14 @@ fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCall
         return None;
     };
     let uri_prefix: String = uri.chars().take(40).collect();
+    let skip = |mime: &str, reason: &str| {
+        tracing::warn!(
+            mime = mime,
+            uri_prefix,
+            "file content block skipped: {reason}"
+        );
+        None
+    };
     let Some(mime_type) = mime.as_deref() else {
         tracing::warn!(
             mime = ?mime,
@@ -1120,28 +1092,13 @@ fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCall
         return None;
     };
     if !mime_type.starts_with("image/") {
-        tracing::warn!(
-            mime = mime_type,
-            uri_prefix,
-            "file content block skipped: non-image mime (only image/* maps)"
-        );
-        return None;
+        return skip(mime_type, "non-image mime (only image/* maps)");
     }
     let Some((prefix, payload)) = uri.split_once(";base64,") else {
-        tracing::warn!(
-            mime = mime_type,
-            uri_prefix,
-            "file content block skipped: uri is not a base64 data-URI"
-        );
-        return None;
+        return skip(mime_type, "uri is not a base64 data-URI");
     };
     if !prefix.starts_with("data:") {
-        tracing::warn!(
-            mime = mime_type,
-            uri_prefix,
-            "file content block skipped: uri does not start with data:"
-        );
-        return None;
+        return skip(mime_type, "uri does not start with data:");
     }
     Some(ToolCallContent::from(ContentBlock::Image(
         ImageContent::new(payload.to_string(), mime_type.to_string()).uri(uri.clone()),
@@ -1544,8 +1501,6 @@ mod tests {
             filediff: None,
             files: Some(vec![entry("/tmp/opencode/one.txt", "one")]),
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         });
         let locs = single
@@ -1564,8 +1519,6 @@ mod tests {
                 entry("/tmp/opencode/two.txt", "two"),
             ]),
             title: None,
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         });
         assert!(multi.fields.locations.is_none(), "two diffs ⇒ no locations");
@@ -1575,8 +1528,6 @@ mod tests {
             filediff: None,
             files: None,
             title: Some("bash".into()),
-            truncated: None,
-            diagnostics: None,
             ..Default::default()
         });
         assert!(none.fields.locations.is_none(), "no diffs ⇒ no locations");
@@ -1728,8 +1679,6 @@ mod tests {
                 agent: None,
                 model: None,
                 assistantMessageID: "msg_x".into(),
-                snapshot: None,
-                started: None,
             }),
             dto::SessionEvent::ToolProgress(dto::ToolProgress {
                 base: dto::ToolRef {
@@ -2684,8 +2633,6 @@ mod tests {
             agent: None,
             model: None,
             assistantMessageID: "msg_x".into(),
-            snapshot: None,
-            started: None,
         });
         let updates = to_updates(&started, &mut state);
         assert_eq!(updates.len(), 1, "clear pushes one update");
@@ -3110,9 +3057,6 @@ mod tests {
                     .collect(),
             ),
             finish: None,
-            rawFinish: None,
-            cost: None,
-            tokens: None,
             time: None,
             status: None,
             summary: None,
@@ -3147,7 +3091,6 @@ mod tests {
             sessionID: Some("ses_child_a".into()),
             parentID: Some("ses_parent".into()),
             title: Some("Child A".into()),
-            ..Default::default()
         });
         let out = track_event(&mut tracker, &created, "ses_parent");
         let (child_id, call_id, meta) = out.announce.expect("first child announces");
@@ -3168,7 +3111,6 @@ mod tests {
             sessionID: Some("ses_child_b".into()),
             parentID: Some("ses_parent".into()),
             title: Some("Child B".into()),
-            ..Default::default()
         });
         let out = track_event(&mut tracker, &created2, "ses_parent");
         let (_, call_id, _) = out.announce.expect("second child announces");
@@ -3192,7 +3134,6 @@ mod tests {
             sessionID: Some("ses_child".into()),
             parentID: Some("ses_parent".into()),
             title: Some("Child".into()),
-            ..Default::default()
         });
         let _ = track_event(&mut tracker, &created, "ses_parent");
         tracker
@@ -3323,7 +3264,6 @@ mod tests {
             sessionID: Some("ses_child".into()),
             parentID: Some("ses_parent".into()),
             title: Some("Child".into()),
-            ..Default::default()
         });
         let out = track_event(&mut tracker, &created, "ses_parent");
         assert!(
@@ -3445,7 +3385,6 @@ mod tests {
             sessionID: Some("ses_child".into()),
             parentID: Some("ses_parent".into()),
             title: Some("Child".into()),
-            ..Default::default()
         });
         let _ = track_event(&mut tracker, &created, "ses_parent");
 

@@ -24,16 +24,11 @@ impl AgentService {
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         let Some(entry) = self.session_entry(&req.session_id) else {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "set_mode: unknown session"
-                }),
-            ));
+            return responder.respond_with_error(invalid("set_mode: unknown session"));
         };
         let switch_guard = entry.switch_lock.lock().await;
         if let Err(e) = self
-            .backend
-            .set_agent(&req.session_id.0, &req.mode_id.0)
+            .switch_agent(&entry, &req.session_id.0, &req.mode_id.0)
             .await
         {
             tracing::error!(error = %e, session = %req.session_id, mode = %req.mode_id, "set_agent failed");
@@ -41,14 +36,14 @@ impl AgentService {
                 .respond_with_internal_error(format!("opencode agent switch failed: {e}"));
         }
         let mode = req.mode_id.0.to_string();
-        *entry.mode.lock().expect("mode lock") = Some(mode.clone());
         drop(switch_guard);
         tracing::info!(session = %req.session_id, mode, "session/set_mode -> opencode agent");
         responder.respond(acp::SetSessionModeResponse::new())?;
-        cx.send_notification(acp::SessionNotification::new(
-            req.session_id.clone(),
+        notify(
+            &cx,
+            &req.session_id,
             acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(mode)),
-        ))?;
+        )?;
         // Release 0.3.0: keep the config-options surface honest too — Zed
         // renders the agent picker from the config option, so a mode switch
         // from another client must refresh it. Tracked-first means the
@@ -64,11 +59,7 @@ impl AgentService {
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         let Some(entry) = self.session_entry(&req.session_id) else {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "message": "set_config_option: unknown session"
-                }),
-            ));
+            return responder.respond_with_error(invalid("set_config_option: unknown session"));
         };
         let value = req.value.as_value_id().map(|v| v.0.as_ref()).unwrap_or("");
         let switched_mode = match req.config_id.0.as_ref() {
@@ -101,10 +92,7 @@ impl AgentService {
                         .unwrap_or_default();
                     let switch_guard = entry.switch_lock.lock().await;
                     let (current, _) = entry.config_model(&mut models);
-                    let found = models
-                        .iter()
-                        .find(|m| m.providerID == provider && m.id == model_id)
-                        .cloned();
+                    let found = find_model(&models, provider, model_id).cloned();
                     let Some(model) = found else {
                         drop(switch_guard);
                         return self
@@ -167,9 +155,7 @@ impl AgentService {
                 let variant = (value != "__default__" && value != dto::DEFAULT_VARIANT)
                     .then(|| value.to_string());
                 if let Some(variant) = &variant {
-                    let supported = models
-                        .iter()
-                        .find(|m| m.providerID == current.providerID && m.id == current.id)
+                    let supported = find_model(&models, &current.providerID, &current.id)
                         .is_some_and(|m| m.variants.iter().any(|v| v.id == *variant));
                     let is_current = current.effort() == Some(variant.as_str());
                     if !supported && !is_current {
@@ -222,32 +208,30 @@ impl AgentService {
                         .await;
                 }
                 let switch_guard = entry.switch_lock.lock().await;
-                if let Err(e) = self.backend.set_agent(&req.session_id.0, value).await {
+                if let Err(e) = self.switch_agent(&entry, &req.session_id.0, value).await {
                     tracing::error!(error = %e, session = %req.session_id, mode = %value, "set_agent failed");
                     return responder
                         .respond_with_internal_error(format!("opencode agent switch failed: {e}"));
                 }
                 let mode = value.to_string();
-                *entry.mode.lock().expect("mode lock") = Some(mode.clone());
                 drop(switch_guard);
                 tracing::info!(session = %req.session_id, mode, "set_config_option(agent) -> opencode agent");
                 Some(mode)
             }
             other => {
-                return responder.respond_with_error(AcpError::invalid_params().data(
-                    serde_json::json!({
-                        "message": format!("set_config_option: unknown config option {other:?}")
-                    }),
-                ));
+                return responder.respond_with_error(invalid(format!(
+                    "set_config_option: unknown config option {other:?}"
+                )));
             }
         };
         let fresh = self.current_config_options(&entry).await;
         responder.respond(acp::SetSessionConfigOptionResponse::new(fresh))?;
         if let Some(mode) = switched_mode {
-            cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
+            notify(
+                &cx,
+                &req.session_id,
                 acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(mode)),
-            ))?;
+            )?;
         }
         self.push_config_options(&req.session_id, &entry, &cx).await;
         Ok(())
@@ -261,17 +245,12 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
         message: String,
     ) -> Result<(), AcpError> {
-        responder.respond_with_error(
-            AcpError::invalid_params().data(serde_json::json!({ "message": message })),
-        )?;
+        responder.respond_with_error(invalid(message))?;
         let state = self.current_config_options(entry).await;
         if !state.is_empty() {
             let update =
                 acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(state));
-            let _ = cx.send_notification(acp::SessionNotification::new(
-                req.session_id.clone(),
-                update,
-            ));
+            let _ = notify(cx, &req.session_id, update);
         }
         Ok(())
     }
@@ -301,11 +280,7 @@ impl AgentService {
         );
         let limit = model
             .as_ref()
-            .and_then(|m| {
-                models
-                    .iter()
-                    .find(|item| item.providerID == m.providerID && item.id == m.id)
-            })
+            .and_then(|m| find_model(&models, &m.providerID, &m.id))
             .and_then(|item| item.limit.as_ref().and_then(|l| l.context));
         if catalog_available || limit.is_some() {
             *entry.context_limit.lock().expect("context_limit lock") = limit;
@@ -331,7 +306,18 @@ impl AgentService {
         }
         let update = acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options));
         tracing::info!(session = %session_id, "config_option_update push");
-        let _ = cx.send_notification(acp::SessionNotification::new(session_id.clone(), update));
+        let _ = notify(cx, session_id, update);
+    }
+
+    async fn switch_agent(
+        &self,
+        entry: &SessionEntry,
+        session_id: &str,
+        agent: &str,
+    ) -> Result<(), anyhow::Error> {
+        self.backend.set_agent(session_id, agent).await?;
+        *entry.mode.lock().expect("mode lock") = Some(agent.to_string());
+        Ok(())
     }
 
     pub(super) async fn track_agent_model(
@@ -347,44 +333,31 @@ impl AgentService {
         } else {
             ("", "", "")
         };
-        let event_agent: Option<&str> = match event {
+        let (event_agent, event_model): (Option<&str>, Option<&dto::ModelRef>) = match event {
             dto::SessionEvent::AgentSelected(sel) if sel.sessionID == session_id.0.as_ref() => {
-                Some(&sel.agent)
+                (Some(&sel.agent), None)
             }
-            dto::SessionEvent::StepStarted(s) if s.session.sessionID == session_id.0.as_ref() => {
-                s.agent.as_deref()
-            }
-            _ => None,
-        };
-        let event_model: Option<&dto::ModelRef> = match event {
             dto::SessionEvent::ModelSelected(sel) if sel.sessionID == session_id.0.as_ref() => {
-                Some(&sel.model)
+                (None, Some(&sel.model))
             }
             dto::SessionEvent::StepStarted(s) if s.session.sessionID == session_id.0.as_ref() => {
-                s.model.as_ref()
+                (s.agent.as_deref(), s.model.as_ref())
             }
-            _ => None,
+            _ => (None, None),
         };
         let mut any_changed = false;
         if let Some(agent) = event_agent {
-            let changed = {
-                let mut mode = entry.mode.lock().expect("mode lock");
-                if mode.as_deref() != Some(agent) {
-                    *mode = Some(agent.to_string());
-                    true
-                } else {
-                    false
-                }
-            };
+            let changed = track_mode(entry, agent);
             if changed {
                 any_changed = true;
                 tracing::info!(session = %session_id, agent, "{agent_prefix}current mode -> {agent}");
-                cx.send_notification(acp::SessionNotification::new(
-                    session_id.clone(),
+                notify(
+                    cx,
+                    session_id,
                     acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(
                         agent.to_string(),
                     )),
-                ))?;
+                )?;
             } else {
                 tracing::debug!(
                     session = %session_id,
@@ -394,18 +367,7 @@ impl AgentService {
             }
         }
         if let Some(model) = event_model {
-            let changed = {
-                let mut tracked = entry.model.lock().expect("model lock");
-                if tracked
-                    .as_ref()
-                    .is_none_or(|tracked| !tracked.same_selection(model))
-                {
-                    *tracked = Some(model.clone());
-                    true
-                } else {
-                    false
-                }
-            };
+            let changed = track_model(entry, model);
             if changed {
                 any_changed = true;
                 tracing::info!(
@@ -459,9 +421,7 @@ impl SessionModelDefaults {
                 || selected.as_ref().is_none_or(|selected| {
                     selected.providerID == model.providerID && selected.id == model.id
                 }))
-            && !models
-                .iter()
-                .any(|item| item.providerID == model.providerID && item.id == model.id)
+            && find_model(models, &model.providerID, &model.id).is_none()
         {
             models.push(model.clone());
         }
@@ -469,10 +429,7 @@ impl SessionModelDefaults {
         let agent_model = mode.and_then(|mode| self.agent_models.get(mode));
         let explicit = selected.is_some();
         if let Some(mut model) = selected.or_else(|| agent_model.cloned()) {
-            if let Some(info) = models
-                .iter()
-                .find(|item| item.providerID == model.providerID && item.id == model.id)
-            {
+            if let Some(info) = find_model(models, &model.providerID, &model.id) {
                 if !explicit {
                     model.variant = model
                         .variant
@@ -515,7 +472,7 @@ impl SessionModelDefaults {
 pub(super) fn to_session_modes(agents: &[dto::AgentInfo]) -> Vec<acp::SessionMode> {
     agents
         .iter()
-        .filter(|a| !a.hidden && matches!(a.mode.as_deref(), Some("primary") | Some("all")))
+        .filter(|a| visible_agent(a))
         .map(|a| {
             let mut mode = acp::SessionMode::new(a.id.clone(), a.name.clone());
             if let Some(d) = &a.description {
@@ -530,11 +487,7 @@ pub(super) fn default_mode_id(agents: &[dto::AgentInfo]) -> Option<String> {
     agents
         .iter()
         .find(|a| !a.hidden && a.mode.as_deref() == Some("primary"))
-        .or_else(|| {
-            agents
-                .iter()
-                .find(|a| !a.hidden && matches!(a.mode.as_deref(), Some("primary") | Some("all")))
-        })
+        .or_else(|| agents.iter().find(|a| visible_agent(a)))
         .map(|a| a.id.clone())
 }
 
@@ -543,30 +496,56 @@ pub(super) fn restored_selection(
     records: &[dto::MessageRecord],
     agents: &[dto::AgentInfo],
 ) -> (Option<String>, Option<dto::ModelRef>) {
+    let last = last_assistant_record(records);
     let agent = info
         .and_then(|info| info.agent.clone())
-        .or_else(|| last_assistant_agent(records))
+        .or_else(|| last.and_then(|r| r.agent.clone()))
         .or_else(|| default_mode_id(agents));
     let model = info
         .and_then(|info| info.model.clone())
-        .or_else(|| last_assistant_model(records));
+        .or_else(|| last.and_then(|r| r.model.clone()));
     (agent, model)
 }
 
-fn last_assistant_agent(records: &[dto::MessageRecord]) -> Option<String> {
-    records
-        .iter()
-        .rev()
-        .find(|r| r.kind == "assistant")
-        .and_then(|r| r.agent.clone())
+fn last_assistant_record(records: &[dto::MessageRecord]) -> Option<&dto::MessageRecord> {
+    records.iter().rev().find(|r| r.kind == "assistant")
 }
 
-fn last_assistant_model(records: &[dto::MessageRecord]) -> Option<dto::ModelRef> {
-    records
+fn track_mode(entry: &SessionEntry, agent: &str) -> bool {
+    let mut mode = entry.mode.lock().expect("mode lock");
+    if mode.as_deref() != Some(agent) {
+        *mode = Some(agent.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+fn track_model(entry: &SessionEntry, model: &dto::ModelRef) -> bool {
+    let mut tracked = entry.model.lock().expect("model lock");
+    if tracked
+        .as_ref()
+        .is_none_or(|tracked| !tracked.same_selection(model))
+    {
+        *tracked = Some(model.clone());
+        true
+    } else {
+        false
+    }
+}
+
+fn find_model<'a>(
+    models: &'a [dto::ModelInfo],
+    provider: &str,
+    id: &str,
+) -> Option<&'a dto::ModelInfo> {
+    models
         .iter()
-        .rev()
-        .find(|r| r.kind == "assistant")
-        .and_then(|r| r.model.clone())
+        .find(|item| item.providerID == provider && item.id == id)
+}
+
+fn visible_agent(a: &dto::AgentInfo) -> bool {
+    !a.hidden && matches!(a.mode.as_deref(), Some("primary") | Some("all"))
 }
 
 /// An unresolved model (`current_model == None`) surfaces as the
@@ -582,10 +561,7 @@ pub(super) fn build_config_options(
 ) -> Vec<acp::SessionConfigOption> {
     let mut options = Vec::with_capacity(3);
 
-    let visible: Vec<&dto::AgentInfo> = agents
-        .iter()
-        .filter(|a| !a.hidden && matches!(a.mode.as_deref(), Some("primary") | Some("all")))
-        .collect();
+    let visible: Vec<&dto::AgentInfo> = agents.iter().filter(|a| visible_agent(a)).collect();
     if let Some(current) = current_agent
         && visible.iter().any(|a| a.id == current)
     {
@@ -647,11 +623,8 @@ pub(super) fn build_config_options(
         );
     }
 
-    let current_model_info = current_model.and_then(|current| {
-        models
-            .iter()
-            .find(|m| m.providerID == current.providerID && m.id == current.id)
-    });
+    let current_model_info =
+        current_model.and_then(|current| find_model(models, &current.providerID, &current.id));
     if let Some(model) = current_model_info {
         let current_variant = current_model.and_then(|m| m.effort());
         let has_variants = !model.variants.is_empty();
