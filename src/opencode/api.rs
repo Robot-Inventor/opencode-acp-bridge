@@ -415,8 +415,7 @@ impl OpencodeClient {
         cursor: Option<u64>,
         limit: Option<u64>,
     ) -> Result<ShellOutput, ApiError> {
-        let url = self.endpoint_url(&format!("/shell/{}", encode_segment(shell_id)));
-        let mut url = url.join("output").expect("static join");
+        let mut url = self.endpoint_url(&format!("/shell/{}/output", encode_segment(shell_id)));
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("location[directory]", cwd);
