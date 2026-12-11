@@ -912,7 +912,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =
-            OpencodeClient::new(&format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
         let server = tokio::spawn(async move {
             for (path, data) in [
                 (

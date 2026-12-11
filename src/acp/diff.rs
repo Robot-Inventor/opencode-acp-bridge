@@ -1,5 +1,3 @@
-//! #52636 diff-fix: `dto::ToolMetadata` → ACP `ToolCallContent::Diff` blocks.
-//!
 //! The 2.0.21 wire carries file changes in `session.tool.success` /
 //! persisted completed-tool metadata. Priority chain:
 //!
@@ -22,10 +20,6 @@
 //!
 //! Contract (ACP v1): `Diff.old_text` is `None` for new files; `new_text`
 //! carries the post-change content; a deletion yields `new_text = ""`.
-//!
-//! Robustness rule (the actual #52636 bug class): a malformed/unparseable
-//! patch must NEVER break the tool-call completion — we `tracing::warn` and
-//! drop that file instead.
 
 use std::path::PathBuf;
 
@@ -248,8 +242,8 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
     let mut in_hunk = false;
     let mut prev: Option<Side> = None;
     for line in body {
-        if line.starts_with("@@") {
-            if !line.contains("@@") || !line[2..].trim_start().starts_with('-') {
+        if let Some(header) = line.strip_prefix("@@") {
+            if !header.trim_start().starts_with('-') {
                 return Err(format!("malformed hunk header: {line:?}"));
             }
             in_hunk = true;

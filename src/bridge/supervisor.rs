@@ -308,15 +308,14 @@ impl Supervisor {
         mut probe: String,
         deadline: Instant,
     ) -> Result<(), SupervisorError> {
-        if let Some(conn) = self.current() {
-            if self
+        if let Some(conn) = self.current()
+            && self
                 .io
                 .probe(&conn.config.base_url, &conn.config.password)
                 .await
                 .is_ok()
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         if let Some(cfg) = &cfg {
             match self.io.probe(&cfg.base_url, &cfg.password).await {

@@ -66,14 +66,12 @@ impl Recovery {
         if let SessionEvent::SessionCreated(created) = &event
             && let (Some(child), Some(parent)) = (&created.sessionID, &created.parentID)
             && self.includes(attached, parent)
-        {
-            if self
+            && self
                 .children
                 .insert(child.clone(), parent.clone())
                 .is_some()
-            {
-                return None;
-            }
+        {
+            return None;
         }
         if in_scope {
             if let SessionEvent::ExecutionStarted(session) = &event {
@@ -198,7 +196,7 @@ impl Recovery {
                 dto::Part::Tool { id, state, .. } => {
                     self.tool(
                         id,
-                        match state {
+                        match state.as_ref() {
                             dto::ToolState::Streaming { .. } => 1,
                             dto::ToolState::Running { .. } => 3,
                             _ => 4,
@@ -735,7 +733,7 @@ impl Recovery {
                                     }),
                                 );
                             }
-                            match state {
+                            match *state {
                                 dto::ToolState::Completed {
                                     content, metadata, ..
                                 } => emit(

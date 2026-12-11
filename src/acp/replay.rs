@@ -58,9 +58,6 @@ pub fn replay_updates(
                     out.extend(user_message_chunks(record));
                 }
             }
-            // Issue #3: completed/failed compactions replay as one
-            // update/marker at their timeline position (running is skipped —
-            // official parity); see `compaction_replay_update`.
             "compaction" => {
                 if let Some(update) = compaction_replay_update(record, compaction_supported) {
                     out.push(update);
@@ -141,13 +138,6 @@ pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<
     ))
 }
 
-/// Issue #3: one persisted `kind: "compaction"` record → its replay update.
-/// Official parity: only completed and failed compactions replay (a lingering
-/// `running` record — an interrupted compaction — projects nothing, saving
-/// the client from an eternally in-progress entity). Advertised clients get
-/// the native `compaction_update` (`compactionId` = the record's own `msg_`
-/// id, the summary riding the `summary` field); others get the legacy
-/// `_meta["opencode/compaction"]` marker.
 fn compaction_replay_update(record: &MessageRecord, supported: bool) -> Option<SessionUpdate> {
     use agent_client_protocol::v1::schema::{CompactionStatus, CompactionUpdate};
 
@@ -732,7 +722,7 @@ mod tests {
                 id: "call_synthetic".into(),
                 name: "bash".into(),
                 executed: Some(true),
-                state,
+                state: Box::new(state),
                 time: None,
             }]),
             finish: Some("end_turn".into()),
@@ -749,11 +739,11 @@ mod tests {
 
     fn spawner_record(state: ToolState) -> MessageRecord {
         let mut r = record_with_tool(state);
-        if let Some(parts) = &mut r.content {
-            if let Some(Part::Tool { name, id, .. }) = parts.first_mut() {
-                *name = "subagent".into();
-                *id = "call_task_1".into();
-            }
+        if let Some(parts) = &mut r.content
+            && let Some(Part::Tool { name, id, .. }) = parts.first_mut()
+        {
+            *name = "subagent".into();
+            *id = "call_task_1".into();
         }
         r
     }

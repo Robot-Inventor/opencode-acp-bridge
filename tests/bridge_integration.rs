@@ -1009,7 +1009,7 @@ async fn wave4_child_projection_e2e() {
 
     let child_updates: Vec<&SessionNotification> = updates
         .iter()
-        .filter(|n| &*n.session_id.0 == child_sid)
+        .filter(|n| *n.session_id.0 == child_sid)
         .collect();
     assert!(
         !child_updates.is_empty(),
@@ -1056,7 +1056,7 @@ async fn wave4_child_projection_e2e() {
 
     let first_child_idx = updates
         .iter()
-        .position(|n| &*n.session_id.0 == child_sid)
+        .position(|n| *n.session_id.0 == child_sid)
         .expect("child notifications exist");
     assert!(
         announce_idx < first_child_idx,

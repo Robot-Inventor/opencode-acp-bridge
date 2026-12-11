@@ -284,7 +284,6 @@ impl OpenCodeBackend for HttpBackend {
         Box::pin(self.call(move |client| {
             let session_id = session_id.clone();
             let request_id = request_id.clone();
-            let decision = decision.clone();
             async move {
                 let req = crate::dto::PermissionReplyRequest {
                     decision,
@@ -680,8 +679,7 @@ mod tests {
                     0 => Err(client
                         .pending_jobs("ses_x")
                         .await
-                        .err()
-                        .expect("the dead-port call fails to connect")
+                        .expect_err("the dead-port call fails to connect")
                         .into()),
                     _ => Ok(()),
                 }
@@ -708,7 +706,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =
-            OpencodeClient::new(&format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
         let server = tokio::spawn(async move {
             for (request, payload, response) in [
                 (

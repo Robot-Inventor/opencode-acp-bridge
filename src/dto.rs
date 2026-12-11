@@ -563,7 +563,7 @@ pub enum Part {
         name: String,
         #[serde(default)]
         executed: Option<bool>,
-        state: ToolState,
+        state: Box<ToolState>,
         #[serde(default)]
         time: Option<Value>,
     },
@@ -707,9 +707,6 @@ pub struct FileEntry {
     pub r#type: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
-    /// This file's own `Index:`-format patch section (same source text as
-    /// the combined `metadata.diff`). Note: new files carry a trailing
-    /// `-\n` line quirk.
     #[serde(default)]
     pub patch: Option<String>,
     #[serde(default)]
@@ -737,8 +734,6 @@ impl FileEntry {
 pub struct FileDiff {
     #[serde(default)]
     pub file: Option<String>,
-    /// Unified patch (SVN-style `Index:` header). Note: new files carry a
-    /// trailing `-\n` line quirk.
     #[serde(default)]
     pub patch: Option<String>,
     #[serde(default)]
@@ -1775,10 +1770,8 @@ mod tests {
         let mut found = false;
         for record in &env.data {
             for part in record.content.iter().flatten() {
-                if let Part::Tool {
-                    state: ToolState::Completed { metadata, .. },
-                    ..
-                } = part
+                if let Part::Tool { state, .. } = part
+                    && let ToolState::Completed { metadata, .. } = state.as_ref()
                 {
                     let meta = metadata.as_ref().expect("completed tool has metadata");
                     let fd = meta.filediff.as_ref().expect("filediff present");

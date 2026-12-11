@@ -42,8 +42,6 @@ pub type AttachedSessions =
 #[serde(transparent)]
 struct SteeringRequest(acp::PromptRequest);
 
-/// Issue #11 `_session/read` — Codex ACP-style read-only history preview:
-/// streams a stored session's history WITHOUT attaching it for live sync.
 #[derive(
     Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
 )]
@@ -410,16 +408,8 @@ pub struct AgentService {
     config_options_supported: AtomicBool,
     form_elicitation_supported: AtomicBool,
     subagent_supported: AtomicBool,
-    /// Issue #3: whether the client declared the ACP v1 `session.compaction`
-    /// capability in its initialize request. Gates the native
-    /// `compaction_update` / `compaction_summary_chunk` updates (spec: MUST
-    /// NOT be sent without the advertisement, live OR replay) — clients
-    /// without it keep the legacy `_meta["opencode/compaction"]` marker.
-    /// Child sessions always keep the marker (official parity).
     compaction_supported: AtomicBool,
     cursors_supported: AtomicBool,
-    /// Issue #11: session ids with a `_session/read` in flight — a read
-    /// must not race another read of the same session on this connection.
     reads: Mutex<HashSet<acp::SessionId>>,
 }
 
@@ -429,6 +419,8 @@ struct DiscoveredChild {
     records: Vec<dto::MessageRecord>,
     metas: Vec<replay::ReplayChildMeta>,
 }
+
+type CardLink<Id = String> = (Id, Id, Option<serde_json::Map<String, serde_json::Value>>);
 
 struct SessionEntry {
     recovery_floors: Vec<(String, Arc<dto::MessageRecord>)>,
@@ -1215,13 +1207,7 @@ impl AgentService {
             .agent_info(info)
             .meta(serde_json::Map::from_iter([
                 ("steering".into(), serde_json::json!({"supported": true})),
-                (
-                    // Issue #11: Codex ACP `_session/read` capability flag —
-                    // a client may preview a stored session (or one open in
-                    // another window) without attaching it.
-                    "sessionRead".into(),
-                    serde_json::json!({"supported": true}),
-                ),
+                ("sessionRead".into(), serde_json::json!({"supported": true})),
             ]));
         responder.respond(response)
     }
@@ -1330,8 +1316,6 @@ impl AgentService {
         let mut response = match &current {
             Some(id) => acp::NewSessionResponse::new(session_id.clone())
                 .modes(acp::SessionModeState::new(id.clone(), modes)),
-            // No pickable modes: omit the payload — Zed renders no picker
-            // instead of an unmatched "Unknown" current mode.
             None => acp::NewSessionResponse::new(session_id.clone()),
         };
         if !options.is_empty() {
@@ -1484,8 +1468,6 @@ impl AgentService {
                 catalog_reload: tokio::sync::Mutex::new(()),
             }),
         );
-        // No pickable modes → omit the payload (Zed renders no picker
-        // instead of an unmatched "Unknown" current mode).
         let mut response = if modes.is_empty() {
             acp::ResumeSessionResponse::new()
         } else {
@@ -1588,10 +1570,6 @@ impl AgentService {
         let value = req.value.as_value_id().map(|v| v.0.as_ref()).unwrap_or("");
         match req.config_id.0.as_ref() {
             "model" => match value {
-                // No server API to unset a model: accept the synthetic
-                // default as a no-op and echo the current state (the
-                // "__default__" option stays listed while the model is
-                // unknown).
                 "__default__" => {
                     tracing::info!(session = %req.session_id, "set_config_option(model=__default__) no-op");
                     let state = self.current_config_options(&entry).await;
@@ -1894,9 +1872,6 @@ impl AgentService {
                     );
                 }
             };
-            // Issue #5: classify with the registered session's own
-            // known-root flag — the same value the issuing replay used — so a
-            // transient metadata failure cannot invalidate a live cursor.
             let registered_root = {
                 let sessions = self.sessions.lock().expect("sessions lock");
                 sessions
@@ -2143,8 +2118,6 @@ impl AgentService {
                 catalog_reload: tokio::sync::Mutex::new(()),
             }),
         );
-        // No pickable modes → omit the payload (Zed renders no picker
-        // instead of an unmatched "Unknown" current mode).
         let mut response = if modes.is_empty() {
             acp::LoadSessionResponse::new()
         } else {
@@ -2221,17 +2194,6 @@ impl AgentService {
         Ok(())
     }
 
-    /// Issue #11 `_session/read`: read-only stored-history preview (Codex
-    /// ACP parity). Streams the SAME replayed updates as `session/load` —
-    /// through the shared `replay::replay_updates` renderer — but never
-    /// registers the session: no live sync, no work started, no permission
-    /// ownership (asks of a running turn keep flowing to its owning
-    /// connection). The response is the completion marker and reaches the
-    /// client after every replayed update. Incremental cursors are
-    /// evaluated separately (issue scope): the bridge never issues read
-    /// cursors, so a `cursor` origin fails `invalid_cursor`, while a
-    /// `start` origin performs the same full read (spec: `{}` is valid
-    /// when there is no usable root anchor).
     async fn session_read(
         self: &Arc<Self>,
         req: SessionReadRequest,
@@ -3180,10 +3142,9 @@ impl AgentService {
                 let mut child_started = false;
                 if let (Some(child_id), Some(parent_id)) =
                     (created.sessionID.as_deref(), created.parentID.as_deref())
+                    && (parent_id == parent_sid || descendant_sessions.contains(parent_id))
                 {
-                    if parent_id == parent_sid || descendant_sessions.contains(parent_id) {
-                        child_started = descendant_sessions.insert(child_id.to_string());
-                    }
+                    child_started = descendant_sessions.insert(child_id.to_string());
                 }
                 if child_started {
                     empty_job_checks = 0;
@@ -3196,9 +3157,7 @@ impl AgentService {
                     };
                     if let Some((child_id, call_id, meta)) = outcome.announce {
                         self.announce_subagent(
-                            &child_id,
-                            &call_id,
-                            Some(meta),
+                            (&child_id, &call_id, Some(meta)),
                             &mut state,
                             &mut child_states,
                             &entry,
@@ -3426,7 +3385,7 @@ impl AgentService {
                         }
                     } else {
                         let decision = if let Some(decision) = permission_decisions.get(&asked.id) {
-                            decision.clone()
+                            *decision
                         } else {
                             let decision = self
                                 .forward_permission(
@@ -3438,7 +3397,7 @@ impl AgentService {
                                     &cx,
                                 )
                                 .await;
-                            permission_decisions.insert(asked.id.clone(), decision.clone());
+                            permission_decisions.insert(asked.id.clone(), decision);
                             decision
                         };
                         if let Err(error) = self
@@ -3505,18 +3464,18 @@ impl AgentService {
                     p.metadata.as_ref().and_then(|m| m.shellID.as_ref()),
                     state.tool_name(&p.base.id),
                 )
+                && updates::is_shell(name)
+                && !state.terminal_streams.contains_key(&p.base.id)
             {
-                if updates::is_shell(name) && !state.terminal_streams.contains_key(&p.base.id) {
-                    let cwd = state.cwd.clone();
-                    self.spawn_shell_poller(
-                        &req.session_id,
-                        &p.base.id,
-                        shell_id,
-                        &cwd,
-                        &mut state,
-                        &cx,
-                    );
-                }
+                let cwd = state.cwd.clone();
+                self.spawn_shell_poller(
+                    &req.session_id,
+                    &p.base.id,
+                    shell_id,
+                    &cwd,
+                    &mut state,
+                    &cx,
+                );
             }
 
             let mut tracker_outcome = {
@@ -3525,9 +3484,7 @@ impl AgentService {
             };
             if let Some((child_id, call_id, meta)) = self.take_card_link(&mut tracker_outcome) {
                 self.announce_subagent(
-                    &child_id,
-                    &call_id,
-                    meta,
+                    (&child_id, &call_id, meta),
                     &mut state,
                     &mut child_states,
                     &entry,
@@ -3739,22 +3696,13 @@ impl AgentService {
 
     async fn announce_subagent(
         self: &Arc<Self>,
-        child_id: &str,
-        call_id: &str,
-        meta: Option<serde_json::Map<String, serde_json::Value>>,
+        (child_id, call_id, meta): CardLink<&str>,
         state: &mut updates::MappingState,
         child_states: &mut HashMap<String, updates::MappingState>,
         entry: &Arc<SessionEntry>,
         req: &acp::PromptRequest,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
-        // Release 0.7.1: with the spawner declaration deferred to
-        // `tool.input.ended`, a pairing that lands BEFORE the input stream
-        // ends (created before ended/called — synthetic orderings; the real
-        // wire always delivers the input first) would announce on an
-        // undeclared card. Declare the card NOW — title: the dispatch
-        // `description` if the input already arrived, else the tool name —
-        // so the announce targets a card the client knows.
         if !state.is_introduced(call_id) {
             let name = state
                 .tool_title(call_id)
@@ -3838,14 +3786,7 @@ impl AgentService {
         }
     }
 
-    fn take_card_link(
-        &self,
-        outcome: &mut updates::TrackerOutcome,
-    ) -> Option<(
-        String,
-        String,
-        Option<serde_json::Map<String, serde_json::Value>>,
-    )> {
+    fn take_card_link(&self, outcome: &mut updates::TrackerOutcome) -> Option<CardLink> {
         if let Some((child, call, meta)) = outcome.announce.take() {
             return Some((child, call, Some(meta)));
         }
@@ -4242,17 +4183,16 @@ impl AgentService {
                     .backend
                     .form_reply(&created.form.sessionID, &created.form.id, &req)
                     .await
+                    && !form_already_settled_or_gone(&e)
                 {
-                    if !form_already_settled_or_gone(&e) {
-                        tracing::warn!(
-                            error = %e,
-                            session = %created.form.sessionID,
-                            form = %created.form.id,
-                            "form reply failed — cancelling"
-                        );
-                        self.cancel_form(&created.form.sessionID, &created.form.id)
-                            .await;
-                    }
+                    tracing::warn!(
+                        error = %e,
+                        session = %created.form.sessionID,
+                        form = %created.form.id,
+                        "form reply failed — cancelling"
+                    );
+                    self.cancel_form(&created.form.sessionID, &created.form.id)
+                        .await;
                 }
             }
             None => {
@@ -4413,7 +4353,7 @@ impl AgentService {
                     id, name, state, ..
                 } if updates::is_spawner_name(name)
                     && matches!(
-                        state,
+                        state.as_ref(),
                         dto::ToolState::Running { .. } | dto::ToolState::Completed { .. }
                     ) =>
                 {
@@ -5041,37 +4981,35 @@ impl AgentService {
                         let mut tracker = parent_entry.subagents.lock().expect("subagents lock");
                         updates::track_event(&mut tracker, event, parent_id)
                     };
-                    if let Some((child_id, call_id, meta)) = outcome.announce {
-                        if self.background_announce(
+                    if let Some((child_id, call_id, meta)) = outcome.announce
+                        && self.background_announce(
                             &parent_sid,
                             &parent_entry,
-                            &child_id,
-                            &call_id,
-                            Some(meta),
+                            (&child_id, &call_id, Some(meta)),
                             projectors,
                             cx,
-                        ) {
-                            let pending = {
-                                let mut tracker =
-                                    parent_entry.subagents.lock().expect("subagents lock");
-                                tracker
-                                    .child_mut(&child_id)
-                                    .map(|t| t.drain())
-                                    .unwrap_or_default()
-                            };
-                            for ev in pending {
-                                if !self
-                                    .route_background_child(
-                                        &ev,
-                                        &child_id,
-                                        &parent_entry,
-                                        projectors,
-                                        cx,
-                                    )
-                                    .await
-                                {
-                                    return false;
-                                }
+                        )
+                    {
+                        let pending = {
+                            let mut tracker =
+                                parent_entry.subagents.lock().expect("subagents lock");
+                            tracker
+                                .child_mut(&child_id)
+                                .map(|t| t.drain())
+                                .unwrap_or_default()
+                        };
+                        for ev in pending {
+                            if !self
+                                .route_background_child(
+                                    &ev,
+                                    &child_id,
+                                    &parent_entry,
+                                    projectors,
+                                    cx,
+                                )
+                                .await
+                            {
+                                return false;
                             }
                         }
                     }
@@ -5179,30 +5117,28 @@ impl AgentService {
             let mut tracker = entry.subagents.lock().expect("subagents lock");
             updates::track_event(&mut tracker, event, session_id.0.as_ref())
         };
-        if let Some((child_id, call_id, meta)) = self.take_card_link(&mut tracker_outcome) {
-            if self.background_announce(
+        if let Some((child_id, call_id, meta)) = self.take_card_link(&mut tracker_outcome)
+            && self.background_announce(
                 &session_id,
                 &entry,
-                &child_id,
-                &call_id,
-                meta,
+                (&child_id, &call_id, meta),
                 projectors,
                 cx,
-            ) {
-                let pending = {
-                    let mut tracker = entry.subagents.lock().expect("subagents lock");
-                    tracker
-                        .child_mut(&child_id)
-                        .map(|t| t.drain())
-                        .unwrap_or_default()
-                };
-                for ev in pending {
-                    if !self
-                        .route_background_child(&ev, &child_id, &entry, projectors, cx)
-                        .await
-                    {
-                        return false;
-                    }
+            )
+        {
+            let pending = {
+                let mut tracker = entry.subagents.lock().expect("subagents lock");
+                tracker
+                    .child_mut(&child_id)
+                    .map(|t| t.drain())
+                    .unwrap_or_default()
+            };
+            for ev in pending {
+                if !self
+                    .route_background_child(&ev, &child_id, &entry, projectors, cx)
+                    .await
+                {
+                    return false;
                 }
             }
         }
@@ -5270,10 +5206,10 @@ impl AgentService {
                     Some(updates::TurnEnd::Cancelled) => acp::CompactionStatus::Cancelled,
                     _ => acp::CompactionStatus::Failed,
                 };
-                if let Some(update) = state.settle_compaction(status) {
-                    if entry.publish_update(&session_id, update, cx).is_err() {
-                        return false;
-                    }
+                if let Some(update) = state.settle_compaction(status)
+                    && entry.publish_update(&session_id, update, cx).is_err()
+                {
+                    return false;
                 }
             }
             return terminal.is_none_or(|terminal| {
@@ -5371,18 +5307,16 @@ impl AgentService {
                 .with_cwd(parent_entry.cwd.clone())
                 .with_shell_terminal(self.shell_terminal)
         });
-        if self.zed_git_add {
-            if matches!(event, dto::SessionEvent::StepEnded(_)) {
-                let root_sid = self
-                    .sessions
-                    .lock()
-                    .expect("sessions lock")
-                    .iter()
-                    .find(|(_, e)| Arc::ptr_eq(e, parent_entry))
-                    .map(|(sid, _)| sid.0.clone());
-                if let Some(root_sid) = root_sid {
-                    self.collect_step_files(&root_sid, event, parent_entry);
-                }
+        if self.zed_git_add && matches!(event, dto::SessionEvent::StepEnded(_)) {
+            let root_sid = self
+                .sessions
+                .lock()
+                .expect("sessions lock")
+                .iter()
+                .find(|(_, e)| Arc::ptr_eq(e, parent_entry))
+                .map(|(sid, _)| sid.0.clone());
+            if let Some(root_sid) = root_sid {
+                self.collect_step_files(&root_sid, event, parent_entry);
             }
         }
         let (child_updates, card) = {
@@ -5421,7 +5355,7 @@ impl AgentService {
                 .iter()
                 .find(|(_, e)| Arc::ptr_eq(e, parent_entry))
                 .map(|(sid, _)| sid.clone());
-            let declared = parent_sid.as_ref().map_or(false, |sid| {
+            let declared = parent_sid.as_ref().is_some_and(|sid| {
                 projectors
                     .get(sid)
                     .map(|s| s.is_introduced(&call_id))
@@ -5435,16 +5369,15 @@ impl AgentService {
                     call_id,
                     acp::ToolCallUpdateFields::new().content(Some(content)),
                 );
-                if let Some(sid) = parent_sid {
-                    if cx
+                if let Some(sid) = parent_sid
+                    && cx
                         .send_notification(acp::SessionNotification::new(
                             sid,
                             acp::SessionUpdate::ToolCallUpdate(update),
                         ))
                         .is_err()
-                    {
-                        return false;
-                    }
+                {
+                    return false;
                 }
             }
         }
@@ -5455,9 +5388,7 @@ impl AgentService {
         &self,
         parent_sid: &acp::SessionId,
         entry: &SessionEntry,
-        child_id: &str,
-        call_id: &str,
-        meta: Option<serde_json::Map<String, serde_json::Value>>,
+        (child_id, call_id, meta): CardLink<&str>,
         projectors: &mut HashMap<acp::SessionId, updates::MappingState>,
         cx: &ConnectionTo<Client>,
     ) -> bool {
@@ -5471,13 +5402,6 @@ impl AgentService {
                     entry.is_known_root && self.compaction_supported.load(Ordering::SeqCst),
                 )
         });
-        // Release 0.7.1: with the spawner declaration deferred to
-        // `tool.input.ended`, a pairing landing before the input stream ends
-        // (created before ended/called — synthetic orderings; the real wire
-        // always delivers the input first) would announce on an undeclared
-        // card. Declare the card NOW (title: the dispatch description if the
-        // input already arrived, else the tool name) so the announce targets
-        // a card the client knows.
         if !state.is_introduced(call_id) {
             let name = state
                 .tool_title(call_id)
@@ -5491,13 +5415,11 @@ impl AgentService {
                 acp::ToolCallStatus::Pending,
                 None,
                 None,
-            ) {
-                if cx
-                    .send_notification(acp::SessionNotification::new(parent_sid.clone(), decl))
-                    .is_err()
-                {
-                    return false;
-                }
+            ) && cx
+                .send_notification(acp::SessionNotification::new(parent_sid.clone(), decl))
+                .is_err()
+            {
+                return false;
             }
         }
         let mut fields = acp::ToolCallUpdateFields::new();
@@ -5890,22 +5812,22 @@ fn build_config_options(
         .iter()
         .filter(|a| !a.hidden && matches!(a.mode.as_deref(), Some("primary") | Some("all")))
         .collect();
-    if let Some(current) = current_agent {
-        if visible.iter().any(|a| a.id == current) {
-            let select_options: Vec<acp::SessionConfigSelectOption> = visible
-                .iter()
-                .map(|a| acp::SessionConfigSelectOption::new(a.id.clone(), a.name.clone()))
-                .collect();
-            options.push(
-                acp::SessionConfigOption::select(
-                    "agent",
-                    "Agent",
-                    current.to_string(),
-                    acp::SessionConfigSelectOptions::Ungrouped(select_options),
-                )
-                .category(acp::SessionConfigOptionCategory::Mode),
-            );
-        }
+    if let Some(current) = current_agent
+        && visible.iter().any(|a| a.id == current)
+    {
+        let select_options: Vec<acp::SessionConfigSelectOption> = visible
+            .iter()
+            .map(|a| acp::SessionConfigSelectOption::new(a.id.clone(), a.name.clone()))
+            .collect();
+        options.push(
+            acp::SessionConfigOption::select(
+                "agent",
+                "Agent",
+                current.to_string(),
+                acp::SessionConfigSelectOptions::Ungrouped(select_options),
+            )
+            .category(acp::SessionConfigOptionCategory::Mode),
+        );
     }
 
     if !models.is_empty() {
@@ -5932,16 +5854,13 @@ fn build_config_options(
         let current = current_model
             .map(|m| format!("{}/{}", m.providerID, m.id))
             .unwrap_or_else(|| "__default__".to_string());
-        if current_model.is_none() {
-            // UNKNOWN current model: list the synthetic Default option FIRST
-            // so the current value is a listed option (an unmatched value
-            // renders "Unknown" in Zed).
-            if let Some(first) = groups.first_mut() {
-                first.options.insert(
-                    0,
-                    acp::SessionConfigSelectOption::new("__default__", "Default"),
-                );
-            }
+        if current_model.is_none()
+            && let Some(first) = groups.first_mut()
+        {
+            first.options.insert(
+                0,
+                acp::SessionConfigSelectOption::new("__default__", "Default"),
+            );
         }
         options.push(
             acp::SessionConfigOption::select(
@@ -10230,10 +10149,9 @@ mod tests {
             .iter()
             .filter(|n| n.session_id.0.as_ref() == "ses_child_1")
             .filter_map(|n| match &n.update {
-                acp::SessionUpdate::ToolCallUpdate(u) => Some((
-                    u.tool_call_id.0.as_ref().to_string(),
-                    u.fields.status.clone(),
-                )),
+                acp::SessionUpdate::ToolCallUpdate(u) => {
+                    Some((u.tool_call_id.0.as_ref().to_string(), u.fields.status))
+                }
                 _ => None,
             })
             .collect();
@@ -10646,13 +10564,13 @@ mod tests {
                 id: "call_task_1".into(),
                 name: "subagent".into(),
                 executed: Some(true),
-                state: dto::ToolState::Completed {
+                state: Box::new(dto::ToolState::Completed {
                     input: serde_json::json!({ "agent": "explorer" }),
                     content: Some(vec![dto::ToolContent::Text {
                         text: "child result".into(),
                     }]),
                     metadata: None,
-                },
+                }),
                 time: None,
             }]),
             finish: Some("end_turn".into()),
@@ -10842,7 +10760,7 @@ mod tests {
                 id: call_id.into(),
                 name: "subagent".into(),
                 executed: Some(true),
-                state,
+                state: Box::new(state),
                 time: None,
             }]),
             finish: Some("tool-calls".into()),
@@ -10886,7 +10804,7 @@ mod tests {
                     id: "call_task_failed".into(),
                     name: "subagent".into(),
                     executed: Some(true),
-                    state: dto::ToolState::Error {
+                    state: Box::new(dto::ToolState::Error {
                         input: serde_json::json!({ "agent": "explorer" }),
                         error: dto::StructuredError {
                             kind: Some("tool.execution".into()),
@@ -10894,7 +10812,7 @@ mod tests {
                         },
                         content: None,
                         metadata: None,
-                    },
+                    }),
                     time: None,
                 }]),
                 finish: Some("tool-calls".into()),
@@ -11081,11 +10999,11 @@ mod tests {
                 id: "call_task_1".into(),
                 name: "subagent".into(),
                 executed: Some(true),
-                state: dto::ToolState::Completed {
+                state: Box::new(dto::ToolState::Completed {
                     input: serde_json::json!({ "agent": "explorer" }),
                     content: None,
                     metadata: None,
-                },
+                }),
                 time: None,
             }]),
             finish: None,
@@ -11834,7 +11752,7 @@ mod tests {
         outcome.expect("client run ok");
         assert_eq!(
             backend.recorded_list_calls(),
-            vec![(Some(fixture_cwd().into()), Some("tok-7".into()))]
+            vec![(Some(fixture_cwd()), Some("tok-7".into()))]
         );
     }
 
@@ -17230,7 +17148,7 @@ mod tests {
             for _ in 0..2 {
                 let base = dto::ToolRef {
                     sessionID: "ses_mock_1".into(),
-                    assistantMessageID: format!("msg_turn_{}", rand_suffix()).into(),
+                    assistantMessageID: format!("msg_turn_{}", rand_suffix()),
                     id: "call_reused".into(),
                 };
                 backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -17326,20 +17244,21 @@ mod tests {
         )
         .await;
         outcome.expect("client run ok");
-        let notifications = collected.lock().expect("collected lock");
-        let pushes = config_option_pushes(&notifications);
-        assert_eq!(
-            pushes.len(),
-            1,
-            "one config_option_update on the remote switch"
-        );
-        let model_option = as_select(option_by_id(&pushes[0].config_options, "model"));
-        assert_eq!(
-            model_option.current_value.0.as_ref(),
-            "astra/GLM-5.3-astra",
-            "the remote switch drives the model option's current value"
-        );
-        drop(notifications);
+        {
+            let notifications = collected.lock().expect("collected lock");
+            let pushes = config_option_pushes(&notifications);
+            assert_eq!(
+                pushes.len(),
+                1,
+                "one config_option_update on the remote switch"
+            );
+            let model_option = as_select(option_by_id(&pushes[0].config_options, "model"));
+            assert_eq!(
+                model_option.current_value.0.as_ref(),
+                "astra/GLM-5.3-astra",
+                "the remote switch drives the model option's current value"
+            );
+        }
 
         let backend = MockBackend::new();
         backend.set_models(catalog_models());

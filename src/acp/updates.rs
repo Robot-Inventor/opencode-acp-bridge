@@ -49,13 +49,6 @@ pub struct MappingState {
     pub terminal_registry: Arc<std::sync::Mutex<Vec<Arc<TerminalStream>>>>,
     shell_terminal: bool,
     pub last_step_used: Option<u64>,
-    /// Issue #3: whether the client advertised the ACP v1 `session.compaction`
-    /// capability in its initialize request. Gates the NATIVE
-    /// `compaction_update` / `compaction_summary_chunk` updates — without it
-    /// the compaction events keep the legacy `_meta["opencode/compaction"]`
-    /// marker (the official adapter's fallback; ACP forbids the native
-    /// updates to a client that did not advertise). Child sessions always
-    /// keep the marker (official parity — see `to_child_updates`).
     compaction_supported: bool,
     pub(super) open_compaction: Arc<Mutex<Option<String>>>,
 }
@@ -149,7 +142,7 @@ impl MappingState {
                     self.tool_inputs.insert(id.clone(), input.clone());
                 }
                 if matches!(
-                    state,
+                    state.as_ref(),
                     dto::ToolState::Streaming { .. } | dto::ToolState::Running { .. }
                 ) {
                     self.open_tools.insert(id.clone());
@@ -598,24 +591,12 @@ pub(crate) fn child_end_of(event: &dto::SessionEvent) -> Option<ChildEnd> {
     }
 }
 
-/// Release 0.9.0: the child's work ended — report the idle snapshot on the
-/// parent's `subagent_update` so the card settles on a completed/failed
-/// indicator instead of spinning forever. Issue #18: the trigger is the
-/// CHILD's observed end ([`child_end_of`]), not the spawner's tool terminal
-/// — on opencode 2.4.5 the spawner completes at dispatch while the child
-/// keeps working as a background job.
 pub fn subagent_idle(child_id: &str, end: ChildEnd) -> SessionUpdate {
     SessionUpdate::SubagentUpdate(SubagentUpdate::new(child_id.to_string()).state(
         StateUpdate::Idle(IdleStateUpdate::new().stop_reason(end.stop_reason())),
     ))
 }
 
-/// The deferred card settlement: the spawner call's terminal status + the
-/// closed-slice meta, sent when the CHILD's work actually ends (issue #18).
-/// The tool call itself already returned at dispatch, so the card settles
-/// from the child's outcome — Failed/Cancelled both read as failures on the
-/// legacy card (v1 has no cancelled tool status; the idle state carries the
-/// distinction and Zed's card follows the reported outcome).
 pub fn subagent_card_settle(
     call_id: &str,
     meta: &serde_json::Map<String, serde_json::Value>,
@@ -666,12 +647,6 @@ pub struct ChildTrack {
     counted_tools: HashSet<String>,
     card_lines: Vec<String>,
     pending: VecDeque<dto::SessionEvent>,
-    /// How the CURRENT run ended, observed from the child itself
-    /// (`session.execution.*` / its `subagent` job's terminal status).
-    /// `None` while the child may still be working. Reset by the next
-    /// continuation announce (a new run begins). Issue #18: this — NOT the
-    /// spawner's tool terminal — decides when the card settles, because on
-    /// opencode 2.4.5 the spawner completes at dispatch.
     finished: Option<ChildEnd>,
     card_settled: bool,
 }
@@ -1056,15 +1031,6 @@ pub fn track_event(
     }
 }
 
-/// Terminal bookkeeping for a paired/unpaired spawner call. Issue #18: the
-/// completion meta (settled card) only rides this terminal when the child's
-/// own work already ended (the classic foreground order, where the spawner
-/// terminal IS the last event). Otherwise the mapped terminal must HOLD at
-/// `in_progress` — on opencode 2.4.5 the spawner completes at DISPATCH
-/// while the child job keeps running, and a mapped Completed here would
-/// paint the card green before the child finished. An already-settled card
-/// (the deferred settle ran first) produces nothing — the terminal's mapped
-/// update keeps the sticky meta from the settle.
 fn terminal_call(tracker: &mut SubagentTracker, id: &str) -> TrackerOutcome {
     let Some(child_id) = tracker.call_child(id).map(str::to_string) else {
         tracker.retire_unpaired(id);
@@ -1352,13 +1318,6 @@ fn to_tool_updates(
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text) {
                 state.tool_inputs.insert(id.clone(), parsed);
             }
-            // Release 0.7.1: the spawner's deferred declaration lands here —
-            // the parsed input is now on hand, so the card's FIRST
-            // declaration carries the dispatch `description` as title
-            // (fallback: the tool name), with Pending + the raw JSON input.
-            // Degenerate introduced-here case (input.started skipped, or a
-            // non-spawner tool): no name on the event — the id itself is the
-            // only truthful title; the raw JSON input rides the declaration.
             let mut out = Vec::with_capacity(2);
             let raw_input = Some(serde_json::Value::String(t.text.clone()));
             match state.tool_titles.get(&id) {
@@ -1477,20 +1436,15 @@ fn to_tool_updates(
                 out.push(decl);
             }
             let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
-            if let Some(meta) = &t.metadata {
-                if let Some(title) = &meta.title {
-                    // Release 0.7.1: a spawner's terminal title stays
-                    // consistent with its declared card title (the dispatch
-                    // description, same fallback chain) when the server
-                    // carries one; non-spawner terminal titles (e.g. the
-                    // edited file's name) are untouched.
-                    match state.tool_titles.get(&id) {
-                        Some(name) if is_spawner_name(name) => {
-                            let spawner_title = spawner_display_title(name, state.tool_input(&id));
-                            fields = fields.title(spawner_title);
-                        }
-                        _ => fields = fields.title(title.clone()),
+            if let Some(meta) = &t.metadata
+                && let Some(title) = &meta.title
+            {
+                match state.tool_titles.get(&id) {
+                    Some(name) if is_spawner_name(name) => {
+                        let spawner_title = spawner_display_title(name, state.tool_input(&id));
+                        fields = fields.title(spawner_title);
                     }
+                    _ => fields = fields.title(title.clone()),
                 }
             }
             if let Some(content) = &t.content {
@@ -2095,8 +2049,7 @@ mod tests {
             })
             .collect();
         assert_eq!(tool.len(), 4, "started/ended/called/success = 4 updates");
-        let statuses: Vec<Option<ToolCallStatus>> =
-            tool.iter().map(|t| t.fields.status.clone()).collect();
+        let statuses: Vec<Option<ToolCallStatus>> = tool.iter().map(|t| t.fields.status).collect();
         assert_eq!(
             statuses,
             vec![
@@ -3919,11 +3872,11 @@ mod tests {
                         id: format!("call_{i}"),
                         name: "read".into(),
                         executed: Some(true),
-                        state: crate::dto::ToolState::Completed {
+                        state: Box::new(crate::dto::ToolState::Completed {
                             input: serde_json::Value::Null,
                             content: None,
                             metadata: None,
-                        },
+                        }),
                         time: None,
                     })
                     .collect(),
@@ -4189,17 +4142,17 @@ mod tests {
                 settles.push((settle.call_id, settle.child_id, settle.end));
             }
             let sid = event_session_id(ev);
-            if sid == Some(child) {
-                if let Some(track) = tracker.child_mut(child) {
-                    if track.parent_call.is_some() {
-                        let (updates, card) = to_child_updates(ev, &mut child_state, track);
-                        child_updates += updates.len();
-                        if card.is_some() {
-                            cards += 1;
-                        }
-                    } else {
-                        track.buffer(ev.clone());
+            if sid == Some(child)
+                && let Some(track) = tracker.child_mut(child)
+            {
+                if track.parent_call.is_some() {
+                    let (updates, card) = to_child_updates(ev, &mut child_state, track);
+                    child_updates += updates.len();
+                    if card.is_some() {
+                        cards += 1;
                     }
+                } else {
+                    track.buffer(ev.clone());
                 }
             }
         }
