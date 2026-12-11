@@ -30,11 +30,7 @@ use crate::dto::ToolMetadata;
 
 impl From<ParsedDiff> for Diff {
     fn from(p: ParsedDiff) -> Self {
-        let mut d = Diff::new(p.path, p.new_text);
-        if let Some(old) = p.old_text {
-            d = d.old_text(old);
-        }
-        d
+        Diff::new(p.path, p.new_text).old_text(p.old_text)
     }
 }
 
@@ -43,12 +39,6 @@ pub fn diff_blocks(meta: &ToolMetadata) -> Vec<ToolCallContent> {
 }
 
 pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallContent> {
-    let mut out = Vec::new();
-
-    // Level ①: structured single-file diff. `file` is authoritative even if
-    // the embedded `Index:` header disagrees. Release 0.8.8: an incomplete
-    // `filediff` (dialect drift) falls through to the newer levels instead
-    // of decoding away the whole record.
     let single = meta
         .filediff
         .as_ref()
@@ -60,25 +50,20 @@ pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallCon
             }
         });
 
-    if let Some((file, patch)) = single {
-        match parse_patch(patch, Some(file)) {
-            Ok(diffs) => out.extend(diffs),
-            Err(e) => {
-                warn!(file = %file, error = %e, "tool diff parse failed (filediff), skipping")
-            }
-        }
+    let diffs = if let Some((file, patch)) = single {
+        parse_patch(patch, Some(file))
     } else if let Some(files) = &meta.files
         && !files.is_empty()
     {
         return diff_blocks_from_files(files, cwd);
     } else if let Some(diff) = &meta.diff {
-        match parse_patch(diff, None) {
-            Ok(diffs) => out.extend(diffs),
-            Err(e) => warn!(error = %e, "tool diff parse failed (fallback diff), skipping"),
-        }
-    }
+        parse_patch(diff, None)
+    } else {
+        return Vec::new();
+    };
 
-    out.into_iter()
+    diffs
+        .into_iter()
         .map(Diff::from)
         .map(ToolCallContent::Diff)
         .collect()
@@ -152,7 +137,7 @@ struct ParsedDiff {
     new_text: String,
 }
 
-fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Result<Vec<ParsedDiff>, String> {
+fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<ParsedDiff> {
     let lines: Vec<&str> = patch.lines().collect();
 
     let mut sections: Vec<(Option<&str>, &[&str])> = Vec::new();
@@ -190,7 +175,7 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Result<Vec<ParsedDif
             Err(e) => warn!(file = %file, error = %e, "diff hunk parse failed — skipping section"),
         }
     }
-    Ok(out)
+    out
 }
 
 fn derive_path_from_headers(body: &[&str]) -> Option<String> {
@@ -223,8 +208,8 @@ enum Side {
 }
 
 fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String> {
-    let mut old_lines: Vec<String> = Vec::new();
-    let mut new_lines: Vec<String> = Vec::new();
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
     // `\ No newline at end of file` marker state: true ⇒ the side's last
     // line carries NO terminating newline. A marker sets its side(s); any
     // later content line on that side clears it again — so only a marker
@@ -255,21 +240,20 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
         }
         match line.chars().next() {
             Some(' ') => {
-                let content = line[1..].to_string();
                 old_no_nl = false;
                 new_no_nl = false;
-                old_lines.push(content.clone());
-                new_lines.push(content);
+                old_lines.push(&line[1..]);
+                new_lines.push(&line[1..]);
                 prev = Some(Side::Both);
             }
             Some('-') => {
                 old_no_nl = false;
-                old_lines.push(line[1..].to_string());
+                old_lines.push(&line[1..]);
                 prev = Some(Side::Old);
             }
             Some('+') => {
                 new_no_nl = false;
-                new_lines.push(line[1..].to_string());
+                new_lines.push(&line[1..]);
                 prev = Some(Side::New);
             }
             Some('\\') => match prev {
@@ -289,36 +273,17 @@ fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String
         return Ok(None);
     }
 
-    let old_text = join_lines(&old_lines, old_no_nl);
-    let new_text = join_lines(&new_lines, new_no_nl);
-
     // New-file detection: the old side is empty (git `-0,0`) or only carries
     // the fixture's phantom empty `-\n` trailer. ACP: old_text = None.
-    let old_all_empty = old_lines.iter().all(|l| l.is_empty());
-    if !new_lines.is_empty() && (old_lines.is_empty() || old_all_empty) {
-        return Ok(Some(ParsedDiff {
-            path: PathBuf::from(file),
-            old_text: None,
-            new_text,
-        }));
-    }
-
-    if new_lines.is_empty() {
-        return Ok(Some(ParsedDiff {
-            path: PathBuf::from(file),
-            old_text: Some(old_text),
-            new_text: String::new(),
-        }));
-    }
-
+    let new_file = !new_lines.is_empty() && old_lines.iter().all(|line| line.is_empty());
     Ok(Some(ParsedDiff {
         path: PathBuf::from(file),
-        old_text: Some(old_text),
-        new_text,
+        old_text: (!new_file).then(|| join_lines(&old_lines, old_no_nl)),
+        new_text: join_lines(&new_lines, new_no_nl),
     }))
 }
 
-fn join_lines(lines: &[String], no_nl: bool) -> String {
+fn join_lines(lines: &[&str], no_nl: bool) -> String {
     if lines.is_empty() {
         return String::new();
     }

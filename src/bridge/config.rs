@@ -93,43 +93,37 @@ pub fn resolve_config(
     env: &dyn EnvLike,
 ) -> Result<ConnectionConfig, ConfigError> {
     match mode {
-        ConnectMode::ExplicitUrl(url) => {
-            let password = find_password(env).ok_or_else(|| ConfigError::MissingPassword {
-                mode: format!("--attach {url}"),
-            })?;
-            Ok(ConnectionConfig {
-                base_url: url.clone(),
-                password,
-                source: format!("--attach {url}"),
-            })
-        }
-
-        ConnectMode::Default => match resolve_service_file(env) {
-            ServiceFileOutcome::Resolved(cfg) => Ok(cfg),
-            // Absent (not found / HOME unset): the env fallback is the point
-            // of the default mode.
-            ServiceFileOutcome::NoHome | ServiceFileOutcome::Missing => resolve_from_env(env),
-            // Present but broken: surface it — do not mask a corrupt registration.
-            ServiceFileOutcome::Failed(e) => Err(e),
+        ConnectMode::ExplicitUrl(url) => resolve_url(url.clone(), format!("--attach {url}"), env),
+        ConnectMode::Default => match resolve_service_file(env)? {
+            Some(cfg) => Ok(cfg),
+            None => resolve_from_env(env),
         },
     }
-}
-
-fn find_password(env: &dyn EnvLike) -> Option<String> {
-    PASSWORD_ENV_VARS.iter().find_map(|key| env.get(key))
 }
 
 fn resolve_from_env(env: &dyn EnvLike) -> Result<ConnectionConfig, ConfigError> {
     let url = env.get(URL_ENV_VAR).ok_or_else(|| ConfigError::NoConfig {
         examples: CONNECTION_EXAMPLES.to_string(),
     })?;
-    let password = find_password(env).ok_or_else(|| ConfigError::MissingPassword {
-        mode: format!("OPENCODE_URL={url}"),
-    })?;
+    let source = format!("OPENCODE_URL={url}");
+    resolve_url(url, source, env)
+}
+
+fn resolve_url(
+    base_url: String,
+    source: String,
+    env: &dyn EnvLike,
+) -> Result<ConnectionConfig, ConfigError> {
+    let password = PASSWORD_ENV_VARS
+        .iter()
+        .find_map(|key| env.get(key))
+        .ok_or_else(|| ConfigError::MissingPassword {
+            mode: source.clone(),
+        })?;
     Ok(ConnectionConfig {
-        base_url: url.clone(),
+        base_url,
         password,
-        source: format!("OPENCODE_URL={url}"),
+        source,
     })
 }
 
@@ -146,55 +140,40 @@ fn default_service_port() -> u16 {
     if cfg!(windows) { 28894 } else { 49374 }
 }
 
-#[derive(Debug)]
-enum ServiceFileOutcome {
-    Resolved(ConnectionConfig),
-    NoHome,
-    Missing,
-    Failed(ConfigError),
-}
-
-fn resolve_service_file(env: &dyn EnvLike) -> ServiceFileOutcome {
+fn resolve_service_file(env: &dyn EnvLike) -> Result<Option<ConnectionConfig>, ConfigError> {
     let Some(home) = env.home_dir() else {
-        return ServiceFileOutcome::NoHome;
+        return Ok(None);
     };
     let path = SERVICE_FILE_REL.iter().fold(home, |p, part| p.join(part));
     let path_s = path.display().to_string();
 
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return ServiceFileOutcome::Missing;
-        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
-            return ServiceFileOutcome::Failed(ConfigError::ServiceFileIo {
+            return Err(ConfigError::ServiceFileIo {
                 path: path_s,
                 source,
             });
         }
     };
-    let file: ServiceFile = match serde_json::from_str(&text) {
-        Ok(file) => file,
-        Err(source) => {
-            return ServiceFileOutcome::Failed(ConfigError::ServiceFileJson {
-                path: path_s,
-                source,
-            });
-        }
-    };
+    let file: ServiceFile =
+        serde_json::from_str(&text).map_err(|source| ConfigError::ServiceFileJson {
+            path: path_s.clone(),
+            source,
+        })?;
 
     // `opencode serve --hostname 0.0.0.0` registers 0.0.0.0, which is not
     // connectable from a client — map it to loopback.
     let hostname = match file.hostname.as_deref() {
-        Some("0.0.0.0") => "127.0.0.1".to_string(),
-        Some(h) => h.to_string(),
-        None => "127.0.0.1".to_string(),
+        Some("0.0.0.0") | None => "127.0.0.1",
+        Some(hostname) => hostname,
     };
-    ServiceFileOutcome::Resolved(ConnectionConfig {
+    Ok(Some(ConnectionConfig {
         base_url: format!("http://{hostname}:{}", file.port),
         password: file.password,
         source: path_s,
-    })
+    }))
 }
 
 #[cfg(test)]

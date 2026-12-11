@@ -7,7 +7,7 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::{Map, Value};
 
-use crate::dto::{FormField, FormInfo, FormOption, FormStringField};
+use crate::dto::{FormField, FormInfo, FormOption};
 
 const ELICITED_KINDS: &[&str] = &["question", "websearch.provider"];
 
@@ -199,12 +199,11 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
     {
         return None;
     }
-    let fields: Vec<&FormField> = form
-        .fields
+    let fields = &form.fields;
+    if fields
         .iter()
-        .filter(|f| !matches!(f, FormField::External(_)))
-        .collect();
-    if fields.len() != form.fields.len() || fields.iter().any(|f| f.has_when()) {
+        .any(|f| matches!(f, FormField::External(_)) || f.has_when())
+    {
         return None;
     }
     if fields
@@ -214,7 +213,7 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
         return None;
     }
     let keys: Vec<&str> = fields.iter().map(|f| f.key()).collect();
-    let visible: Vec<&FormField> = fields.iter().copied().filter(|f| !f.hidden()).collect();
+    let visible: Vec<&FormField> = fields.iter().filter(|f| !f.hidden()).collect();
     if !visible.iter().all(|f| representable(f, &keys)) {
         return None;
     }
@@ -228,9 +227,6 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
 }
 
 fn representable(field: &FormField, keys: &[&str]) -> bool {
-    if !matches!(field, FormField::String(_) | FormField::Multiselect(_)) {
-        return true;
-    }
     if !has_options(field) {
         return true;
     }
@@ -268,158 +264,89 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
         FormField::String(f) => {
             let (format, min_length, max_length, pattern) = string_text(field);
             if !has_options(field) {
-                let mut prop = StringPropertySchema::new();
-                if let Some(t) = &title {
-                    prop = prop.title(t.clone());
-                }
-                if let Some(d) = &description {
-                    prop = prop.description(d.clone());
-                }
-                if let Some(fmt) = format {
-                    prop = prop.format(fmt);
-                }
-                if let Some(n) = min_length {
-                    prop = prop.min_length(n);
-                }
-                if let Some(n) = max_length {
-                    prop = prop.max_length(n);
-                }
-                if let Some(p) = pattern {
-                    prop = prop.pattern(p);
-                }
-                if let Some(d) = &f.default {
-                    prop = prop.default_value(d.clone());
-                }
+                let prop = StringPropertySchema::new()
+                    .title(title)
+                    .description(description)
+                    .format(format)
+                    .min_length(min_length)
+                    .max_length(max_length)
+                    .pattern(pattern)
+                    .default_value(f.default.clone());
                 return vec![(f.key.clone(), prop.into())];
             }
-            let select = select_schema(field, title.clone(), description.clone());
+            let select = StringPropertySchema::new()
+                .one_of(
+                    options_of(field)
+                        .iter()
+                        .map(enum_option)
+                        .collect::<Vec<_>>(),
+                )
+                .title(title.clone())
+                .description(description)
+                .default_value(f.default.clone());
             if f.custom.unwrap_or(false) {
                 vec![
                     (f.key.clone(), select.into()),
-                    other_property(field, title.clone(), "Type your own answer"),
+                    other_property(field, title, "Type your own answer"),
                 ]
             } else {
                 vec![(f.key.clone(), select.into())]
             }
         }
         FormField::Multiselect(f) => {
+            // Official: a required multiselect needs at least one item.
+            let min_items = if f.required.unwrap_or(false) {
+                Some(f.min_items.unwrap_or(0).max(1))
+            } else {
+                f.min_items
+            };
             let select = MultiSelectPropertySchema::titled(
                 options_of(field)
                     .iter()
                     .map(enum_option)
                     .collect::<Vec<EnumOption>>(),
-            );
-            let select = {
-                let mut s = select;
-                if let Some(t) = &title {
-                    s = s.title(t.clone());
-                }
-                if let Some(d) = &description {
-                    s = s.description(d.clone());
-                }
-                if let Some(n) = f.min_items {
-                    s = s.min_items(n);
-                }
-                if let Some(n) = f.max_items {
-                    s = s.max_items(n);
-                }
-                // Official: a required multiselect needs at least one item.
-                if f.required.unwrap_or(false) {
-                    s = s.min_items(Some(f.min_items.unwrap_or(0).max(1)));
-                }
-                if let Some(d) = &f.default {
-                    s = s.default_value(d.clone());
-                }
-                s
-            };
+            )
+            .title(title.clone())
+            .description(description)
+            .min_items(min_items)
+            .max_items(f.max_items)
+            .default_value(f.default.clone());
             if f.custom.unwrap_or(false) {
                 vec![
                     (f.key.clone(), select.into()),
-                    other_property(field, title.clone(), "Add your own answer"),
+                    other_property(field, title, "Add your own answer"),
                 ]
             } else {
                 vec![(f.key.clone(), select.into())]
             }
         }
         FormField::Number(f) => {
-            let mut prop = NumberPropertySchema::new();
-            if let Some(t) = &title {
-                prop = prop.title(t.clone());
-            }
-            if let Some(d) = &description {
-                prop = prop.description(d.clone());
-            }
-            if let Some(n) = f.minimum {
-                prop = prop.minimum(n);
-            }
-            if let Some(n) = f.maximum {
-                prop = prop.maximum(n);
-            }
-            if let Some(d) = f.default {
-                prop = prop.default_value(d);
-            }
+            let prop = NumberPropertySchema::new()
+                .title(title)
+                .description(description)
+                .minimum(f.minimum)
+                .maximum(f.maximum)
+                .default_value(f.default);
             vec![(f.key.clone(), prop.into())]
         }
         FormField::Integer(f) => {
-            let mut prop = IntegerPropertySchema::new();
-            if let Some(t) = &title {
-                prop = prop.title(t.clone());
-            }
-            if let Some(d) = &description {
-                prop = prop.description(d.clone());
-            }
-            if let Some(n) = f.minimum {
-                prop = prop.minimum(n);
-            }
-            if let Some(n) = f.maximum {
-                prop = prop.maximum(n);
-            }
-            if let Some(d) = f.default {
-                prop = prop.default_value(d);
-            }
+            let prop = IntegerPropertySchema::new()
+                .title(title)
+                .description(description)
+                .minimum(f.minimum)
+                .maximum(f.maximum)
+                .default_value(f.default);
             vec![(f.key.clone(), prop.into())]
         }
         FormField::Boolean(f) => {
-            let mut prop = BooleanPropertySchema::new();
-            if let Some(t) = &title {
-                prop = prop.title(t.clone());
-            }
-            if let Some(d) = &description {
-                prop = prop.description(d.clone());
-            }
-            if let Some(d) = f.default {
-                prop = prop.default_value(d);
-            }
+            let prop = BooleanPropertySchema::new()
+                .title(title)
+                .description(description)
+                .default_value(f.default);
             vec![(f.key.clone(), prop.into())]
         }
         FormField::External(_) => Vec::new(),
     }
-}
-
-fn select_schema(
-    field: &FormField,
-    title: Option<String>,
-    description: Option<String>,
-) -> StringPropertySchema {
-    let mut prop = StringPropertySchema::new().one_of(
-        options_of(field)
-            .iter()
-            .map(enum_option)
-            .collect::<Vec<EnumOption>>(),
-    );
-    if let Some(t) = title {
-        prop = prop.title(t);
-    }
-    if let Some(d) = description {
-        prop = prop.description(d);
-    }
-    if let FormField::String(FormStringField {
-        default: Some(d), ..
-    }) = field
-    {
-        prop = prop.default_value(d.clone());
-    }
-    prop
 }
 
 fn other_property(
@@ -427,36 +354,23 @@ fn other_property(
     title: Option<String>,
     description: &str,
 ) -> (String, ElicitationPropertySchema) {
-    let mut prop = StringPropertySchema::new()
+    let (format, min_length, max_length, pattern) = string_text(field);
+    let prop = StringPropertySchema::new()
         .title(format!(
             "{} (other)",
             title.unwrap_or_else(|| field.key().to_string())
         ))
-        .description(description);
-    if matches!(field, FormField::String(_)) {
-        let (format, min_length, max_length, pattern) = string_text(field);
-        if let Some(fmt) = format {
-            prop = prop.format(fmt);
-        }
-        if let Some(n) = min_length {
-            prop = prop.min_length(n);
-        }
-        if let Some(n) = max_length {
-            prop = prop.max_length(n);
-        }
-        if let Some(p) = pattern {
-            prop = prop.pattern(p);
-        }
-    }
+        .description(description)
+        .format(format)
+        .min_length(min_length)
+        .max_length(max_length)
+        .pattern(pattern);
     (custom_key(field), prop.into())
 }
 
 fn enum_option(option: &FormOption) -> EnumOption {
-    let mut out = EnumOption::new(option.value.clone(), option.label.clone());
-    if let Some(d) = &option.description {
-        out = out.description(d.clone());
-    }
-    out
+    EnumOption::new(option.value.clone(), option.label.clone())
+        .description(option.description.clone())
 }
 
 pub fn answer(
@@ -494,8 +408,7 @@ fn field_answer(field: &FormField, content: &Map<String, Value>) -> Option<Value
         return field.default();
     }
     let value = content.get(field.key()).cloned();
-    let custom_eligible = matches!(field, FormField::String(_) | FormField::Multiselect(_))
-        && has_options(field)
+    let custom_eligible = has_options(field)
         && match field {
             FormField::String(f) => f.custom.unwrap_or(false),
             FormField::Multiselect(f) => f.custom.unwrap_or(false),

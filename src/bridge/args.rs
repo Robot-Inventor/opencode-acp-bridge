@@ -79,74 +79,40 @@ pub fn parse_args<I>(args: I) -> ParseOutcome
 where
     I: IntoIterator<Item = String>,
 {
-    let mut iter = args.into_iter();
-    let _prog = iter.next();
-    let rest: Vec<String> = iter.collect();
-
+    let args: Vec<_> = args.into_iter().skip(1).collect();
+    let mut args = args.into_iter().peekable();
     let mut attach: Option<Option<String>> = None;
     let mut no_aft = false;
     let mut zed_git_add = false;
     let mut show_synthetic = false;
     let mut shell_terminal = false;
 
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
+    while let Some(arg) = args.next() {
+        let enabled = match arg.as_str() {
             "--help" => return ParseOutcome::Help,
             "--version" => return ParseOutcome::Version,
-            "--no-aft" => {
-                if no_aft {
-                    return ParseOutcome::Error(
-                        "duplicate --no-aft (run with --help for usage)".to_string(),
-                    );
-                }
-                no_aft = true;
-            }
-            "--zed-git-add" => {
-                if zed_git_add {
-                    return ParseOutcome::Error(
-                        "duplicate --zed-git-add (run with --help for usage)".to_string(),
-                    );
-                }
-                zed_git_add = true;
-            }
-            "--show-synthetic" => {
-                if show_synthetic {
-                    return ParseOutcome::Error(
-                        "duplicate --show-synthetic (run with --help for usage)".to_string(),
-                    );
-                }
-                show_synthetic = true;
-            }
-            "--shell-terminal" => {
-                if shell_terminal {
-                    return ParseOutcome::Error(
-                        "duplicate --shell-terminal (run with --help for usage)".to_string(),
-                    );
-                }
-                shell_terminal = true;
-            }
+            "--no-aft" => &mut no_aft,
+            "--zed-git-add" => &mut zed_git_add,
+            "--show-synthetic" => &mut show_synthetic,
+            "--shell-terminal" => &mut shell_terminal,
             "--attach" => {
                 if attach.is_some() {
                     return ParseOutcome::Error(
                         "duplicate --attach (run with --help for usage)".to_string(),
                     );
                 }
-                match rest.get(i + 1) {
-                    Some(next) if !next.starts_with('-') => {
-                        attach = Some(Some(next.clone()));
-                        i += 1;
-                    }
-                    _ => attach = Some(None),
-                }
+                attach = Some(args.next_if(|next| !next.starts_with('-')));
+                continue;
             }
             other => {
                 return ParseOutcome::Error(format!(
                     "unexpected argument '{other}' (run with --help for usage)"
                 ));
             }
+        };
+        if std::mem::replace(enabled, true) {
+            return ParseOutcome::Error(format!("duplicate {arg} (run with --help for usage)"));
         }
-        i += 1;
     }
 
     let mode = match attach {

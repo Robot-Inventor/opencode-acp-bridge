@@ -7,8 +7,8 @@
 //! content and are skipped.
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, ResourceLink, SessionUpdate, TextContent, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ContentBlock, ContentChunk, ResourceLink, SessionUpdate, TextContent, ToolCall, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields,
 };
 
 use crate::acp::agent::basename_of;
@@ -258,12 +258,12 @@ fn tool_part(
         ToolState::Completed {
             content, metadata, ..
         } => {
-            let mut blocks: Vec<ToolCallContent> = Vec::new();
-            if let Some(content) = content {
-                blocks = tool_result_blocks(content, metadata, no_aft, cwd);
-            } else if let Some(meta) = metadata {
-                blocks = tool_result_blocks(&[], &Some(meta.clone()), no_aft, cwd);
-            }
+            let blocks = tool_result_blocks(
+                content.as_deref().unwrap_or_default(),
+                metadata,
+                no_aft,
+                cwd,
+            );
             let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
             if let Some(loc) = single_diff_location(&blocks) {
                 fields = fields.locations(vec![loc]);
@@ -281,39 +281,15 @@ fn tool_part(
             input,
             ..
         } => {
-            let message = error
-                .message
-                .clone()
-                .unwrap_or_else(|| "Tool execution failed".to_string());
-            let mut blocks: Vec<ToolCallContent> = Vec::new();
-            if let Some(content) = content {
-                blocks = tool_result_blocks(content, metadata, no_aft, cwd);
-            }
-            blocks.push(ToolCallContent::from(ContentBlock::Text(TextContent::new(
-                message.clone(),
-            ))));
-            let mut raw_output = serde_json::Map::new();
-            if let Ok(serde_json::Value::Object(meta_obj)) = serde_json::to_value(metadata) {
-                for (key, value) in meta_obj {
-                    if !value.is_null() {
-                        raw_output.insert(key, value);
-                    }
-                }
-            }
-            raw_output.insert("error".into(), message.clone().into());
-            let mut fields = ToolCallUpdateFields::new()
-                .status(ToolCallStatus::Failed)
-                .kind(super::updates::tool_kind(name))
-                .locations(super::updates::tool_locations(
-                    name,
-                    input,
-                    cwd.unwrap_or_default(),
-                ))
-                .content(Some(blocks))
-                .raw_output(serde_json::Value::Object(raw_output));
-            if let Some(title) = super::updates::shell_command_title(name, input) {
-                fields = fields.title(title);
-            }
+            let fields = super::updates::failed_tool_fields(
+                name,
+                input,
+                error,
+                content.as_deref(),
+                metadata,
+                no_aft,
+                cwd,
+            );
             out.push(tool_update_meta(id, fields, child));
         }
     }
@@ -326,22 +302,7 @@ fn tool_part(
 /// matching Zed's native `num_entries - 1` convention; Zed caps the embedded
 /// transcript display to the trailing 8 anyway).
 fn subagent_meta_of(child: &ReplayChildMeta) -> serde_json::Map<String, serde_json::Value> {
-    let mut info = serde_json::Map::new();
-    info.insert(
-        "session_id".into(),
-        serde_json::Value::from(child.session_id.as_str()),
-    );
-    info.insert("message_start_index".into(), serde_json::Value::from(0));
-    info.insert(
-        "message_end_index".into(),
-        serde_json::Value::from(child.entries.saturating_sub(1)),
-    );
-    let mut meta = serde_json::Map::new();
-    meta.insert(
-        "subagent_session_info".into(),
-        serde_json::Value::Object(info),
-    );
-    meta
+    super::updates::subagent_meta(&child.session_id, 0, Some(child.entries.saturating_sub(1)))
 }
 
 fn tool_update(tool_call_id: &str, fields: ToolCallUpdateFields) -> SessionUpdate {
@@ -369,6 +330,8 @@ fn tool_update_meta(
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol::v1::schema::ToolCallContent;
+
     use super::*;
     use crate::dto;
     use crate::dto::{AttachmentSource, MessagesEnvelope, StructuredError};
