@@ -303,9 +303,7 @@ impl AgentService {
                 }
             }
             if let Some(terminal) = terminal {
-                entry.publish_cursor(&session_id, cx, |timeline| {
-                    timeline.end(&session_id, terminal)
-                })?;
+                entry.publish_cursor(&session_id, cx, |timeline| timeline.end(terminal))?;
             }
             return Ok(());
         }

@@ -3,18 +3,13 @@ use agent_client_protocol::v1::schema as acp;
 
 use crate::dto::{ForkBoundary, MessageRecord};
 
-fn id(session: &acp::SessionId, side: &str, message: &str) -> String {
-    format!("{session}/{side}/{message}")
+fn id(side: &str, message: &str) -> String {
+    format!("{side}/{message}")
 }
 
-fn update(
-    session: &acp::SessionId,
-    side: &str,
-    message: &str,
-    anchor: CursorAnchor,
-) -> SessionUpdate {
+fn update(side: &str, message: &str, anchor: CursorAnchor) -> SessionUpdate {
     SessionUpdate::CursorUpdate(
-        acp::CursorUpdate::new(id(session, side, message))
+        acp::CursorUpdate::new(id(side, message))
             .anchor(anchor)
             .capabilities(acp::CursorCapabilities::new().fork(acp::CursorForkCapabilities::new())),
     )
@@ -51,15 +46,13 @@ pub(super) fn has_turn_start(records: &[MessageRecord], message: &str) -> bool {
         .any(|(index, record)| record.id == message && starts_turn(record, &records[index + 1..]))
 }
 
-pub(super) fn cursor_target<'a>(
-    session: &acp::SessionId,
-    cursor: &'a acp::CursorId,
-) -> Option<(&'a str, &'a str)> {
-    let remainder = cursor
-        .0
-        .strip_prefix(session.0.as_ref())?
-        .strip_prefix('/')?;
-    remainder.split_once('/')
+pub(super) fn cursor_target(cursor: &acp::CursorId) -> Option<(&str, &str)> {
+    // IDs are session-independent (`{side}/{message}`), so a cursor issued
+    // for a session also forks its copies. The legacy
+    // `{session}/{side}/{message}` shape is still accepted.
+    let (prefix, message) = cursor.0.rsplit_once('/')?;
+    let side = prefix.rsplit_once('/').map_or(prefix, |(_, side)| side);
+    (!side.is_empty() && !message.is_empty()).then_some((side, message))
 }
 
 pub(super) fn fork_boundary(
@@ -110,7 +103,6 @@ pub(super) struct Timeline {
 impl Timeline {
     pub(super) fn replay(
         &mut self,
-        session: &acp::SessionId,
         records: &[MessageRecord],
         project: impl Fn(&[MessageRecord]) -> Vec<SessionUpdate>,
     ) -> Vec<SessionUpdate> {
@@ -121,10 +113,9 @@ impl Timeline {
                 updates.push(update);
             }
             if record.kind == "idle" {
-                updates.extend(self.end(session, &record.id));
+                updates.extend(self.end(&record.id));
             } else if starts_turn(record, &records[index + 1..]) {
                 updates.push(update(
-                    session,
                     "before",
                     &record.id,
                     CursorAnchor::UserMessage(acp::CursorMessageAnchor::new(
@@ -167,26 +158,18 @@ impl Timeline {
         }
     }
 
-    pub(super) fn before(
-        &mut self,
-        session: &acp::SessionId,
-        message: &str,
-    ) -> Option<SessionUpdate> {
+    pub(super) fn before(&mut self, message: &str) -> Option<SessionUpdate> {
         if !std::mem::take(&mut self.at_boundary) {
             return None;
         }
-        Some(update(session, "before", message, self.last.clone()?))
+        Some(update("before", message, self.last.clone()?))
     }
 
-    pub(super) fn end(
-        &mut self,
-        session: &acp::SessionId,
-        terminal: &str,
-    ) -> Option<SessionUpdate> {
+    pub(super) fn end(&mut self, terminal: &str) -> Option<SessionUpdate> {
         self.at_boundary = true;
         if !std::mem::take(&mut self.changed) {
             return None;
         }
-        Some(update(session, "after", terminal, self.last.clone()?))
+        Some(update("after", terminal, self.last.clone()?))
     }
 }

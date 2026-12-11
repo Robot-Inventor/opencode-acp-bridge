@@ -802,7 +802,7 @@ impl AgentService {
             .await
             && cursors::has_turn_start(&records, message)
         {
-            entry.publish_cursor(session, cx, |timeline| timeline.before(session, message))?;
+            entry.publish_cursor(session, cx, |timeline| timeline.before(message))?;
         }
         Ok(())
     }
@@ -8003,7 +8003,7 @@ mod tests {
             .block_task()
             .await?;
             assert!(!collected.lock().unwrap().iter().any(|notice| matches!(&notice.update,
-                acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.ends_with("/after/msg_end_2"))));
+                acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.as_ref() == "after/msg_end_2")));
             cx.send_request(acp::LoadSessionRequest::new(session, fixture_cwd()))
                 .block_task()
                 .await?;
@@ -8014,7 +8014,7 @@ mod tests {
         let updates = collected.lock().unwrap();
         let before = updates.iter().find_map(|notice| match &notice.update {
             acp::SessionUpdate::CursorUpdate(cursor)
-                if cursor.cursor_id.0.ends_with("/before/msg_own_prompt") =>
+                if cursor.cursor_id.0.as_ref() == "before/msg_own_prompt" =>
             {
                 cursor.anchor.as_ref()
             }
@@ -8026,7 +8026,7 @@ mod tests {
                 && anchor.position == acp::CursorAnchorPosition::After)
         );
         assert!(updates.iter().any(|notice| matches!(&notice.update,
-            acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.ends_with("/after/msg_end_2") && matches!(
+            acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.as_ref() == "after/msg_end_2" && matches!(
                 &cursor.anchor,
                 Some(acp::CursorAnchor::UserMessage(anchor)) if anchor.message_id.0.as_ref() == "msg_own_prompt"
                     && anchor.position == acp::CursorAnchorPosition::After
@@ -8035,7 +8035,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_cursors_fork_at_replayed_boundaries_only_in_their_session() {
+    async fn session_cursors_fork_at_replayed_boundaries_and_port_across_forks() {
         let backend = MockBackend::new();
         backend.repeat_messages.store(true, Ordering::SeqCst);
         backend.set_fork(wire_session("ses_fork_1", None, None, None));
@@ -8081,11 +8081,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 cursors.iter().map(|id| id.0.as_ref()).collect::<Vec<_>>(),
-                [
-                    "ses_parent/after/msg_end_1",
-                    "ses_parent/before/msg_turn_2",
-                    "ses_parent/after/msg_end_2",
-                ]
+                ["after/msg_end_1", "before/msg_turn_2", "after/msg_end_2",]
             );
             for cursor in &cursors {
                 cx.send_request(
@@ -8096,19 +8092,9 @@ mod tests {
                 .await?;
             }
             for (session, cursor) in [
-                ("ses_other", cursors[0].clone()),
-                (
-                    "ses_parent",
-                    acp::CursorId::new("ses_parent/before/msg_steer"),
-                ),
-                (
-                    "ses_parent",
-                    acp::CursorId::new("ses_parent/before/msg_turn_1"),
-                ),
-                (
-                    "ses_parent",
-                    acp::CursorId::new("ses_parent/after/msg_silent_end"),
-                ),
+                ("ses_parent", acp::CursorId::new("before/msg_steer")),
+                ("ses_parent", acp::CursorId::new("before/msg_turn_1")),
+                ("ses_parent", acp::CursorId::new("after/msg_silent_end")),
             ] {
                 let error = cx
                     .send_request(
@@ -8119,6 +8105,20 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             }
+            // A cursor issued for the parent forks the forked copy at the same
+            // boundary — in both the current and the legacy ID format.
+            cx.send_request(
+                acp::ForkSessionRequest::new("ses_fork_1", fixture_cwd())
+                    .cursor_id(cursors[1].clone()),
+            )
+            .block_task()
+            .await?;
+            cx.send_request(
+                acp::ForkSessionRequest::new("ses_fork_1", fixture_cwd())
+                    .cursor_id(acp::CursorId::new("ses_parent/before/msg_turn_2")),
+            )
+            .block_task()
+            .await?;
             Ok(())
         })
         .await;
@@ -8129,6 +8129,8 @@ mod tests {
                 Some(dto::ForkBoundary::Before("msg_compaction".into())),
                 Some(dto::ForkBoundary::Before("msg_turn_2".into())),
                 Some(dto::ForkBoundary::Through("msg_end_2".into())),
+                Some(dto::ForkBoundary::Before("msg_turn_2".into())),
+                Some(dto::ForkBoundary::Before("msg_turn_2".into())),
             ]
         );
     }
@@ -8181,7 +8183,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     cursors.iter().map(|id| id.0.as_ref()).collect::<Vec<_>>(),
-                    ["ses_child/after/msg_end_1"],
+                    ["after/msg_end_1"],
                     "a child replays compactions as markers, so its compaction-only turn gets no cursor"
                 );
                 cx.send_request(
@@ -8193,7 +8195,7 @@ mod tests {
                 let error = cx
                     .send_request(
                         acp::ForkSessionRequest::new(session, fixture_cwd())
-                            .cursor_id(acp::CursorId::new("ses_child/after/msg_end_2")),
+                            .cursor_id(acp::CursorId::new("after/msg_end_2")),
                     )
                     .block_task()
                     .await

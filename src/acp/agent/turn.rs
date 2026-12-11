@@ -919,9 +919,7 @@ impl AgentService {
             if event_sid.as_deref() == Some(parent_sid)
                 && let Some(terminal) = terminal_record.as_deref()
             {
-                entry.publish_cursor(&req.session_id, &cx, |timeline| {
-                    timeline.end(&req.session_id, terminal)
-                })?;
+                entry.publish_cursor(&req.session_id, &cx, |timeline| timeline.end(terminal))?;
             }
 
             if event_sid.as_deref() == Some(parent_sid)

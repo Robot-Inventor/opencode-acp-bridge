@@ -239,8 +239,10 @@ impl AgentService {
             return responder.respond_with_error(invalid("fork.cwd must be an absolute path"));
         }
         let boundary = if let Some(cursor) = &req.cursor_id {
-            // Reject a foreign or malformed cursor before any backend I/O.
-            let Some(target) = cursors::cursor_target(&req.session_id, cursor) else {
+            // Reject a malformed cursor before any backend I/O. Whether the
+            // cursor's boundary exists in this session is decided against
+            // its records below — cursors port across forks by design.
+            let Some(target) = cursors::cursor_target(cursor) else {
                 return responder.respond_with_error(
                     AcpError::invalid_params()
                         .data(serde_json::json!({"message": "invalid session cursor"})),
@@ -418,7 +420,7 @@ impl AgentService {
             )
         };
         let updates = if let Some(timeline) = &mut timeline {
-            timeline.replay(&req.session_id, &records, project)
+            timeline.replay(&records, project)
         } else {
             project(&records)
         };
