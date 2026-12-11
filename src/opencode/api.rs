@@ -601,6 +601,13 @@ impl OpencodeClient {
         self.directory_catalog("/agent", directory).await
     }
 
+    pub async fn resolve_location(&self, directory: &str) -> Result<(), ApiError> {
+        let mut url = self.endpoint_url("/location");
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        self.send_unit(Method::GET, url, None).await
+    }
+
     pub async fn set_session_agent(&self, session_id: &str, agent: &str) -> Result<(), ApiError> {
         let url = self.session_url(session_id, "agent");
         self.send_json_unit(

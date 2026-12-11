@@ -498,7 +498,24 @@ impl OpenCodeBackend for HttpBackend {
         directory: &str,
     ) -> BoxFuture<'_, Result<Vec<crate::dto::AgentInfo>, anyhow::Error>> {
         let directory = directory.to_string();
-        Box::pin(self.call(async move |client| Ok(client.agents(&directory).await?)))
+        Box::pin(self.call(async move |client| {
+            let agents = client.agents(&directory).await?;
+            if !agents.is_empty() {
+                return Ok(agents);
+            }
+            if let Err(error) = client.resolve_location(&directory).await {
+                tracing::warn!(%error, "could not resolve location for the empty agent catalog");
+                return Ok(agents);
+            }
+            for delay in [0, 50, 100, 200, 400, 800] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                let agents = client.agents(&directory).await?;
+                if !agents.is_empty() {
+                    return Ok(agents);
+                }
+            }
+            Ok(agents)
+        }))
     }
 
     fn set_agent(&self, session_id: &str, agent: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {

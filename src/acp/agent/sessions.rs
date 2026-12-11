@@ -34,38 +34,9 @@ impl AgentService {
         let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
-        let config_options_supported = self.config_options_supported.load(Ordering::SeqCst);
-        let (models, location_model) = if config_options_supported {
-            tokio::join!(
-                self.backend.list_models(&cwd),
-                self.backend.default_model(&cwd)
-            )
-        } else {
-            (None, None)
-        };
-        let model_defaults = SessionModelDefaults {
-            location_model: location_model
-                .filter(|model| !model.id.is_empty() && !model.providerID.is_empty()),
-            agent_models: agents
-                .iter()
-                .filter_map(|agent| Some((agent.id.clone(), agent.model.clone()?)))
-                .filter(|(_, model)| !model.id.is_empty() && !model.providerID.is_empty())
-                .collect(),
-        };
-        let options = if config_options_supported {
-            let mut models = models.unwrap_or_default();
-            let (model, missing_details) =
-                model_defaults.apply(&mut models, current.as_deref(), None);
-            build_config_options(
-                &agents,
-                &models,
-                current.as_deref(),
-                model.as_ref(),
-                missing_details,
-            )
-        } else {
-            Vec::new()
-        };
+        let (model_defaults, options) = self
+            .initial_config_options(&cwd, &agents, current.as_deref(), None)
+            .await;
         let session_id = acp::SessionId::from(session_id);
         self.sessions.lock().expect("sessions lock").insert(
             session_id.clone(),
@@ -80,7 +51,7 @@ impl AgentService {
         tracing::info!(%session_id, modes = %modes.len(), current_mode = ?current, "ACP newSession -> opencode session");
         let response = acp::NewSessionResponse::new(session_id.clone())
             .modes(current.map(|id| acp::SessionModeState::new(id, modes)))
-            .config_options((!options.is_empty()).then_some(options));
+            .config_options(options);
         responder.respond(response)?;
         self.spawn_commands_push(&session_id, &cwd, &cx);
         Ok(())
@@ -164,18 +135,22 @@ impl AgentService {
                 None
             }
         };
-        let models = if self.config_options_supported.load(Ordering::SeqCst) {
-            self.backend.list_models(&req.cwd.to_string_lossy()).await
-        } else {
-            None
-        };
         let (current, current_model) = restored_selection(session_info.as_ref(), &records, &agents);
+        let (model_defaults, options) = self
+            .initial_config_options(
+                &req.cwd.to_string_lossy(),
+                &agents,
+                current.as_deref(),
+                current_model.clone(),
+            )
+            .await;
         let modes = to_session_modes(&agents);
         self.sessions.lock().expect("sessions lock").insert(
             req.session_id.clone(),
             Arc::new(SessionEntry {
                 mode: Mutex::new(current.clone()),
-                model: Mutex::new(current_model.clone()),
+                model: Mutex::new(current_model),
+                model_defaults,
                 kind: SessionKind::from_info(session_info.as_ref()),
                 cursors: self.new_cursor_timeline(),
                 ..SessionEntry::new(req.cwd.to_string_lossy().into_owned())
@@ -183,12 +158,7 @@ impl AgentService {
         );
         let response = acp::ResumeSessionResponse::new()
             .modes(restored_modes(current.as_deref(), modes))
-            .config_options(self.restored_config_options(
-                &agents,
-                models.as_deref(),
-                current.as_deref(),
-                current_model.as_ref(),
-            ));
+            .config_options(options);
         tracing::info!(session = %req.session_id, "ACP session/resume (no replay)");
         responder.respond(response)?;
         self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
@@ -436,13 +406,11 @@ impl AgentService {
             project(&records)
         };
         self.stream_stored_history(&req.session_id, updates, &children, Some(cwd.as_ref()), &cx)?;
-        let agents = self.fetch_agents(&req.cwd.to_string_lossy()).await;
-        let models = if self.config_options_supported.load(Ordering::SeqCst) {
-            self.backend.list_models(&req.cwd.to_string_lossy()).await
-        } else {
-            None
-        };
+        let agents = self.fetch_agents(&cwd).await;
         let (current, current_model) = restored_selection(session_info.as_ref(), &records, &agents);
+        let (model_defaults, options) = self
+            .initial_config_options(&cwd, &agents, current.as_deref(), current_model.clone())
+            .await;
         let modes = to_session_modes(&agents);
         let child_histories = children
             .iter()
@@ -458,7 +426,8 @@ impl AgentService {
             Arc::new(SessionEntry {
                 recovery_floors,
                 mode: Mutex::new(current.clone()),
-                model: Mutex::new(current_model.clone()),
+                model: Mutex::new(current_model),
+                model_defaults,
                 subagents: Mutex::new(updates::SubagentTracker::with_replayed_links(
                     child_metas
                         .into_iter()
@@ -472,30 +441,40 @@ impl AgentService {
         );
         let response = acp::LoadSessionResponse::new()
             .modes(restored_modes(current.as_deref(), modes))
-            .config_options(self.restored_config_options(
-                &agents,
-                models.as_deref(),
-                current.as_deref(),
-                current_model.as_ref(),
-            ));
+            .config_options(options);
         responder.respond(response)?;
         self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
         Ok(())
     }
 
-    fn restored_config_options(
+    async fn initial_config_options(
         &self,
+        cwd: &str,
         agents: &[dto::AgentInfo],
-        models: Option<&[dto::ModelInfo]>,
         current: Option<&str>,
-        model: Option<&dto::ModelRef>,
-    ) -> Option<Vec<acp::SessionConfigOption>> {
-        self.config_options_supported
-            .load(Ordering::SeqCst)
-            .then(|| {
-                build_config_options(agents, models.unwrap_or_default(), current, model, false)
-            })
-            .filter(|options| !options.is_empty())
+        selected: Option<dto::ModelRef>,
+    ) -> (SessionModelDefaults, Option<Vec<acp::SessionConfigOption>>) {
+        if !self.config_options_supported.load(Ordering::SeqCst) {
+            return (SessionModelDefaults::default(), None);
+        }
+        let (models, location_model) = tokio::join!(
+            self.backend.list_models(cwd),
+            self.backend.default_model(cwd)
+        );
+        let defaults = SessionModelDefaults {
+            location_model: location_model
+                .filter(|model| !model.id.is_empty() && !model.providerID.is_empty()),
+            agent_models: agents
+                .iter()
+                .filter_map(|agent| Some((agent.id.clone(), agent.model.clone()?)))
+                .filter(|(_, model)| !model.id.is_empty() && !model.providerID.is_empty())
+                .collect(),
+        };
+        let mut models = models.unwrap_or_default();
+        let (model, missing_details) = defaults.apply(&mut models, current, selected);
+        let options =
+            build_config_options(agents, &models, current, model.as_ref(), missing_details);
+        (defaults, (!options.is_empty()).then_some(options))
     }
 
     /// Announce discovered children, stream the replayed parent updates,
