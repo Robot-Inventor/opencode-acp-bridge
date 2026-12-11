@@ -121,7 +121,7 @@ impl AgentService {
                 "catalog source changed — reloading command/skill catalogs"
             );
             let directory = catalog.location.as_ref().map(|l| l.directory.clone());
-            let targets: Vec<(acp::SessionId, Arc<SessionEntry>)> = {
+            let targets: Vec<acp::SessionId> = {
                 let sessions = self.sessions.lock().expect("sessions lock");
                 let matched = directory
                     .as_deref()
@@ -129,21 +129,18 @@ impl AgentService {
                         sessions
                             .iter()
                             .filter(|(_, e)| e.cwd == dir)
-                            .map(|(id, e)| (id.clone(), Arc::clone(e)))
+                            .map(|(id, _)| id.clone())
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
                 if matched.is_empty() {
-                    sessions
-                        .iter()
-                        .map(|(id, e)| (id.clone(), Arc::clone(e)))
-                        .collect()
+                    sessions.keys().cloned().collect()
                 } else {
                     matched
                 }
             };
-            for (session_id, entry) in targets {
-                self.spawn_commands_push(&session_id, &entry.cwd, cx);
+            for session_id in targets {
+                self.spawn_commands_push(&session_id, cx, false);
             }
             return Ok(());
         }

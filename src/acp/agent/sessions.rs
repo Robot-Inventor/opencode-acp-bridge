@@ -53,7 +53,7 @@ impl AgentService {
             .modes(current.map(|id| acp::SessionModeState::new(id, modes)))
             .config_options(options);
         responder.respond(response)?;
-        self.spawn_commands_push(&session_id, &cwd, &cx);
+        self.spawn_commands_push(&session_id, &cx, true);
         Ok(())
     }
 
@@ -161,7 +161,7 @@ impl AgentService {
             .config_options(options);
         tracing::info!(session = %req.session_id, "ACP session/resume (no replay)");
         responder.respond(response)?;
-        self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
+        self.spawn_commands_push(&req.session_id, &cx, true);
         Ok(())
     }
 
@@ -343,7 +343,7 @@ impl AgentService {
         }
         tracing::info!(session = %req.session_id, fork = %new_id, "ACP session/fork -> opencode");
         responder.respond(response)?;
-        self.spawn_commands_push(&new_id, &cwd, &cx);
+        self.spawn_commands_push(&new_id, &cx, true);
         Ok(())
     }
 
@@ -443,7 +443,7 @@ impl AgentService {
             .modes(restored_modes(current.as_deref(), modes))
             .config_options(options);
         responder.respond(response)?;
-        self.spawn_commands_push(&req.session_id, req.cwd.to_string_lossy().as_ref(), &cx);
+        self.spawn_commands_push(&req.session_id, &cx, true);
         Ok(())
     }
 

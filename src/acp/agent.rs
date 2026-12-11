@@ -1735,17 +1735,32 @@ impl AgentService {
     fn spawn_commands_push(
         self: &Arc<Self>,
         session_id: &acp::SessionId,
-        cwd: &str,
         cx: &ConnectionTo<Client>,
+        initial: bool,
     ) {
+        let Some(entry) = self.session_entry(session_id) else {
+            return;
+        };
         let session_id = session_id.clone();
-        let cwd = cwd.to_string();
         let svc = Arc::clone(self);
         let task_cx = cx.clone();
         let log_id = session_id.clone();
         if let Err(e) = cx.clone().spawn(async move {
-            svc.reload_and_push_commands(&session_id, &cwd, &task_cx)
+            svc.reload_and_push_commands(&session_id, &entry, &task_cx)
                 .await;
+            if initial {
+                for delay in [1, 3] {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    if !svc
+                        .session_entry(&session_id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &entry))
+                    {
+                        break;
+                    }
+                    svc.reload_and_push_commands(&session_id, &entry, &task_cx)
+                        .await;
+                }
+            }
             Ok(())
         }) {
             tracing::warn!(error = %e, session = %log_id, "commands push spawn failed");
@@ -1755,15 +1770,12 @@ impl AgentService {
     async fn reload_and_push_commands(
         self: &Arc<Self>,
         session_id: &acp::SessionId,
-        cwd: &str,
+        entry: &Arc<SessionEntry>,
         cx: &ConnectionTo<Client>,
     ) {
-        let Some(entry) = self.session_entry(session_id) else {
-            return;
-        };
         let _permit = entry.catalog_reload.lock().await;
-        let commands = self.backend.list_commands(cwd).await;
-        let skills = self.backend.list_skills(cwd).await;
+        let commands = self.backend.list_commands(&entry.cwd).await;
+        let skills = self.backend.list_skills(&entry.cwd).await;
         // Per-endpoint degrade (LOAD-BEARING): a server without the skill
         // endpoint (or a one-off skills fetch failure) must still push its
         // commands, so a partial failure proceeds with an empty half. The
@@ -1780,6 +1792,13 @@ impl AgentService {
             return;
         };
         let available = build_available_commands(&commands, &skills);
+        let sessions = self.sessions.lock().expect("sessions lock");
+        if !sessions
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            return;
+        }
         let mut pushed = entry.pushed_commands.lock().expect("pushed lock");
         if available.is_empty() && pushed.is_none() {
             return;
