@@ -1,6 +1,13 @@
 use super::configuration::{restored_selection, to_session_modes};
 use super::*;
 
+fn is_not_found(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::opencode::api::ApiError>(),
+        Some(crate::opencode::api::ApiError::Http { status: 404, .. })
+    )
+}
+
 fn restored_modes(
     current: Option<&str>,
     modes: Vec<acp::SessionMode>,
@@ -98,12 +105,7 @@ impl AgentService {
             .await
         {
             Ok(()) => responder.respond(acp::SetSessionTitleResponse::new(req.title)),
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<crate::opencode::api::ApiError>(),
-                    Some(crate::opencode::api::ApiError::Http { status: 404, .. })
-                ) =>
-            {
+            Err(e) if is_not_found(&e) => {
                 responder.respond_with_error(acp::Error::session_not_found(req.session_id).into())
             }
             Err(e) => {
@@ -246,6 +248,11 @@ impl AgentService {
             };
             let records = match self.backend.cursor_messages(&req.session_id.0, true).await {
                 Ok(records) => records,
+                Err(error) if is_not_found(&error) => {
+                    return responder.respond_with_error(
+                        acp::Error::session_not_found(req.session_id.clone()).into(),
+                    );
+                }
                 Err(error) => {
                     tracing::warn!(%error, session = %req.session_id, "could not read cursor history");
                     return responder
@@ -262,6 +269,11 @@ impl AgentService {
                 Some(known_root) => known_root,
                 None => match self.backend.get_session(&req.session_id.0).await {
                     Ok(info) => info.parentID.is_none(),
+                    Err(error) if is_not_found(&error) => {
+                        return responder.respond_with_error(
+                            acp::Error::session_not_found(req.session_id.clone()).into(),
+                        );
+                    }
                     Err(error) => {
                         tracing::warn!(
                             %error,
@@ -301,6 +313,11 @@ impl AgentService {
                 return responder.respond_with_error(
                     AcpError::invalid_params()
                         .data(serde_json::json!({"message": error.to_string()})),
+                );
+            }
+            Err(error) if is_not_found(&error) => {
+                return responder.respond_with_error(
+                    acp::Error::session_not_found(req.session_id.clone()).into(),
                 );
             }
             Err(e) => {
@@ -574,12 +591,7 @@ impl AgentService {
         let streamed: Result<(), AcpError> = async {
             let info = match self.backend.get_session(&req.session_id.0).await {
                 Ok(info) => Some(info),
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<crate::opencode::api::ApiError>(),
-                        Some(crate::opencode::api::ApiError::Http { status: 404, .. })
-                    ) =>
-                {
+                Err(error) if is_not_found(&error) => {
                     return Err(acp::Error::session_not_found(req.session_id.clone()).into());
                 }
                 Err(error) => {

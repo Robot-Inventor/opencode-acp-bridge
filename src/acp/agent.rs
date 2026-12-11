@@ -2311,6 +2311,7 @@ mod tests {
         fork_boundaries: Mutex<Vec<Option<dto::ForkBoundary>>>,
         ensure_ready_error: Mutex<Option<String>>,
         fork_fail: AtomicBool,
+        fork_not_found: AtomicBool,
         children_out: Mutex<Option<Vec<dto::SessionInfo>>>,
         child_list_calls: Mutex<Vec<String>>,
         repeat_messages: AtomicBool,
@@ -2373,6 +2374,7 @@ mod tests {
                 forked: Mutex::new(Vec::new()),
                 fork_boundaries: Mutex::new(Vec::new()),
                 fork_fail: AtomicBool::new(false),
+                fork_not_found: AtomicBool::new(false),
                 children_out: Mutex::new(None),
                 child_list_calls: Mutex::new(Vec::new()),
                 repeat_messages: AtomicBool::new(false),
@@ -2609,6 +2611,10 @@ mod tests {
             self.fork_fail.store(true, Ordering::SeqCst);
         }
 
+        fn fork_not_found(&self) {
+            self.fork_not_found.store(true, Ordering::SeqCst);
+        }
+
         fn set_running_jobs(&self, jobs: Vec<dto::JobInfo>) {
             *self.running_jobs.lock().expect("jobs lock") = jobs;
         }
@@ -2836,9 +2842,20 @@ mod tests {
 
         fn messages(
             &self,
-            _session_id: &str,
+            session_id: &str,
         ) -> BoxFuture<'_, Result<Vec<dto::MessageRecord>, anyhow::Error>> {
             self.messages_called.store(true, Ordering::SeqCst);
+            if self.session_not_found.load(Ordering::SeqCst) {
+                let path = format!("/session/{session_id}/message");
+                return Box::pin(async move {
+                    Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
+                        status: 404,
+                        method: "GET".to_string(),
+                        path,
+                        body: String::new(),
+                    }))
+                });
+            }
             let out = if self.repeat_messages.load(Ordering::SeqCst) {
                 self.messages_out
                     .lock()
@@ -3049,6 +3066,17 @@ mod tests {
                 .push(session_id.to_string());
             let out = self.fork_out.lock().expect("fork lock").clone();
             let fail = self.fork_fail.load(Ordering::SeqCst);
+            if self.fork_not_found.load(Ordering::SeqCst) {
+                let path = format!("/session/{session_id}/fork");
+                return Box::pin(async move {
+                    Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
+                        status: 404,
+                        method: "POST".to_string(),
+                        path,
+                        body: String::new(),
+                    }))
+                });
+            }
             Box::pin(async move {
                 if fail {
                     Err(anyhow::anyhow!("mock fork failure"))
@@ -8313,6 +8341,71 @@ mod tests {
                     .await
                     .expect_err("backend fork failure must surface");
                 assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+                Ok(())
+            },
+        )
+        .await;
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn fork_unknown_source_reports_not_found() {
+        let backend = MockBackend::new();
+        backend.fork_not_found();
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _collected) = run_client(
+            svc,
+            Arc::clone(&backend),
+            move |_backend, _c, cx| async move {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let err = cx
+                    .send_request(acp::ForkSessionRequest::new("ses_missing", fixture_cwd()))
+                    .block_task()
+                    .await
+                    .expect_err("an unknown fork source must surface");
+                assert_eq!(
+                    err.code,
+                    agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+                );
+                Ok(())
+            },
+        )
+        .await;
+        outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn fork_unknown_source_with_cursor_reports_not_found() {
+        let backend = MockBackend::new();
+        backend.set_session_not_found();
+        let svc = Arc::new(AgentService::new(
+            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
+        ));
+        let (outcome, _collected) = run_client(
+            svc,
+            Arc::clone(&backend),
+            move |_backend, _c, cx| async move {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let err = cx
+                    .send_request(
+                        acp::ForkSessionRequest::new("ses_missing", fixture_cwd())
+                            .cursor_id(acp::CursorId::new("ses_missing/before/msg_turn_1")),
+                    )
+                    .block_task()
+                    .await
+                    .expect_err("an unknown fork source must surface");
+                assert_eq!(
+                    err.code,
+                    agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+                );
                 Ok(())
             },
         )

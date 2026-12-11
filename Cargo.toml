@@ -6,10 +6,9 @@ description = "ACP (Agent Client Protocol) server bridging to a shared opencode 
 license = "MIT"
 
 [dependencies]
-# ACP protocol — pinned to the version installed Zed 1.31.0 locks (5.7.0,
-# schema 1.23.1), so the bridge speaks a byte-identical v1 dialect including
-# the stabilized subagent sessions (older local checkouts may lag behind).
-agent-client-protocol = { version = "=5.7.0", features = ["unstable", "stdio"] }
+# ACP protocol — pinned to 5.8.0 (schema 1.24.0): session titles are stable
+# there, and the v1 wire is otherwise unchanged from 5.7.0.
+agent-client-protocol = { version = "=5.8.0", features = ["unstable", "stdio"] }
 
 tokio = { version = "1", features = ["full"] }
 
