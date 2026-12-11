@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -1144,7 +1145,7 @@ impl AgentService {
                 e.to_string(),
             ));
         }
-        let response = acp::InitializeResponse::new(req.protocol_version)
+        let response = acp::InitializeResponse::new(ProtocolVersion::V1)
             .agent_capabilities(caps)
             .agent_info(info)
             .meta(serde_json::Map::from_iter([(
@@ -10976,6 +10977,48 @@ mod tests {
         })
         .await;
         outcome.expect("client run ok");
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_v1_when_client_requests_v2() {
+        use agent_client_protocol::{
+            Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcResponse, TransportFrame,
+        };
+
+        let svc = Arc::new(AgentService::new(MockBackend::new()));
+        let (mut client, agent) = Channel::duplex();
+        let agent_task = tokio::spawn(async move { svc.serve(agent).await });
+        let request = RawJsonRpcMessage::request(
+            "initialize".into(),
+            serde_json::json!({
+                "protocolVersion": 2,
+                "info": { "name": "test-client", "version": "1.0.0" },
+                "capabilities": {}
+            }),
+            RawJsonRpcId::Number(1),
+        )
+        .expect("valid initialize request");
+        client
+            .tx
+            .unbounded_send(TransportFrame::Single(request))
+            .expect("send initialize request");
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), client.rx.next())
+            .await
+            .expect("initialize response timed out")
+            .expect("agent closed without an initialize response");
+        agent_task.abort();
+
+        let TransportFrame::Single(RawJsonRpcMessage::Response(RawJsonRpcResponse::Result {
+            id,
+            result,
+            ..
+        })) = frame
+        else {
+            panic!("expected a successful initialize response, got {frame:?}");
+        };
+        assert_eq!(id, RawJsonRpcId::Number(1));
+        assert_eq!(result["protocolVersion"], 1);
     }
 
     #[tokio::test]
