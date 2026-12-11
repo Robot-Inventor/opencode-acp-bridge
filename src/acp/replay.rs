@@ -14,7 +14,9 @@ use agent_client_protocol::v1::schema::{
 use crate::acp::agent::basename_of;
 use crate::dto::{AttachmentFile, MessageRecord, Part, ToolState};
 
-use super::updates::{compaction_marker, single_diff_location, subagent_reference, tool_result_blocks};
+use super::updates::{
+    compaction_marker, single_diff_location, subagent_reference, tool_result_blocks,
+};
 
 /// Release 0.6.0: a child (subagent) session matched to ONE replayed
 /// spawner tool call of the parent — the replay attaches

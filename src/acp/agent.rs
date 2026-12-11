@@ -1921,18 +1921,16 @@ impl AgentService {
             };
             let compaction_supported =
                 self.compaction_supported.load(Ordering::SeqCst) && known_root;
-            let Some(boundary) =
-                cursors::fork_boundary(target, &records, |records| {
-                    replay::replay_updates(
-                        records,
-                        self.no_aft,
-                        compaction_supported,
-                        &[],
-                        self.show_synthetic,
-                        None,
-                    )
-                })
-            else {
+            let Some(boundary) = cursors::fork_boundary(target, &records, |records| {
+                replay::replay_updates(
+                    records,
+                    self.no_aft,
+                    compaction_supported,
+                    &[],
+                    self.show_synthetic,
+                    None,
+                )
+            }) else {
                 return responder.respond_with_error(
                     AcpError::invalid_params()
                         .data(serde_json::json!({"message": "invalid session cursor"})),
@@ -2103,7 +2101,9 @@ impl AgentService {
             .iter()
             .filter(|_| self.subagent_supported.load(Ordering::SeqCst));
         let recovery_floors = std::iter::once((req.session_id.0.as_ref(), records.as_slice()))
-            .chain(child_histories.map(|child| (child.session_id.as_str(), child.records.as_slice())))
+            .chain(
+                child_histories.map(|child| (child.session_id.as_str(), child.records.as_slice())),
+            )
             .filter_map(|(id, records)| Some((id.to_owned(), Arc::new(records.first()?.clone()))))
             .collect();
         self.sessions.lock().expect("sessions lock").insert(
@@ -3841,7 +3841,11 @@ impl AgentService {
     fn take_card_link(
         &self,
         outcome: &mut updates::TrackerOutcome,
-    ) -> Option<(String, String, Option<serde_json::Map<String, serde_json::Value>>)> {
+    ) -> Option<(
+        String,
+        String,
+        Option<serde_json::Map<String, serde_json::Value>>,
+    )> {
         if let Some((child, call, meta)) = outcome.announce.take() {
             return Some((child, call, Some(meta)));
         }
@@ -4907,7 +4911,10 @@ impl AgentService {
                                         .expect("local terminal lock")
                                         .iter()
                                         .map(|(id, terminal)| {
-                                            (id.clone(), Some(RecoveryFloor::Terminal(terminal.clone())))
+                                            (
+                                                id.clone(),
+                                                Some(RecoveryFloor::Terminal(terminal.clone())),
+                                            )
                                         }),
                                 );
                             }
@@ -4941,7 +4948,10 @@ impl AgentService {
                 }
                 event => (event, None),
             };
-            if matches!(event, dto::SessionEvent::StreamReconnected { complete: false }) {
+            if matches!(
+                event,
+                dto::SessionEvent::StreamReconnected { complete: false }
+            ) {
                 for entry in self.sessions.lock().expect("sessions lock").values() {
                     if !entry.in_turn.load(Ordering::Acquire) {
                         entry.reset_cursor_timeline();
@@ -10182,18 +10192,24 @@ mod tests {
             serde_json::to_value(announce).unwrap()["content"],
             serde_json::json!([reference]),
         );
-        assert!(card_contents.iter().all(|content| content.contains(&reference)));
+        assert!(
+            card_contents
+                .iter()
+                .all(|content| content.contains(&reference))
+        );
         assert!(card_contents.contains(&vec![
             serde_json::json!({"type": "content", "content": {"type": "text", "text": "List the repo: grep"}}),
             reference.clone(),
         ]));
         assert!(
-            notifications[child_announce_idx + 1..].iter().any(|notification| {
-                let wire = serde_json::to_value(notification).unwrap();
-                wire["sessionId"] == "ses_mock_1"
-                    && wire["update"]["toolCallId"] == "call_continue"
-                    && wire["update"]["content"] == serde_json::json!([reference])
-            }),
+            notifications[child_announce_idx + 1..]
+                .iter()
+                .any(|notification| {
+                    let wire = serde_json::to_value(notification).unwrap();
+                    wire["sessionId"] == "ses_mock_1"
+                        && wire["update"]["toolCallId"] == "call_continue"
+                        && wire["update"]["content"] == serde_json::json!([reference])
+                }),
             "a contentless continuation links to the child even before it emits output"
         );
 

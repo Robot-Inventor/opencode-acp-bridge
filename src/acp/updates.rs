@@ -14,8 +14,8 @@ use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, Cost,
     ErrorStopReason, IdleStateUpdate, IdleStopReason, ImageContent, MessageId, RunningStateUpdate,
     SessionInfoUpdate, SessionReference, SessionUpdate, StateUpdate, SubagentUpdate, Terminal,
-    TerminalId, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, UsageUpdate,
+    TerminalId, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use tokio::sync::oneshot;
 

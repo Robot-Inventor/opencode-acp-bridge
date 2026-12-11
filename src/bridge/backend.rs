@@ -556,7 +556,10 @@ impl OpenCodeBackend for HttpBackend {
                     if fork.id != session_id
                         && let Err(error) = client.delete_session(&fork.id).await
                     {
-                        anyhow::bail!("could not remove rejected OpenCode fork {}: {error}", fork.id);
+                        anyhow::bail!(
+                            "could not remove rejected OpenCode fork {}: {error}",
+                            fork.id
+                        );
                     }
                     return Err(crate::dto::ForkBoundaryChanged.into());
                 }

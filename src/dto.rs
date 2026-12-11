@@ -1169,7 +1169,9 @@ pub struct SessionModelSelected {
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     StreamDisconnected,
-    StreamReconnected { complete: bool },
+    StreamReconnected {
+        complete: bool,
+    },
     TerminalRecord {
         event: Box<SessionEvent>,
         message_id: String,
