@@ -25,6 +25,15 @@ use super::{cursors, replay, updates};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type EventStream = Pin<Box<dyn Stream<Item = dto::SessionEvent> + Send>>;
+#[derive(Clone)]
+pub enum RecoveryFloor {
+    Loaded(Arc<dto::MessageRecord>),
+    Terminal(String),
+}
+
+pub type AttachedSession = (String, Option<RecoveryFloor>);
+pub type AttachedSessions =
+    Arc<dyn Fn(Option<std::time::Instant>) -> Vec<AttachedSession> + Send + Sync>;
 
 #[derive(
     Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
@@ -145,7 +154,10 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
 
     fn event_stream(&self, session_id: &str) -> BoxFuture<'_, Result<EventStream, anyhow::Error>>;
 
-    fn event_stream_global(&self) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+    fn event_stream_global(
+        &self,
+        _attached: AttachedSessions,
+    ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
         Box::pin(async {
             Err(anyhow::anyhow!(
                 "event_stream_global not available on this backend"
@@ -390,6 +402,9 @@ struct DiscoveredChild {
 }
 
 struct SessionEntry {
+    recovery_floors: Vec<(String, Arc<dto::MessageRecord>)>,
+    last_local_turn: Mutex<Option<std::time::Instant>>,
+    local_terminals: Mutex<HashMap<String, String>>,
     cancel: AtomicBool,
     cancel_epoch: AtomicU64,
     background_cancel_done: AtomicBool,
@@ -417,6 +432,13 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
+    fn replayed_message(&self, session_id: &str) -> Option<&dto::MessageRecord> {
+        self.recovery_floors
+            .iter()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, message)| message.as_ref())
+    }
+
     fn reset_cursor_timeline(&self) {
         if let Some(timeline) = &self.cursors {
             *timeline.lock().expect("cursor timeline lock") = cursors::Timeline::default();
@@ -707,6 +729,8 @@ impl<'a> InTurnGuard<'a> {
 impl Drop for InTurnGuard<'_> {
     fn drop(&mut self) {
         let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
+        *self.entry.last_local_turn.lock().expect("local turn lock") =
+            Some(std::time::Instant::now());
         self.entry.in_turn.store(false, Ordering::Release);
         let _ = inbox.publish_ready(&self.entry, self.session_id, self.cx);
     }
@@ -1223,6 +1247,9 @@ impl AgentService {
         self.sessions.lock().expect("sessions lock").insert(
             session_id.clone(),
             Arc::new(SessionEntry {
+                recovery_floors: Vec::new(),
+                last_local_turn: Mutex::default(),
+                local_terminals: Mutex::default(),
                 cancel: AtomicBool::new(false),
                 cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
@@ -1378,6 +1405,9 @@ impl AgentService {
         self.sessions.lock().expect("sessions lock").insert(
             req.session_id.clone(),
             Arc::new(SessionEntry {
+                recovery_floors: Vec::new(),
+                last_local_turn: Mutex::default(),
+                local_terminals: Mutex::default(),
                 cancel: AtomicBool::new(false),
                 cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
@@ -1888,6 +1918,9 @@ impl AgentService {
         self.sessions.lock().expect("sessions lock").insert(
             new_id.clone(),
             Arc::new(SessionEntry {
+                recovery_floors: Vec::new(),
+                last_local_turn: Mutex::default(),
+                local_terminals: Mutex::default(),
                 cancel: AtomicBool::new(false),
                 cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
@@ -2050,9 +2083,19 @@ impl AgentService {
             .and_then(|i| i.model.clone())
             .or_else(|| last_assistant_model(&records));
         let modes = to_session_modes(&agents);
+        let child_histories = children
+            .iter()
+            .filter(|_| self.subagent_supported.load(Ordering::SeqCst));
+        let recovery_floors = std::iter::once((req.session_id.0.as_ref(), records.as_slice()))
+            .chain(child_histories.map(|child| (child.session_id.as_str(), child.records.as_slice())))
+            .filter_map(|(id, records)| Some((id.to_owned(), Arc::new(records.first()?.clone()))))
+            .collect();
         self.sessions.lock().expect("sessions lock").insert(
             req.session_id.clone(),
             Arc::new(SessionEntry {
+                recovery_floors,
+                last_local_turn: Mutex::default(),
+                local_terminals: Mutex::default(),
                 cancel: AtomicBool::new(false),
                 cancel_epoch: AtomicU64::new(0),
                 background_cancel_done: AtomicBool::new(true),
@@ -2655,12 +2698,14 @@ impl AgentService {
             .with_terminal_registry(Arc::clone(&terminal_registry));
         state.open_compaction = Arc::clone(&entry.open_compaction);
         let mut child_states: HashMap<String, updates::MappingState> = HashMap::new();
+        let mut permission_decisions = HashMap::<String, dto::PermissionReply>::new();
         let mut draining = cancelled_during_submit;
         let mut drain_deadline = std::time::Instant::now()
             + self.drain_window.min(std::time::Duration::from_millis(500));
         let parent_sid: &str = req.session_id.0.as_ref();
         let mut parent_finished = false;
         let mut job_poll_deadline: Option<std::time::Instant> = None;
+        let mut waiting_for_recovery = false;
         let mut empty_job_checks = 0u8;
         let mut descendant_sessions = HashSet::new();
         loop {
@@ -2683,7 +2728,7 @@ impl AgentService {
                     Ok(Some(event)) => event,
                     _ => break,
                 }
-            } else if let Some(deadline) = job_poll_deadline {
+            } else if let Some(deadline) = job_poll_deadline.filter(|_| !waiting_for_recovery) {
                 let remaining = deadline
                     .saturating_duration_since(std::time::Instant::now())
                     .max(std::time::Duration::from_millis(1));
@@ -2806,19 +2851,24 @@ impl AgentService {
                 drain_deadline = std::time::Instant::now() + self.drain_window;
             }
             if matches!(event, dto::SessionEvent::StreamDisconnected) {
-                if detached {
-                    break;
-                }
-                entry.reset_cursor_timeline();
-                execution_observed = false;
-                first_delivery = false;
-                own_delivery = false;
-                completed_record = None;
+                waiting_for_recovery = true;
                 if !draining && state.has_open_compaction() {
                     empty_job_checks = 0;
                     job_poll_deadline =
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
                 }
+                continue;
+            }
+            if let dto::SessionEvent::StreamReconnected { complete } = event {
+                if !complete {
+                    entry.reset_cursor_timeline();
+                    if !draining {
+                        return responder.respond_with_internal_error(
+                            "OpenCode reconnected, but missed session updates could not be recovered",
+                        );
+                    }
+                }
+                waiting_for_recovery = false;
                 continue;
             }
             let (event, terminal_record) = match event {
@@ -2958,6 +3008,13 @@ impl AgentService {
                     && !is_relevant_job
             ) {
                 continue;
+            }
+            if let (Some(id), Some(terminal)) = (&event_sid, terminal_record.as_ref()) {
+                entry
+                    .local_terminals
+                    .lock()
+                    .expect("local terminal lock")
+                    .insert(id.clone(), terminal.clone());
             }
 
             if event_sid.as_deref() == Some(parent_sid)
@@ -3136,15 +3193,34 @@ impl AgentService {
                             );
                         }
                     } else {
-                        self.forward_permission(
-                            asked,
-                            child.as_deref(),
-                            &req.session_id,
-                            &mut state,
-                            &entry.cwd,
-                            &cx,
-                        )
-                        .await;
+                        let decision = if let Some(decision) = permission_decisions.get(&asked.id) {
+                            decision.clone()
+                        } else {
+                            let decision = self
+                                .forward_permission(
+                                    asked,
+                                    child.as_deref(),
+                                    &req.session_id,
+                                    &mut state,
+                                    &entry.cwd,
+                                    &cx,
+                                )
+                                .await;
+                            permission_decisions.insert(asked.id.clone(), decision.clone());
+                            decision
+                        };
+                        if let Err(error) = self
+                            .backend
+                            .permission_reply(&asked.sessionID, &asked.id, decision)
+                            .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                session = %asked.sessionID,
+                                request = %asked.id,
+                                "permission reply to opencode failed"
+                            );
+                        }
                     }
                 }
                 continue;
@@ -3721,7 +3797,7 @@ impl AgentService {
         state: &mut updates::MappingState,
         cwd: &str,
         cx: &ConnectionTo<Client>,
-    ) {
+    ) -> dto::PermissionReply {
         let tool_call_id = asked
             .source
             .as_ref()
@@ -3856,18 +3932,7 @@ impl AgentService {
             ?decision,
             "permission decision forwarded to opencode"
         );
-        if let Err(e) = self
-            .backend
-            .permission_reply(&asked.sessionID, &asked.id, decision)
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                session = %asked.sessionID,
-                request = %asked.id,
-                "permission reply to opencode failed"
-            );
-        }
+        decision
     }
 
     /// Release 0.8.5: forward a `form.created` to the ACP client as
@@ -4579,8 +4644,49 @@ impl AgentService {
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         let mut attempt = 0u32;
+        let attached: AttachedSessions = {
+            let agent = Arc::downgrade(&self);
+            Arc::new(move |gap_start| {
+                agent.upgrade().map_or_else(Vec::new, |agent| {
+                    agent
+                        .sessions
+                        .lock()
+                        .expect("sessions lock")
+                        .iter()
+                        .filter(|(_, entry)| {
+                            gap_start.is_none() || !entry.in_turn.load(Ordering::Acquire)
+                        })
+                        .flat_map(|(id, entry)| {
+                            let mut attached = vec![(id.0.to_string(), None)];
+                            attached.extend(entry.recovery_floors.iter().map(|(id, floor)| {
+                                (id.clone(), Some(RecoveryFloor::Loaded(floor.clone())))
+                            }));
+                            if gap_start.is_some_and(|start| {
+                                entry
+                                    .last_local_turn
+                                    .lock()
+                                    .expect("local turn lock")
+                                    .is_some_and(|finished| finished >= start)
+                            }) {
+                                attached.extend(
+                                    entry
+                                        .local_terminals
+                                        .lock()
+                                        .expect("local terminal lock")
+                                        .iter()
+                                        .map(|(id, terminal)| {
+                                            (id.clone(), Some(RecoveryFloor::Terminal(terminal.clone())))
+                                        }),
+                                );
+                            }
+                            attached
+                        })
+                        .collect()
+                })
+            })
+        };
         let mut stream = loop {
-            match self.backend.event_stream_global().await {
+            match self.backend.event_stream_global(attached.clone()).await {
                 Ok(stream) => break stream,
                 Err(e) => {
                     tracing::warn!(
@@ -4603,7 +4709,7 @@ impl AgentService {
                 }
                 event => (event, None),
             };
-            if matches!(event, dto::SessionEvent::StreamDisconnected) {
+            if matches!(event, dto::SessionEvent::StreamReconnected { complete: false }) {
                 for entry in self.sessions.lock().expect("sessions lock").values() {
                     if !entry.in_turn.load(Ordering::Acquire) {
                         entry.reset_cursor_timeline();
@@ -4939,6 +5045,7 @@ impl AgentService {
 
         let state = projectors.entry(session_id.clone()).or_insert_with(|| {
             updates::MappingState::new()
+                .with_replayed_tools(entry.replayed_message(&session_id.0))
                 .with_no_aft(self.no_aft)
                 .with_cwd(entry.cwd.clone())
                 .with_shell_terminal(self.shell_terminal)
@@ -5017,6 +5124,7 @@ impl AgentService {
         }
         let child_state = projectors.entry(child_sid.clone()).or_insert_with(|| {
             updates::MappingState::new()
+                .with_replayed_tools(parent_entry.replayed_message(child_id))
                 .with_no_aft(self.no_aft)
                 .with_cwd(parent_entry.cwd.clone())
                 .with_shell_terminal(self.shell_terminal)
@@ -5113,6 +5221,7 @@ impl AgentService {
     ) -> bool {
         let state = projectors.entry(parent_sid.clone()).or_insert_with(|| {
             updates::MappingState::new()
+                .with_replayed_tools(entry.replayed_message(&parent_sid.0))
                 .with_no_aft(self.no_aft)
                 .with_cwd(entry.cwd.clone())
                 .with_shell_terminal(self.shell_terminal)
@@ -6294,7 +6403,10 @@ mod tests {
             })
         }
 
-        fn event_stream_global(&self) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+        fn event_stream_global(
+            &self,
+            _attached: AttachedSessions,
+        ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
             let tx = self.remote_tx.lock().expect("tx lock").clone();
             Box::pin(async move {
                 let rx = tx.subscribe();
@@ -15845,6 +15957,9 @@ mod tests {
                     inboxID: delivery_id.into(),
                     sessionID: sid.0.to_string(),
                 }));
+                if terminal_id == "msg_own_terminal" {
+                    backend.push(dto::SessionEvent::StreamDisconnected);
+                }
                 backend.push(dto::SessionEvent::TerminalRecord {
                     event: Box::new(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                         sessionID: sid.0.to_string(),

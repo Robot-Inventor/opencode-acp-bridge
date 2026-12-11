@@ -11,7 +11,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::acp::agent::{BoxFuture, EventStream, OpenCodeBackend, SessionList};
+use crate::acp::agent::{AttachedSessions, BoxFuture, EventStream, OpenCodeBackend, SessionList};
 use crate::bridge::args::ConnectMode;
 use crate::bridge::supervisor::Supervisor;
 use crate::dto::{Location, SessionCreateRequest};
@@ -247,21 +247,28 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn event_stream(&self, _session_id: &str) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
-        Box::pin(self.call_once(|client| async move {
-            Ok(crate::opencode::sse::event_stream(client).await?)
+    fn event_stream(&self, session_id: &str) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+        let session_id = session_id.to_owned();
+        Box::pin(self.call_once(move |client| async move {
+            Ok(crate::opencode::sse::event_stream(client, session_id).await?)
         }))
     }
 
-    fn event_stream_global(&self) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+    fn event_stream_global(
+        &self,
+        attached: AttachedSessions,
+    ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
         let conn = Arc::clone(&self.conn);
         Box::pin(async move {
             let client = conn
                 .client()
                 .ok_or_else(|| anyhow::anyhow!("OpenCode is not initialized"))?;
-            Ok(crate::opencode::sse::event_stream_with(client, move || {
-                conn.client().expect("OpenCode connection was initialized")
-            })
+            Ok(crate::opencode::sse::event_stream_with(
+                client,
+                attached,
+                move || conn.client().expect("OpenCode connection was initialized"),
+                false,
+            )
             .await?)
         })
     }

@@ -133,6 +133,32 @@ impl MappingState {
         Self::default()
     }
 
+    pub(super) fn with_replayed_tools(mut self, record: Option<&dto::MessageRecord>) -> Self {
+        for part in record
+            .and_then(|record| record.content.as_deref())
+            .into_iter()
+            .flatten()
+        {
+            if let dto::Part::Tool {
+                id, name, state, ..
+            } = part
+            {
+                self.introduced_tools.insert(id.clone());
+                self.tool_titles.insert(id.clone(), name.clone());
+                if let Some(input) = state.input() {
+                    self.tool_inputs.insert(id.clone(), input.clone());
+                }
+                if matches!(
+                    state,
+                    dto::ToolState::Streaming { .. } | dto::ToolState::Running { .. }
+                ) {
+                    self.open_tools.insert(id.clone());
+                }
+            }
+        }
+        self
+    }
+
     pub fn with_no_aft(mut self, no_aft: bool) -> Self {
         self.no_aft = no_aft;
         self
@@ -1690,7 +1716,9 @@ pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
 
 pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
     match event {
-        dto::SessionEvent::StreamDisconnected | dto::SessionEvent::TerminalRecord { .. } => None,
+        dto::SessionEvent::StreamDisconnected
+        | dto::SessionEvent::StreamReconnected { .. }
+        | dto::SessionEvent::TerminalRecord { .. } => None,
         dto::SessionEvent::ExecutionStarted(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionSucceeded(r) => Some(&r.sessionID),
         dto::SessionEvent::ExecutionInterrupted(r) => Some(&r.sessionID),

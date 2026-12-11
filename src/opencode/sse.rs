@@ -1,11 +1,15 @@
 #![allow(dead_code)]
 
+mod recovery;
+
 use crate::dto::{self, EventEnvelope, SessionEvent, decode_event};
 use crate::opencode::api::{ApiError, OpencodeClient};
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::stream::{self, Stream, StreamExt};
+use std::collections::VecDeque;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -47,9 +51,9 @@ pub fn decode_frame(payload: &str) -> Option<SessionEvent> {
         .and_then(decode_envelope)
 }
 
-fn decode_frame_traced(payload: &str) -> Option<SessionEvent> {
+fn decode_frame_traced(payload: &str) -> Option<EventEnvelope> {
     match serde_json::from_str::<EventEnvelope>(payload) {
-        Ok(envelope) => decode_envelope(envelope),
+        Ok(envelope) => Some(envelope),
         Err(e) => {
             warn!(error = %e, "malformed event frame");
             None
@@ -123,71 +127,122 @@ enum State {
 /// makes "subscribe, then POST" a real ordering guarantee.
 pub async fn event_stream(
     client: OpencodeClient,
+    session_id: String,
 ) -> Result<Pin<Box<dyn Stream<Item = SessionEvent> + Send>>, ApiError> {
-    event_stream_with(client.clone(), move || client.clone()).await
+    event_stream_with(
+        client.clone(),
+        Arc::new(move |_| vec![(session_id.clone(), None)]),
+        move || client.clone(),
+        true,
+    )
+    .await
 }
 
 pub(crate) async fn event_stream_with(
     client: OpencodeClient,
+    attached: crate::acp::agent::AttachedSessions,
     current_client: impl Fn() -> OpencodeClient + Send + 'static,
+    recover_permissions: bool,
 ) -> Result<Pin<Box<dyn Stream<Item = SessionEvent> + Send>>, ApiError> {
     let inner = open_event_stream(&client).await?;
+    let connected_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|age| u64::try_from(age.as_millis()).ok());
     info!("connected to opencode event stream");
     Ok(Box::pin(
-        stream::unfold(State::Streaming { inner }, move |state| {
-            let client = current_client();
-            async move {
-                let (next_state, item) = match state {
-                    State::Connect { attempt } => {
-                        if attempt > 0 {
-                            let delay = backoff(attempt);
-                            warn!(
-                                attempt,
-                                delay_ms = delay.as_millis(),
-                                "event stream reconnect"
-                            );
-                            sleep(delay).await;
-                        }
-                        match open_event_stream(&client).await {
-                            Ok(inner) => {
-                                info!("connected to opencode event stream");
-                                (State::Streaming { inner }, None)
+        stream::unfold(
+            (
+                State::Streaming { inner },
+                recovery::Recovery::new(connected_at, recover_permissions),
+                VecDeque::new(),
+                Instant::now(),
+                None,
+            ),
+            move |(state, mut recovery, mut pending, mut last_frame_at, mut gap_start)| {
+                let attached = Arc::clone(&attached);
+                let client = current_client();
+                async move {
+                    if let Some(event) = pending.pop_front() {
+                        let event = recovery.verify_permission(&client, event).await;
+                        return Some((event, (state, recovery, pending, last_frame_at, gap_start)));
+                    }
+                    let (next_state, item) = match state {
+                        State::Connect { attempt } => {
+                            if attempt > 0 {
+                                let delay = backoff(attempt);
+                                warn!(
+                                    attempt,
+                                    delay_ms = delay.as_millis(),
+                                    "event stream reconnect"
+                                );
+                                sleep(delay).await;
                             }
-                            Err(e) => {
-                                warn!(attempt, error = %e, "event stream connect failed");
+                            match open_event_stream(&client).await {
+                                Ok(inner) => {
+                                    info!("connected to opencode event stream");
+                                    gap_start = Some(last_frame_at);
+                                    pending.extend(
+                                        recovery.catch_up(&client, attached(gap_start)).await,
+                                    );
+                                    let complete = recovery.is_complete();
+                                    let marker = SessionEvent::StreamReconnected { complete };
+                                    if complete {
+                                        pending.push_back(marker);
+                                    } else {
+                                        pending.push_front(marker);
+                                    }
+                                    (State::Streaming { inner }, None)
+                                }
+                                Err(e) => {
+                                    warn!(attempt, error = %e, "event stream connect failed");
+                                    (
+                                        State::Connect {
+                                            attempt: attempt + 1,
+                                        },
+                                        None,
+                                    )
+                                }
+                            }
+                        }
+                        State::Streaming { mut inner } => match inner.next().await {
+                            Some(Ok(frame)) => {
+                                last_frame_at = Instant::now();
+                                let mut sessions = attached(None);
+                                if gap_start.is_some() {
+                                    sessions.extend(attached(gap_start));
+                                }
+                                let item = match decode_frame_traced(&frame.data)
+                                    .and_then(|envelope| recovery.live(envelope, &sessions))
+                                {
+                                    Some(event) => recovery.verify_permission(&client, event).await,
+                                    None => None,
+                                };
+                                (State::Streaming { inner }, item)
+                            }
+                            Some(Err(e)) => {
+                                warn!(error = %e, "event stream error, reconnecting");
                                 (
-                                    State::Connect {
-                                        attempt: attempt + 1,
-                                    },
-                                    None,
+                                    State::Connect { attempt: 1 },
+                                    Some(SessionEvent::StreamDisconnected),
                                 )
                             }
-                        }
-                    }
-                    State::Streaming { mut inner } => match inner.next().await {
-                        Some(Ok(frame)) => {
-                            let item = decode_frame_traced(&frame.data);
-                            (State::Streaming { inner }, item)
-                        }
-                        Some(Err(e)) => {
-                            warn!(error = %e, "event stream error, reconnecting");
-                            (
-                                State::Connect { attempt: 1 },
-                                Some(SessionEvent::StreamDisconnected),
-                            )
-                        }
-                        None => {
-                            warn!("event stream closed, reconnecting");
-                            (
-                                State::Connect { attempt: 1 },
-                                Some(SessionEvent::StreamDisconnected),
-                            )
-                        }
-                    },
-                };
-                Some((item, next_state))
-            }
-        })
+                            None => {
+                                warn!("event stream closed, reconnecting");
+                                (
+                                    State::Connect { attempt: 1 },
+                                    Some(SessionEvent::StreamDisconnected),
+                                )
+                            }
+                        },
+                    };
+                    Some((
+                        item,
+                        (next_state, recovery, pending, last_frame_at, gap_start),
+                    ))
+                }
+            },
+        )
         .filter_map(|item| async move { item }),
     ))
 }
@@ -200,6 +255,7 @@ mod tests {
     fn event_kind(ev: &SessionEvent) -> &'static str {
         match ev {
             StreamDisconnected => "stream.disconnected",
+            StreamReconnected { .. } => "stream.reconnected",
             TerminalRecord { event, .. } => event_kind(event),
             ExecutionStarted(_) => "session.execution.started",
             ExecutionSucceeded(_) => "session.execution.succeeded",
@@ -253,6 +309,160 @@ mod tests {
                 line.strip_prefix("data: ").and_then(decode_frame)
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn reconnect_fills_missing_output_before_resuming_live_events() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let before = concat!(
+                "data: {\"type\":\"session.text.delta\",\"created\":10,\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_reply\",\"delta\":\"from \"}}\n\n",
+                "data: {\"type\":\"session.tool.input.started\",\"created\":11,\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_reply\",\"id\":\"call_test\",\"name\":\"task\"}}\n\n",
+            );
+            let after = concat!(
+                "data: {\"type\":\"session.execution.started\",\"created\":19,\"data\":{\"sessionID\":\"ses_test\"}}\n\n",
+                "data: {\"type\":\"session.text.delta\",\"created\":20,\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_reply\",\"delta\":\"world\"}}\n\n",
+                "data: {\"type\":\"session.tool.success\",\"created\":21,\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_reply\",\"id\":\"call_test\"}}\n\n",
+                "data: {\"type\":\"session.execution.succeeded\",\"id\":\"evt_idle\",\"created\":22,\"data\":{\"sessionID\":\"ses_test\"}}\n\n",
+                "data: {\"type\":\"session.execution.started\",\"id\":\"evt_next\",\"created\":22,\"data\":{\"sessionID\":\"ses_test\"}}\n\n",
+                "data: {\"type\":\"permission.asked\",\"created\":23,\"data\":{\"id\":\"per_pending\",\"sessionID\":\"ses_test\",\"action\":\"read\",\"resources\":[\"file.txt\"]}}\n\n",
+                "data: {\"type\":\"permission.asked\",\"created\":23,\"data\":{\"id\":\"per_answered\",\"sessionID\":\"ses_test\",\"action\":\"read\",\"resources\":[\"other.txt\"]}}\n\n",
+                "data: {\"type\":\"permission.replied\",\"created\":23,\"data\":{\"requestID\":\"per_answered\",\"sessionID\":\"ses_test\",\"reply\":\"once\"}}\n\n",
+                "data: {\"type\":\"session.renamed\",\"created\":23,\"data\":{\"sessionID\":\"ses_test\",\"title\":\"Live\"}}\n\n",
+            );
+            let history = r#"{"data":[
+                {"type":"idle","id":"msg_idle","time":{"created":22},"outcome":"succeeded"},
+                {"type":"assistant","id":"msg_reply","time":{"created":9,"completed":21},"finish":"stop","content":[
+                    {"type":"text","text":"Hello from world"},
+                    {"type":"tool","id":"call_test","name":"task","time":{"created":11,"ran":12,"completed":21},"state":{"status":"completed","input":{}}}
+                ]},
+                {"type":"assistant","id":"msg_old","time":{"created":1,"completed":2},"content":[{"type":"text","text":"old output"}]}
+            ]}"#;
+
+            let child_history = r#"{"data":[
+                {"type":"idle","id":"msg_child_idle","time":{"created":21},"outcome":"succeeded"},
+                {"type":"assistant","id":"msg_child_reply","time":{"created":16,"completed":16},"finish":"stop","content":[{"type":"text","text":"Child output"}]},
+                {"type":"user","id":"msg_child_input","time":{"created":12},"text":"Run child"}
+            ]}"#;
+            let mut history_retry = false;
+            for exchange in 0..11 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let (status, content_type, body) = match path.as_str() {
+                    "/api/event" => (
+                        "200 OK",
+                        "text/event-stream",
+                        if exchange == 0 { before } else { after },
+                    ),
+                    "/api/session/ses_test/message" if !history_retry => {
+                        history_retry = true;
+                        ("503 Unavailable", "text/plain", "")
+                    }
+                    path => (
+                        "200 OK",
+                        "application/json",
+                        match path {
+                            "/api/session?parentID=ses_test" => {
+                                r#"{"data":[{"id":"ses_child","parentID":"ses_test","time":{"created":12,"updated":21}}]}"#
+                            }
+                            "/api/session?parentID=ses_child"
+                            | "/api/session/ses_child/permission" => r#"{"data":[]}"#,
+                            "/api/session/ses_test/message" => history,
+                            "/api/session/ses_child/message" => child_history,
+                            "/api/session/ses_test/permission" => {
+                                r#"{"data":[{"id":"per_pending","sessionID":"ses_test","action":"read","resources":["file.txt"]}]}"#
+                            }
+                            _ => panic!("unexpected request: {path}"),
+                        },
+                    ),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = OpencodeClient::new(&url, "").unwrap();
+        let floor: Arc<dto::MessageRecord> = Arc::new(serde_json::from_value(serde_json::json!({
+            "type": "assistant",
+            "id": "msg_reply",
+            "content": [
+                {"type":"text", "text":"Hello "},
+                {"type":"tool", "id":"call_test", "name":"task", "state":{"status":"streaming", "input":""}}
+            ],
+        })).unwrap());
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = event_stream_with(
+                client.clone(),
+                Arc::new(move |_| {
+                    vec![(
+                        "ses_test".into(),
+                        Some(crate::acp::agent::RecoveryFloor::Loaded(floor.clone())),
+                    )]
+                }),
+                move || client.clone(),
+                true,
+            )
+            .await
+            .unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(match event {
+                    TextDelta(delta) => delta.delta,
+                    TerminalRecord { event, .. } => event_kind(&event).to_owned(),
+                    event => event_kind(&event).to_owned(),
+                });
+                if events
+                    .last()
+                    .is_some_and(|event| event == "session.renamed")
+                {
+                    break;
+                }
+            }
+            events
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                "from ",
+                "session.tool.input.started",
+                "stream.disconnected",
+                "world",
+                "session.tool.called",
+                "session.created",
+                "session.inbox.enqueued",
+                "session.execution.started",
+                "session.inbox.delivered",
+                "Child output",
+                "session.execution.succeeded",
+                "session.tool.success",
+                "session.execution.succeeded",
+                "permission.asked",
+                "stream.reconnected",
+                "session.execution.started",
+                "permission.replied",
+                "session.renamed",
+            ]
+        );
+        server.await.unwrap();
     }
 
     #[test]

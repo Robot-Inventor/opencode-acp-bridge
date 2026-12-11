@@ -507,7 +507,7 @@ impl OpencodeClient {
         }
     }
 
-    async fn message_page(
+    pub(super) async fn message_page(
         &self,
         session_id: &str,
         cursor: Option<&str>,
