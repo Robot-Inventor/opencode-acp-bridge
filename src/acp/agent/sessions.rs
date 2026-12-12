@@ -133,6 +133,10 @@ impl AgentService {
         let agents = self.fetch_agents(&cwd).await;
         let session_info = match self.backend.get_session(&req.session_id.0).await {
             Ok(info) => Some(info),
+            Err(e) if is_not_found(&e) => {
+                return responder
+                    .respond_with_error(acp::Error::session_not_found(req.session_id).into());
+            }
             Err(e) => {
                 tracing::warn!(error = %e, session = %req.session_id, "resume: get_session failed (agent/model fall back to messages/catalog)");
                 None

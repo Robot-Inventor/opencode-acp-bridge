@@ -6076,6 +6076,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_unknown_session_reports_not_found() {
+        let backend = MockBackend::new();
+        backend.state().session_not_found = true;
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let err = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_gone", fixture_cwd()),
+            )
+            .await
+            .expect_err("backend 404 must surface as session_not_found");
+            assert_eq!(
+                err.code,
+                agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+            );
+            let err = request(&cx, text_prompt("ses_gone".into(), "hi"))
+                .await
+                .expect_err("session confirmed gone must be unregistered");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn delete_calls_backend_and_unregisters() {
         let backend = MockBackend::new();
         run_client(&backend, move |_backend, _collected, cx| async move {
