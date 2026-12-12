@@ -1,9 +1,4 @@
-//! Concurrency note: the prompt turn is **spawned** (`ConnectionTo::spawn`)
-//! rather than awaited inline, so the dispatch loop stays free to process
-//! `session/cancel` while a turn streams. Cancel sets a per-session flag the
-//! turn loop polls between events; the loop then calls
-//! [`OpenCodeBackend::interrupt`] and answers `StopReason::Cancelled`
-//! (ACP v1 requirement for `session/cancel`).
+//! Spawn prompt turns so the dispatch loop remains available for cancellation.
 
 mod background;
 mod configuration;
@@ -145,18 +140,7 @@ pub type SessionList = (Vec<dto::SessionInfo>, Option<String>);
 pub trait OpenCodeBackend: Send + Sync + 'static {
     fn create_session(&self, cwd: &str) -> BoxFuture<'_, Result<String, anyhow::Error>>;
 
-    /// Enqueue a prompt (turn start). `files` are the official `files[]`
-    /// entries (`{type:"file", url, filename, mime}`) derived from the ACP
-    /// prompt's Image/ResourceLink/Resource blocks — `file://` urls are
-    /// resolved by the opencode server (co-located with the client). `skills`
-    /// (Release 0.9.0) are the skill ids from a skill slash route — attached
-    /// as the wire `skills[]` entries (`{id}`), the server's structured
-    /// skill-load path (it does NOT parse text for skill mentions). Returns
-    /// once enqueued — the turn itself plays out on the event stream. The
-    /// Ok value (Release 0.5.0) is the enqueued user message's inbox id,
-    /// when the backend can report it: the background listener matches
-    /// `session.inbox.enqueued` against it so the LOCAL user message never
-    /// projects as a remote `user_message_chunk`.
+    /// Returns the inbox id used to suppress echoes of the local prompt.
     fn prompt(
         &self,
         session_id: &str,
@@ -1029,10 +1013,6 @@ impl AgentService {
                 if let Err(e) = svc.spawn_background_listener(cx.clone()) {
                     tracing::error!(error = %e, "background listener spawn failed");
                 }
-                // NOTE: `drain_outgoing` is private to the crate —
-                // connect_to's default main_fn runs it; here we only
-                // wait for the close. The listener task is dropped
-                // with the connection either way.
                 cx.incoming_closed().await;
                 Ok(())
             }
@@ -1046,12 +1026,6 @@ impl AgentService {
         responder: Responder<acp::InitializeResponse>,
     ) -> Result<(), AcpError> {
         let caps = acp::AgentCapabilities::new()
-            // Release 0.8.7: mirror the official 2.0.22 adapter's
-            // `promptCapabilities: {embeddedContext: true, image: true}`.
-            // Without `embeddedContext` Zed downgrades every @-mention to a
-            // content-less `resource_link`, so the line/range it encodes in the
-            // URI fragment is lost when opencode reads the file server-side;
-            // without `image` Zed never sends image blocks at all.
             .prompt_capabilities(
                 acp::PromptCapabilities::new()
                     .embedded_context(true)
@@ -1067,34 +1041,19 @@ impl AgentService {
                     .close(acp::SessionCloseCapabilities::new())
                     .fork(acp::SessionForkCapabilities::new()),
             );
-        // Release 0.3.0: the config-options capability gate. Zed declares
-        // `clientCapabilities.session.configOptions` → it renders the model
-        // picker ONLY via configOptions (mutually exclusive with the modes
-        // dropdown); other clients keep receiving `modes`. Storing the flag
-        // per connection is exact because the service serves exactly one ACP
-        // connection.
-        let config_options_supported = req
-            .client_capabilities
-            .session
-            .as_ref()
-            .and_then(|s| s.config_options.as_ref())
-            .is_some();
+        let session = req.client_capabilities.session.as_ref();
+        let config_options_supported = session.is_some_and(|s| s.config_options.is_some());
         self.config_options_supported
             .store(config_options_supported, Ordering::SeqCst);
         self.cursors_supported.store(
-            req.client_capabilities
-                .session
-                .as_ref()
-                .is_some_and(|session| session.cursors.is_some()),
+            session.is_some_and(|s| s.cursors.is_some()),
             Ordering::SeqCst,
         );
         tracing::debug!(config_options_supported, "initialize: client capabilities");
         let form_elicitation_supported = req
             .client_capabilities
             .elicitation
-            .as_ref()
-            .and_then(|e| e.form.as_ref())
-            .is_some();
+            .is_some_and(|e| e.form.is_some());
         self.form_elicitation_supported
             .store(form_elicitation_supported, Ordering::SeqCst);
         tracing::debug!(
@@ -1105,12 +1064,7 @@ impl AgentService {
         self.subagent_supported
             .store(subagent_supported, Ordering::SeqCst);
         tracing::debug!(subagent_supported, "initialize: subagents capability");
-        let compaction_supported = req
-            .client_capabilities
-            .session
-            .as_ref()
-            .and_then(|s| s.compaction.as_ref())
-            .is_some();
+        let compaction_supported = session.is_some_and(|s| s.compaction.is_some());
         self.compaction_supported
             .store(compaction_supported, Ordering::SeqCst);
         tracing::debug!(compaction_supported, "initialize: compaction capability");
@@ -1180,11 +1134,7 @@ impl AgentService {
                 notify(cx, parent_sid, decl)?;
             }
         }
-        // Release 0.9.0: announce the CHILD SESSION itself on the parent
-        // stream before the task-card meta and before any child traffic.
-        // Zed creates its subagent thread from this update; the legacy card
-        // meta alone renders a card with no thread behind it, so the card
-        // cannot be opened.
+        // Zed needs the child announcement before the task card to open the thread.
         let mut fields = acp::ToolCallUpdateFields::new();
         if self.subagent_supported.load(Ordering::SeqCst) {
             fields.content = Some(vec![updates::subagent_reference(child_id)]);
@@ -1376,18 +1326,7 @@ impl AgentService {
     /// target, `source.id` is the tool-call id, `action` is the permission
     /// kind (`"shell"`), `resources` are human-readable descriptions.
     ///
-    /// Outcome routing per the official adapter (`packages/cli/src/acp/
-    /// permission.ts`): `once` → allow_once "Allow once", `always` →
-    /// allow_always "Always allow", `reject` → reject_once "Reject"; any
-    /// other outcome (dismissed, cancelled, transport error) rejects — the
-    /// "race cancel → reject" rule, and the server reply is uninterruptible.
-    ///
-    /// Release 0.6.0 (native subagents): `child` is `Some` for asks raised
-    /// inside a child session — the client request is addressed to the
-    /// CHILD session (Zed loaded it via the subagent card; ids/titles stay
-    /// plain — no namespace) and the backend reply goes to the ask's OWN
-    /// (child) sessionID (wire-verified: child asks carry the child
-    /// sessionID).
+    /// Reply using the originating session, including for child permissions.
     async fn forward_permission(
         self: &Arc<Self>,
         asked: &dto::PermissionAsked,
@@ -1413,13 +1352,6 @@ impl AgentService {
         if let Some(serde_json::Value::Object(cached_obj)) = state.tool_input(&tool_call_id) {
             input.extend(cached_obj.clone());
         }
-        // Release 0.8.5: diff previews from the ask's `metadata.files`
-        // (FileDiff[], same shape as tool-success metadata — the server
-        // reports edit single-match/replaceAll and write/patch there). The
-        // existing diff chain runs on a constructed ToolMetadata; NO disk
-        // reads (oldText comes from the wire patches). edit multi-match
-        // asks carry no metadata.files — no preview there, no invented
-        // transform (reported as an open item).
         let previews: Vec<acp::ToolCallContent> = asked
             .metadata
             .as_ref()
@@ -1529,19 +1461,6 @@ impl AgentService {
         decision
     }
 
-    /// Release 0.8.5: forward a `form.created` to the ACP client as
-    /// `elicitation/create` (form mode) and settle the form server-side from
-    /// the client's answer — mirrors the official `ACPElicitation.reply` +
-    /// `ask` pair.
-    ///
-    /// `toolCallId` mirrors the official `toolCallSent` gate: it rides only
-    /// when the asking tool call has already been projected to the client as
-    /// a `session/update` tool call (tracked in the mapping state) — a call
-    /// id the client has never seen is worse than none. Child-session forms
-    /// never reach here (the turn loop cancels them): native child ids are
-    /// plain, so the official child-namespaced toolCallId would match
-    /// nothing on the wire, and the child-title message prefix is card
-    /// display cargo — an honest cancel is the anti-hang behavior.
     async fn forward_form(
         self: &Arc<Self>,
         created: &dto::FormCreated,
@@ -1779,12 +1698,7 @@ impl AgentService {
         let commands = self.backend.list_commands(&entry.cwd).await;
         let skills = self.backend.list_skills(&entry.cwd).await;
         let argument_commands = self.backend.argument_commands(&entry.cwd).await;
-        // Per-endpoint degrade (LOAD-BEARING): a server without the skill
-        // endpoint (or a one-off skills fetch failure) must still push its
-        // commands, so a partial failure proceeds with an empty half. The
-        // trade-off: a transient failure of ONE endpoint briefly shrinks the
-        // advertised menu until the next successful reload (typed commands
-        // keep working; watch events and lifecycle pushes self-heal).
+        // A missing skills endpoint must not hide the commands.
         let Some((commands, skills)) = (match (commands, skills) {
             (Some(c), Some(s)) => Some((c, s)),
             (Some(c), None) => Some((c, Vec::new())),
@@ -2050,32 +1964,12 @@ fn publish_child_updates(
 }
 
 fn detect_slash_command(text: &str) -> Option<(String, String)> {
-    let value = text.trim();
-    if !value.starts_with('/') {
-        return None;
-    }
-    let mut tokens = value[1..].split_whitespace();
+    let mut tokens = text.trim().strip_prefix('/')?.split_whitespace();
     let name = tokens.next()?;
     Some((name.to_string(), tokens.collect::<Vec<_>>().join(" ")))
 }
 
-/// Release 0.9.0: the advertised command list — opencode commands first
-/// (wire order; a user command NAMED `compact` is dropped so the builtin's
-/// description wins — official `catalog.ts` filter parity), then the
-/// `/compact` builtin ("Compact the session", official `builtinCommands`),
-/// then skills whose id does not collide. Official-adapter parity
-/// (`catalog.ts`): a skill id matching the builtin or a listed command is
-/// DROPPED, not renamed (`!builtinCommands.has(id) &&
-/// !commandNames.has(id)`); skills advertise bare (the id as the command
-/// name). Descriptions: commands default to "" (ACP requires one); skills
-/// fall back to the display name (the wire `Skill.Info.name`), then the id —
-/// a deliberate superset of the official `?? ""` (settled requirement: the
-/// display name is more informative in the editor). A command advertises an
-/// unstructured input hint when its template expands `$ARGUMENTS`/positional
-/// placeholders (config scan via `argument_commands`). Bundled plugin
-/// commands fall back to `ARGUMENT_BUILTINS` because their templates are not
-/// exposed over the API (v2.5.1: `init`/`review`/`automation` expand
-/// `$ARGUMENTS`; `goal` fails without its control argument).
+/// Built-in compact takes precedence over commands, and commands over skills.
 fn build_available_commands(
     commands: &[serde_json::Value],
     skills: &[serde_json::Value],
@@ -2084,7 +1978,7 @@ fn build_available_commands(
     const ARGUMENT_BUILTINS: [&str; 4] = ["automation", "goal", "init", "review"];
 
     let mut available: Vec<acp::AvailableCommand> = Vec::new();
-    let mut command_names: HashSet<&str> = HashSet::new();
+    let mut command_names = HashSet::from(["compact"]);
     for c in commands {
         let Some(name) = c.get("name").and_then(serde_json::Value::as_str) else {
             continue;
@@ -2093,11 +1987,7 @@ fn build_available_commands(
         if name == "compact" {
             continue;
         }
-        let description = c
-            .get("description")
-            .and_then(|d| d.as_str())
-            .unwrap_or("")
-            .to_string();
+        let description = c["description"].as_str().unwrap_or_default();
         let takes_arguments = argument_commands
             .get(name)
             .copied()
@@ -2110,24 +2000,19 @@ fn build_available_commands(
         }
         available.push(command);
     }
-    available.push(acp::AvailableCommand::new(
-        "compact".to_string(),
-        "Compact the session".to_string(),
-    ));
+    available.push(acp::AvailableCommand::new("compact", "Compact the session"));
     for skill in skills {
         let Some(id) = skill.get("id").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if id == "compact" || command_names.contains(id) {
+        if command_names.contains(id) {
             continue;
         }
-        let description = skill
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| skill.get("name").and_then(serde_json::Value::as_str))
-            .unwrap_or(id)
-            .to_string();
-        available.push(acp::AvailableCommand::new(id.to_string(), description));
+        let description = skill["description"]
+            .as_str()
+            .or_else(|| skill["name"].as_str())
+            .unwrap_or(id);
+        available.push(acp::AvailableCommand::new(id, description));
     }
     available
 }
@@ -2229,13 +2114,13 @@ fn path_and_line(uri: &str) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
         CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
         InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
         SessionConfigOptionsCapabilities, SessionNotification, TextContent,
     };
     use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
     use tokio::sync::{broadcast, oneshot};
 
     fn test_cwd() -> String {
@@ -2267,9 +2152,9 @@ mod tests {
     type ShellPages = HashMap<String, Vec<(String, u64, u64)>>;
 
     struct MockBackend {
-        events_tx: Mutex<broadcast::Sender<dto::SessionEvent>>,
+        events_tx: broadcast::Sender<dto::SessionEvent>,
         pending: Mutex<Vec<dto::SessionEvent>>,
-        remote_tx: Mutex<broadcast::Sender<dto::SessionEvent>>,
+        remote_tx: broadcast::Sender<dto::SessionEvent>,
         messages_out: Mutex<Option<Vec<dto::MessageRecord>>>,
         messages_called: AtomicBool,
         interrupted: AtomicBool,
@@ -2326,13 +2211,37 @@ mod tests {
         cancelled_jobs: Mutex<Vec<String>>,
     }
 
+    fn live_events(rx: broadcast::Receiver<dto::SessionEvent>) -> EventStream {
+        Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => return Some((event, rx)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }))
+    }
+
     impl MockBackend {
+        fn with_catalog() -> Arc<Self> {
+            let backend = Self::new();
+            backend.set_agents(vec![
+                wire_agent("orchestrator", "primary", false, None),
+                wire_agent("build", "primary", false, None),
+            ]);
+            backend.set_models(catalog_models());
+            backend
+        }
+
+        fn service(self: &Arc<Self>) -> Arc<AgentService> {
+            Arc::new(AgentService::new(self.clone()))
+        }
+
         fn new() -> Arc<Self> {
-            let (tx, _rx) = broadcast::channel(1024);
-            let (remote_tx, _remote_rx) = broadcast::channel(1024);
             Arc::new(Self {
-                events_tx: Mutex::new(tx),
-                remote_tx: Mutex::new(remote_tx),
+                events_tx: broadcast::channel(1024).0,
+                remote_tx: broadcast::channel(1024).0,
                 pending: Mutex::new(Vec::new()),
                 messages_out: Mutex::new(None),
                 messages_called: AtomicBool::new(false),
@@ -2407,11 +2316,11 @@ mod tests {
                 .lock()
                 .expect("pending lock")
                 .push(event.clone());
-            let _ = self.events_tx.lock().expect("tx lock").send(event);
+            let _ = self.events_tx.send(event);
         }
 
         fn remote_push(&self, event: dto::SessionEvent) {
-            let _ = self.remote_tx.lock().expect("tx lock").send(event);
+            let _ = self.remote_tx.send(event);
         }
 
         fn remote_deliver(&self, session_id: &str, inbox_id: &str) {
@@ -2422,7 +2331,7 @@ mod tests {
         }
 
         fn remote_subscription_count(&self) -> usize {
-            self.remote_tx.lock().expect("tx lock").receiver_count()
+            self.remote_tx.receiver_count()
         }
 
         fn set_messages(&self, records: Vec<dto::MessageRecord>) {
@@ -2760,7 +2669,7 @@ mod tests {
                 sessionID: session_id.into(),
                 inboxID: inbox_id.into(),
             });
-            let _ = self.events_tx.lock().expect("tx lock").send(event);
+            let _ = self.events_tx.send(event);
             Box::pin(async { Ok(()) })
         }
 
@@ -2877,20 +2786,9 @@ mod tests {
             _session_id: &str,
         ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
             let ledger = std::mem::take(&mut *self.pending.lock().expect("pending lock"));
-            let tx = self.events_tx.lock().expect("tx lock").clone();
             Box::pin(async move {
-                let rx = tx.subscribe();
-                let live = futures_util::stream::unfold(rx, |mut rx| async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(event) => return Some((event, rx)),
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => return None,
-                        }
-                    }
-                });
-                let stream: EventStream = Box::pin(futures_util::stream::iter(ledger).chain(live));
-                Ok(stream)
+                let live = live_events(self.events_tx.subscribe());
+                Ok(Box::pin(futures_util::stream::iter(ledger).chain(live)) as EventStream)
             })
         }
 
@@ -2898,21 +2796,7 @@ mod tests {
             &self,
             _attached: AttachedSessions,
         ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
-            let tx = self.remote_tx.lock().expect("tx lock").clone();
-            Box::pin(async move {
-                let rx = tx.subscribe();
-                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(event) => return Some((event, rx)),
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => return None,
-                        }
-                    }
-                });
-                let stream: EventStream = Box::pin(stream);
-                Ok(stream)
-            })
+            Box::pin(async move { Ok(live_events(self.remote_tx.subscribe())) })
         }
 
         fn permission_reply(
@@ -2991,7 +2875,7 @@ mod tests {
             let gate = self.commands_gate.lock().expect("gate lock").take();
             Box::pin(async move {
                 if let Some(rx) = gate {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
                 }
                 commands
             })
@@ -3173,14 +3057,8 @@ mod tests {
     #[tokio::test]
     async fn protocol_turn_round_trip() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc, backend, async move |backend, _, cx| {
-            let init = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
+        let collected = run_client(&backend, async move |backend, _, cx| {
+            let init = initialize(&cx).await?;
             assert!(init.agent_capabilities.load_session);
             assert!(init.agent_capabilities.prompt_capabilities.embedded_context);
             assert!(init.agent_capabilities.prompt_capabilities.image);
@@ -3189,10 +3067,7 @@ mod tests {
                 Some("opencode-acp-bridge")
             );
 
-            let ns = cx
-                .send_request(NewSessionRequest::new(fixture_cwd()))
-                .block_task()
-                .await?;
+            let ns = request(&cx, NewSessionRequest::new(fixture_cwd())).await?;
             let sid = ns.session_id.clone();
             assert_eq!(sid.0.as_ref(), "ses_mock_1");
 
@@ -3210,23 +3085,14 @@ mod tests {
                 },
                 delta: "hello from the bridge".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: SID.into(),
-            }));
+            push_turn_end(&backend, SID);
 
-            let prompt_req = cx
-                .send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new("write a file"))],
-                ))
-                .block_task()
-                .await?;
+            let prompt_req = request(&cx, text_prompt(sid.clone(), "write a file")).await?;
 
             assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let chunks: Vec<&str> = notifications
@@ -3253,45 +3119,24 @@ mod tests {
     async fn turn_waits_for_descendant_jobs_across_resume_cycles() {
         let backend = MockBackend::new();
         backend.set_running_jobs(vec![job("ses_mock_1", "job_review", "running")]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend.clone(), async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            push_turn_end(&backend, "ses_mock_1");
 
-            let pending = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("review this"))],
-            ));
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                let _ = tx.send(pending.block_task().await);
-            });
+            let pending = cx.send_request(text_prompt(sid.clone(), "review this"));
+            let mut response = tokio::spawn(pending.block_task());
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(!backend.recorded_job_list_calls().is_empty());
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                tokio::time::timeout(Duration::from_millis(100), &mut response)
                     .await
                     .is_err(),
                 "the prompt must stay open while a descendant job runs"
@@ -3304,62 +3149,38 @@ mod tests {
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            push_turn_end(&backend, "ses_mock_1");
 
-            let response = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            let response = tokio::time::timeout(Duration::from_secs(3), &mut response)
                 .await
                 .expect("the resumed turn did not finish")
-                .expect("prompt result channel closed")
+                .expect("prompt task panicked")
                 .expect("prompt failed");
             assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
             assert!(backend.recorded_job_list_calls().len() >= 2);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn completed_job_finishes_idle_turn_without_parent_resume() {
         let backend = MockBackend::new();
         backend.set_running_jobs(vec![job("ses_mock_1", "job_review", "running")]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend.clone(), async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            push_turn_end(&backend, "ses_mock_1");
 
-            let pending = cx.send_request(PromptRequest::new(
-                sid,
-                vec![ContentBlock::Text(TextContent::new("review this"))],
-            ));
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                let _ = tx.send(pending.block_task().await);
-            });
+            let pending = cx.send_request(text_prompt(sid, "review this"));
+            let mut response = tokio::spawn(pending.block_task());
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(!backend.recorded_job_list_calls().is_empty());
 
@@ -3376,16 +3197,15 @@ mod tests {
                 delta: "tail".into(),
             }));
 
-            let response = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            let response = tokio::time::timeout(Duration::from_secs(3), &mut response)
                 .await
                 .expect("the completed job did not finish the turn")
-                .expect("prompt result channel closed")
+                .expect("prompt task panicked")
                 .expect("prompt failed");
             assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -3401,42 +3221,21 @@ mod tests {
             .lock()
             .expect("inbox lock")
             .insert("ses_mock_1".into());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend.clone(), async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            let pending = cx.send_request(PromptRequest::new(
-                sid,
-                vec![ContentBlock::Text(TextContent::new("quiescence"))],
-            ));
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                let _ = tx.send(pending.block_task().await);
-            });
+            push_turn_end(&backend, "ses_mock_1");
+            let pending = cx.send_request(text_prompt(sid, "quiescence"));
+            let mut response = tokio::spawn(pending.block_task());
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                tokio::time::timeout(Duration::from_millis(100), &mut response)
                     .await
                     .is_err(),
                 "active root must block completion"
@@ -3447,14 +3246,12 @@ mod tests {
                 .lock()
                 .expect("active lock")
                 .remove("ses_mock_1");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_job_list_calls().len() < 2
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_job_list_calls().len() < 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                tokio::time::timeout(Duration::from_millis(100), &mut response)
                     .await
                     .is_err(),
                 "pending inbox must block completion"
@@ -3465,40 +3262,26 @@ mod tests {
                 .lock()
                 .expect("inbox lock")
                 .remove("ses_mock_1");
-            let response = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            let response = tokio::time::timeout(Duration::from_secs(3), &mut response)
                 .await
                 .expect("quiescent turn did not finish")
-                .expect("prompt result channel closed")
+                .expect("prompt task panicked")
                 .expect("prompt failed");
             assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn unrelated_session_traffic_does_not_block_completion() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend.clone(), async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            push_turn_end(&backend, "ses_mock_1");
             let feeder = tokio::spawn({
                 let backend = Arc::clone(&backend);
                 async move {
@@ -3511,17 +3294,13 @@ mod tests {
                             },
                             delta: "foreign".into(),
                         }));
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             });
             let response = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                cx.send_request(PromptRequest::new(
-                    sid,
-                    vec![ContentBlock::Text(TextContent::new("quiet"))],
-                ))
-                .block_task(),
+                Duration::from_secs(3),
+                cx.send_request(text_prompt(sid, "quiet")).block_task(),
             )
             .await
             .expect("foreign traffic blocked completion")
@@ -3531,46 +3310,25 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn transient_job_lookup_failure_keeps_turn_open() {
         let backend = MockBackend::new();
         backend.fail_jobs(4);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend.clone(), async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            let response = cx
-                .send_request(PromptRequest::new(
-                    sid,
-                    vec![ContentBlock::Text(TextContent::new("retry jobs"))],
-                ))
-                .block_task()
-                .await?;
+            push_turn_end(&backend, "ses_mock_1");
+            let response = request(&cx, text_prompt(sid, "retry jobs")).await?;
             assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
             assert!(backend.recorded_job_list_calls().len() >= 3);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -3585,18 +3343,9 @@ mod tests {
             .collect();
         backend.set_messages(records);
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc, backend, async move |_, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let resp = cx
-                .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                .block_task()
-                .await?;
+        let collected = run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let resp = request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
             assert!(
                 resp.modes.is_none(),
                 "empty catalog omits the modes payload"
@@ -3604,8 +3353,6 @@ mod tests {
             Ok(())
         })
         .await;
-
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         assert!(
@@ -3694,14 +3441,9 @@ mod tests {
             .expect("session info parses"),
         );
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc.clone(), backend, async move |_, _, cx| {
-            let init = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
+        let svc = backend.service();
+        let collected = run_service(svc.clone(), backend, async move |_, _, cx| {
+            let init = initialize(&cx).await?;
             let supported = init
                 .meta
                 .as_ref()
@@ -3723,8 +3465,6 @@ mod tests {
             Ok(())
         })
         .await;
-
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         assert!(
@@ -3755,33 +3495,16 @@ mod tests {
         let backend = MockBackend::new();
         load_read_fixture(&backend);
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
 
         let outcome: Result<(), AcpError> = Client
             .v1()
             .name("acp-test-client")
             .connect_with(client_side, async move |cx| {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _ = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
 
-                let open_error = cx
-                    .send_request(session_read_request("ses_mock_1"))
-                    .block_task()
+                let open_error = request(&cx, session_read_request("ses_mock_1"))
                     .await
                     .expect_err("an open session must be rejected");
                 assert_eq!(
@@ -3797,9 +3520,7 @@ mod tests {
                     cwd: Some("relative/dir".into()),
                     ..session_read_request("ses_mock_2")
                 };
-                let cwd_error = cx
-                    .send_request(relative)
-                    .block_task()
+                let cwd_error = request(&cx, relative)
                     .await
                     .expect_err("relative cwd must be rejected");
                 assert_eq!(
@@ -3813,9 +3534,7 @@ mod tests {
                     }),
                     ..session_read_request("ses_mock_2")
                 };
-                let cursor_error = cx
-                    .send_request(cursor)
-                    .block_task()
+                let cursor_error = request(&cx, cursor)
                     .await
                     .expect_err("cursor origins are not issued by this bridge");
                 assert_eq!(
@@ -3842,17 +3561,9 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_session_not_found();
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |_, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let error = cx
-                .send_request(session_read_request("ses_missing"))
-                .block_task()
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let error = request(&cx, session_read_request("ses_missing"))
                 .await
                 .expect_err("unknown sessions report not-found");
             assert_eq!(
@@ -3862,8 +3573,6 @@ mod tests {
             Ok(())
         })
         .await;
-
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -3877,53 +3586,29 @@ mod tests {
             .expect("session info parses"),
         );
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |_, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let error = cx
-                .send_request(session_read_request("ses_child"))
-                .block_task()
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let error = request(&cx, session_read_request("ses_child"))
                 .await
                 .expect_err("child sessions are read through their parent");
             assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
-
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn cancel_maps_to_interrupt_and_cancelled_response() {
         let backend = MockBackend::new();
         let interrupt_seen = backend.install_interrupt_seen();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
-            let prompt = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("do something"))],
-            ));
+            let prompt = cx.send_request(text_prompt(sid.clone(), "do something"));
 
             cx.send_notification(CancelNotification::new(sid.clone()))?;
 
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_seen)
+            let _ = tokio::time::timeout(Duration::from_secs(5), interrupt_seen)
                 .await
                 .expect("cancel handler must trigger backend.interrupt");
             assert!(
@@ -3948,32 +3633,22 @@ mod tests {
             Ok(())
         })
         .await;
-
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn cancel_latch_does_not_poison_the_next_turn() {
         async fn wait_for_prompts(backend: &MockBackend, n: usize) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().len() < n && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_prompt_bodies().len() < n && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
 
         let backend = MockBackend::new();
         let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_drain_window(std::time::Duration::from_millis(50)),
+            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(50)),
         );
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(svc.clone());
 
         let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stops: Arc<std::sync::Mutex<Vec<acp::StopReason>>> =
@@ -3987,35 +3662,18 @@ mod tests {
                 .v1()
                 .name("acp-test-client")
                 .connect_with(client_side, async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
-                    let p1 = cx.send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ));
+                    let p1 = cx.send_request(text_prompt(sid.clone(), "turn one"));
                     wait_for_prompts(&backend, 1).await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_seen)
-                        .await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), interrupt_seen).await;
                     backend.push(step_ended("ses_mock_1", "msg_cancel", None));
                     let r1 = p1.block_task().await?;
 
-                    let p2 = cx.send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ));
+                    let p2 = cx.send_request(text_prompt(sid.clone(), "turn two"));
                     wait_for_prompts(&backend, 2).await;
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
                     let r2 = p2.block_task().await?;
 
                     stops
@@ -4030,7 +3688,7 @@ mod tests {
                 })
         };
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(20), run).await;
         agent_task.abort();
         outcome
             .expect("client run timed out — the turn loop never finished")
@@ -4054,43 +3712,26 @@ mod tests {
             vec![job("ses_mock_1", "job_review", "running")],
             Vec::new(),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
+        let svc = backend.service();
         let interrupt_seen = backend.install_interrupt_seen();
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_service(svc, backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
-            let pending = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("cancel this"))],
-            ));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let pending = cx.send_request(text_prompt(sid.clone(), "cancel this"));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_prompt_bodies().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(!backend.recorded_prompt_bodies().is_empty());
 
             cx.send_notification(CancelNotification::new(sid))?;
-            tokio::time::timeout(std::time::Duration::from_secs(3), interrupt_seen)
+            tokio::time::timeout(Duration::from_secs(3), interrupt_seen)
                 .await
                 .expect("interrupt was not called")
                 .expect("interrupt signal dropped");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_cancelled_jobs().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_cancelled_jobs().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_review"]);
 
@@ -4102,7 +3743,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -4110,41 +3750,25 @@ mod tests {
         let backend = MockBackend::new();
         backend.fail_jobs(100);
         let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_drain_window(std::time::Duration::from_millis(500)),
+            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(500)),
         );
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_service(svc, backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
             backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
                 info: job("ses_other", "job_foreign", "running"),
             }));
             backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
                 info: job("ses_mock_1", "job_observed", "running"),
             }));
-            let pending = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("cancel observed job"))],
-            ));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let pending = cx.send_request(text_prompt(sid.clone(), "cancel observed job"));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_prompt_bodies().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             cx.send_notification(CancelNotification::new(sid))?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_cancelled_jobs().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_cancelled_jobs().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_observed"]);
             backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
@@ -4155,7 +3779,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -4163,34 +3786,18 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_running_jobs(vec![job("ses_mock_1", "job_poll", "running")]);
         let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_drain_window(std::time::Duration::from_millis(200)),
+            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(200)),
         );
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
+        run_service(svc, backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
             backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            let pending = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("cancel poll"))],
-            ));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            push_turn_end(&backend, "ses_mock_1");
+            let pending = cx.send_request(text_prompt(sid.clone(), "cancel poll"));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(!backend.recorded_job_list_calls().is_empty());
             cx.send_notification(CancelNotification::new(sid))?;
@@ -4202,7 +3809,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -4211,35 +3817,19 @@ mod tests {
         backend.set_prompt_inbox("inbox_pending");
         backend.set_inbox_items(vec!["inbox_extra"]);
         let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_drain_window(std::time::Duration::from_millis(200)),
+            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(200)),
         );
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id.clone();
-            let pending = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("queued"))],
-            ));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        run_service(svc, backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let pending = cx.send_request(text_prompt(sid.clone(), "queued"));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_prompt_bodies().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             cx.send_notification(CancelNotification::new(sid))?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while backend.recorded_cancelled_inboxes().is_empty()
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while backend.recorded_cancelled_inboxes().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let cancelled = backend.recorded_cancelled_inboxes();
             assert_eq!(cancelled.len(), 2);
@@ -4253,31 +3843,20 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn new_session_rejects_relative_cwd() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |_, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let resp = cx
-                .send_request(NewSessionRequest::new("relative/dir"))
-                .block_task()
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let resp = request(&cx, NewSessionRequest::new("relative/dir"))
                 .await
                 .expect_err("relative cwd must be rejected");
             assert_eq!(resp.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;
-
-        outcome.expect("client run ok");
     }
 
     fn asked_frame(id: &str, call_id: &str, resource: &str) -> dto::SessionEvent {
@@ -4305,16 +3884,7 @@ mod tests {
     #[tokio::test]
     async fn permission_asked_forwards_decisions() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
 
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
             ClientReply::Outcome(acp::RequestPermissionOutcome::Selected(
@@ -4352,15 +3922,7 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(fixture_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, fixture_cwd()).await?;
 
                     backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
                         base: dto::ToolRef {
@@ -4410,17 +3972,9 @@ mod tests {
                             id: "call_2".into(),
                         }),
                     }));
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
-                            sid.clone(),
-                            vec![ContentBlock::Text(TextContent::new("run echo"))],
-                        ))
-                        .block_task()
-                        .await?;
+                    let prompt_req = request(&cx, text_prompt(sid.clone(), "run echo")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -4446,7 +4000,7 @@ mod tests {
             ]
         );
 
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), reply_seen)
+        let _ = tokio::time::timeout(Duration::from_secs(5), reply_seen)
             .await
             .expect("permission replies must reach the backend");
 
@@ -4487,16 +4041,7 @@ mod tests {
     #[tokio::test]
     async fn permission_cancelled_or_dismissed_rejects() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
 
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
             ClientReply::Outcome(acp::RequestPermissionOutcome::Cancelled),
@@ -4529,29 +4074,13 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
                     backend.push(asked_frame("per_c1", "call_c1", "rm -rf /"));
                     backend.push(asked_frame("per_c2", "call_c2", "sudo rm -rf /"));
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
-                            sid.clone(),
-                            vec![ContentBlock::Text(TextContent::new("run commands"))],
-                        ))
-                        .block_task()
-                        .await?;
+                    let prompt_req = request(&cx, text_prompt(sid.clone(), "run commands")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -4583,16 +4112,7 @@ mod tests {
         // The server echoes our own replies as `permission.replied`; the turn
         // must not treat it as anything (no requestPermission to the client).
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::new()));
 
@@ -4621,14 +4141,8 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let _ = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
+                    initialize(&cx).await?;
+                    request(&cx, NewSessionRequest::new(test_cwd())).await?;
 
                     backend.push(dto::SessionEvent::PermissionReplied(
                         dto::PermissionReplied {
@@ -4637,17 +4151,16 @@ mod tests {
                             reply: Some("once".into()),
                         },
                     ));
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
+                    let prompt_req = request(
+                        &cx,
+                        PromptRequest::new(
                             "ses_mock_1",
                             vec![ContentBlock::Text(TextContent::new("hi"))],
-                        ))
-                        .block_task()
-                        .await?;
+                        ),
+                    )
+                    .await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -4669,50 +4182,32 @@ mod tests {
     #[tokio::test]
     async fn execution_interrupted_stops_with_cancelled() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let _ = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
+        run_client(&backend, async move |backend, _, cx| {
+            initialize(&cx).await?;
+            request(&cx, NewSessionRequest::new(test_cwd())).await?;
             backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            let prompt_req = cx
-                .send_request(PromptRequest::new(
+            let prompt_req = request(
+                &cx,
+                PromptRequest::new(
                     "ses_mock_1",
                     vec![ContentBlock::Text(TextContent::new("run"))],
-                ))
-                .block_task()
-                .await?;
+                ),
+            )
+            .await?;
             assert_eq!(prompt_req.stop_reason, acp::StopReason::Cancelled);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn provider_auth_failure_surfaces_auth_required_error() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let _ = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
+        run_client(&backend, async move |backend, _, cx| {
+            initialize(&cx).await?;
+            request(&cx, NewSessionRequest::new(test_cwd())).await?;
             backend.push(dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
                 session: dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
@@ -4722,14 +4217,15 @@ mod tests {
                     message: Some("provider astra is not authenticated".into()),
                 },
             }));
-            let resp = cx
-                .send_request(PromptRequest::new(
+            let resp = request(
+                &cx,
+                PromptRequest::new(
                     "ses_mock_1",
                     vec![ContentBlock::Text(TextContent::new("run"))],
-                ))
-                .block_task()
-                .await
-                .expect_err("provider.auth must fail the request");
+                ),
+            )
+            .await
+            .expect_err("provider.auth must fail the request");
             assert_eq!(
                 resp.code,
                 agent_client_protocol::ErrorCode::AUTH_REQUIRED,
@@ -4742,24 +4238,14 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn content_filter_failure_stops_with_refusal() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, async move |backend, _, cx| {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let _ = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
+        run_client(&backend, async move |backend, _, cx| {
+            initialize(&cx).await?;
+            request(&cx, NewSessionRequest::new(test_cwd())).await?;
             backend.push(dto::SessionEvent::ExecutionFailed(dto::ExecutionFailed {
                 session: dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
@@ -4769,18 +4255,18 @@ mod tests {
                     message: Some("blocked by content policy".into()),
                 },
             }));
-            let prompt_req = cx
-                .send_request(PromptRequest::new(
+            let prompt_req = request(
+                &cx,
+                PromptRequest::new(
                     "ses_mock_1",
                     vec![ContentBlock::Text(TextContent::new("run"))],
-                ))
-                .block_task()
-                .await?;
+                ),
+            )
+            .await?;
             assert_eq!(prompt_req.stop_reason, acp::StopReason::Refusal);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     fn child_created(parent: &str) -> dto::SessionEvent {
@@ -4805,33 +4291,19 @@ mod tests {
     #[tokio::test]
     async fn dispatch_time_spawner_success_keeps_card_running_until_child_ends() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
+        let collected = run_client(&backend,
             move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(
+                request(&cx,
                         InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                             ClientCapabilities::new()
                                 .subagents(acp::SubagentCapabilities::new()),
                         ),
-                    )
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
+                    ).await?;
+                let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
                 let parent = ns.session_id.0.as_ref().to_string();
 
                 let prompt_task = cx
-                    .send_request(PromptRequest::new(
-                        ns.session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new("use the subagent"))],
-                    ))
+                    .send_request(text_prompt(ns.session_id.clone(), "use the subagent"))
                     .block_task();
 
                 backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -4885,9 +4357,7 @@ mod tests {
                     metadata: None,
                     executed: None,
                 }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
+                push_turn_end(&backend, &parent);
 
                 backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
                     inboxID: "msg_in_child".into(),
@@ -4901,9 +4371,7 @@ mod tests {
                     }),
                 }));
                 backend.push(child_tool_started("call_c1"));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_child_1".into(),
-                }));
+                push_turn_end(&backend, "ses_child_1");
                 wait_for(&collected, |n| {
                     n.iter().any(|x| {
                         matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
@@ -4917,7 +4385,6 @@ mod tests {
             },
         )
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let child_end_idx = notifications
@@ -4979,27 +4446,16 @@ mod tests {
     #[tokio::test]
     async fn background_listener_settles_a_card_after_the_parent_turn_ended() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
+        let collected = run_client(&backend,
             move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(
+                request(&cx,
                         InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                             ClientCapabilities::new()
                                 .subagents(acp::SubagentCapabilities::new()),
                         ),
-                    )
-                    .block_task()
-                    .await?;
+                    ).await?;
                 wait_for_listener(&backend).await;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
+                let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
                 let parent = ns.session_id.0.as_ref().to_string();
 
                 backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -5053,17 +4509,9 @@ mod tests {
                     metadata: None,
                     executed: None,
                 }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
+                push_turn_end(&backend, &parent);
 
-                let resp = cx
-                    .send_request(PromptRequest::new(
-                        ns.session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new("use the subagent"))],
-                    ))
-                    .block_task()
-                    .await?;
+                let resp = request(&cx, text_prompt(ns.session_id.clone(), "use the subagent")).await?;
                 assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
                 assert!(
                     !collected.lock().expect("collected lock").iter().any(|n| matches!(
@@ -5094,7 +4542,6 @@ mod tests {
             },
         )
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let settle_idx = notifications
@@ -5193,39 +4640,22 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-1");
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(
+        run_service(
             svc,
             Arc::clone(&backend),
             move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(&cwd2))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
                 let sid = ns.session_id.clone();
                 let parent = sid.0.as_ref().to_string();
 
                 backend.push(step_ended(&parent, "msg_1", Some(vec!["notes.txt"])));
                 backend.push(step_ended(&parent, "msg_2", Some(vec!["notes.txt"])));
                 std::fs::write(repo.join("notes.txt"), "hello2").unwrap();
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn one")).await?;
 
                 assert!(
                     staged_files(&repo).is_empty(),
@@ -5234,22 +4664,13 @@ mod tests {
 
                 std::fs::write(repo.join("unrelated.txt"), "user manual edit").unwrap();
 
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert_eq!(staged_files(&repo), vec!["notes.txt"]);
                 Ok(())
             },
         )
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5257,47 +4678,22 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-2");
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(
+        run_service(
             svc,
             Arc::clone(&backend),
             move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(&cwd2))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
                 let sid = ns.session_id.clone();
                 let parent = sid.0.as_ref().to_string();
 
                 backend.push(step_ended(&parent, "msg_1", None));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ))
-                    .block_task()
-                    .await?;
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn one")).await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert!(
                     staged_files(&repo).is_empty(),
                     "interrupted step ⇒ no files ⇒ nothing staged"
@@ -5306,7 +4702,6 @@ mod tests {
             },
         )
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5314,23 +4709,14 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-3");
         std::fs::write(repo.join("child.txt"), "a").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(
+        run_service(
             svc,
             Arc::clone(&backend),
             move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(&cwd2))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
                 let sid = ns.session_id.clone();
                 let parent = sid.0.as_ref().to_string();
 
@@ -5354,9 +4740,7 @@ mod tests {
                 backend.push(child_created(&parent));
                 backend.push(step_ended("ses_child_1", "msg_c1", Some(vec!["child.txt"])));
                 std::fs::write(repo.join("child.txt"), "b").unwrap();
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_child_1".into(),
-                }));
+                push_turn_end(&backend, "ses_child_1");
                 backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
                     base: dto::ToolRef {
                         sessionID: parent.clone(),
@@ -5369,31 +4753,15 @@ mod tests {
                     metadata: None,
                     executed: None,
                 }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn one")).await?;
                 assert!(
                     staged_files(&repo).is_empty(),
                     "the first prompt stages nothing"
                 );
 
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert_eq!(
                     staged_files(&repo),
                     vec!["child.txt"],
@@ -5403,7 +4771,6 @@ mod tests {
             },
         )
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5411,53 +4778,28 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-4");
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
+        let svc = backend.service();
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(
+        run_service(
             svc,
             Arc::clone(&backend),
             move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(&cwd2))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
                 let sid = ns.session_id.clone();
                 let parent = sid.0.as_ref().to_string();
 
                 backend.push(step_ended(&parent, "msg_1", Some(vec!["notes.txt"])));
                 std::fs::write(repo.join("notes.txt"), "hello2").unwrap();
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ))
-                    .block_task()
-                    .await?;
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn one")).await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert!(staged_files(&repo).is_empty(), "flag off ⇒ never stage");
                 Ok(())
             },
         )
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5465,66 +4807,33 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-5");
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(
+        run_service(
             svc,
             Arc::clone(&backend),
             move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(&cwd2))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
                 let sid = ns.session_id.clone();
                 let parent = sid.0.as_ref().to_string();
 
                 backend.push(step_ended(&parent, "msg_1", Some(vec!["a.txt"])));
                 std::fs::write(repo.join("a.txt"), "hello2").unwrap();
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn one")).await?;
 
                 std::fs::write(repo.join(".git/index.lock"), "held").unwrap();
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert!(
                     staged_files(&repo).is_empty(),
                     "staging failed under the lock"
                 );
 
                 std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: parent.clone(),
-                }));
-                let _ = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn three"))],
-                    ))
-                    .block_task()
-                    .await?;
+                push_turn_end(&backend, &parent);
+                request(&cx, text_prompt(sid.clone(), "turn three")).await?;
                 assert_eq!(
                     staged_files(&repo),
                     vec!["a.txt"],
@@ -5534,7 +4843,6 @@ mod tests {
             },
         )
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5542,23 +4850,14 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-6");
         std::fs::write(repo.join("r.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(
+        run_service(
             svc,
             Arc::clone(&backend),
             move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(&cwd2))
-                    .block_task()
-                    .await?;
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
                 let _sid = ns.session_id;
                 wait_for_listener(&backend).await;
 
@@ -5622,7 +4921,6 @@ mod tests {
             },
         )
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5630,20 +4928,11 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-8");
         std::fs::write(repo.join("a.txt"), "v1").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(&cwd2))
-                .block_task()
-                .await?;
+        run_service(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
             let _sid = ns.session_id;
             wait_for_listener(&backend).await;
 
@@ -5667,7 +4956,7 @@ mod tests {
             backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(150));
             assert!(
                 staged_files(&repo).is_empty(),
                 "a synthetic item never triggers staging (a.txt must still be unstaged)"
@@ -5709,7 +4998,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5718,20 +5006,14 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "v1").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
+            AgentService::new(backend.clone())
                 .with_zed_git_add(true)
                 .with_show_synthetic(true),
         );
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(&cwd2))
-                .block_task()
-                .await?;
+        run_service(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
             let _sid = ns.session_id;
             wait_for_listener(&backend).await;
 
@@ -5777,7 +5059,7 @@ mod tests {
             backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(150));
             assert!(
                 staged_files(&repo).is_empty(),
                 "neither synthetic nor compaction/move items ever stage"
@@ -5830,7 +5112,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -5838,20 +5119,11 @@ mod tests {
         let (_guard, repo) = make_git_repo("zed-git-add-7");
         std::fs::write(repo.join("c.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_zed_git_add(true),
-        );
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
         let cwd2 = repo.to_string_lossy().to_string();
-        let (outcome, _collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let _ns = cx
-                .send_request(NewSessionRequest::new(&cwd2))
-                .block_task()
-                .await?;
+        run_service(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let _ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
             backend.set_session(dto::SessionInfo {
                 id: "ses_child_1".into(),
                 title: Some("child card".into()),
@@ -5859,10 +5131,7 @@ mod tests {
                 ..Default::default()
             });
             backend.set_messages(vec![]);
-            let _resp = cx
-                .send_request(LoadSessionRequest::new("ses_child_1", &cwd2))
-                .block_task()
-                .await?;
+            let _resp = request(&cx, LoadSessionRequest::new("ses_child_1", &cwd2)).await?;
             wait_for_listener(&backend).await;
 
             backend.remote_push(step_ended("ses_child_1", "msg_c1", Some(vec!["c.txt"])));
@@ -5895,26 +5164,19 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn native_subagent_turn_projects_child_stream_and_announces_meta() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, _collected, cx| async move {
-            let _ = cx
-                .send_request(
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            request(&cx,
                     InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                         ClientCapabilities::new()
                             .subagents(acp::SubagentCapabilities::new()),
                     ),
-                )
-                .block_task()
-                .await?;
-            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
+                ).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
             let sid = ns.session_id.clone();
 
             let parent = sid.0.as_ref().to_string();
@@ -5996,9 +5258,7 @@ mod tests {
                 metadata: None,
                 executed: None,
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_child_1".into(),
-            }));
+            push_turn_end(&backend, "ses_child_1");
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
                 base: dto::ToolRef {
                     sessionID: parent.clone(),
@@ -6009,22 +5269,13 @@ mod tests {
                 metadata: None,
                 executed: None,
             }));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: parent.clone(),
-            }));
+            push_turn_end(&backend, &parent);
 
-            let prompt_req = cx
-                .send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new("use the subagent"))],
-                ))
-                .block_task()
-                .await?;
+            let prompt_req = request(&cx, text_prompt(sid.clone(), "use the subagent")).await?;
             assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
 
@@ -6254,149 +5505,115 @@ mod tests {
     #[tokio::test]
     async fn native_subagent_continuation_pairs_by_input_session_id() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let parent = sid.0.as_ref().to_string();
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let parent = sid.0.as_ref().to_string();
 
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
-                    name: "task".into(),
-                }));
-                backend.push(child_created(&parent));
-                backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_in_child".into(),
-                    sessionID: Some("ses_child_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("first task".into()),
-                            files: None,
-                        }),
-                    }),
-                }));
-                backend.push(child_tool_started("call_c1"));
-                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_child_1".into(),
-                        assistantMessageID: "msg_c1".into(),
-                        id: "call_c1".into(),
-                    },
-                    content: None,
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
-                    content: None,
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: dto::ToolRef {
                     sessionID: parent.clone(),
-                }));
-                let resp = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn one"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
-
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p2".into(),
-                        id: "call_task_2".into(),
-                    },
-                    name: "subagent".into(),
-                }));
-                backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p2".into(),
-                        id: "call_task_2".into(),
-                    },
-                    input: serde_json::json!({
-                        "agent": "explorer",
-                        "prompt": "continue",
-                        "sessionID": "ses_child_1"
+                    assistantMessageID: "msg_p1".into(),
+                    id: "call_task_1".into(),
+                },
+                name: "task".into(),
+            }));
+            backend.push(child_created(&parent));
+            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_in_child".into(),
+                sessionID: Some("ses_child_1".into()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("first task".into()),
+                        files: None,
                     }),
-                    executed: Some(false),
-                }));
-                backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_in_child2".into(),
-                    sessionID: Some("ses_child_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("continue".into()),
-                            files: None,
-                        }),
-                    }),
-                }));
-                backend.push(child_tool_started("call_c2"));
-                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_child_1".into(),
-                        assistantMessageID: "msg_c2".into(),
-                        id: "call_c2".into(),
-                    },
-                    content: None,
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                }),
+            }));
+            backend.push(child_tool_started("call_c1"));
+            backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
                     sessionID: "ses_child_1".into(),
-                }));
-                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p2".into(),
-                        id: "call_task_2".into(),
-                    },
-                    content: None,
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    assistantMessageID: "msg_c1".into(),
+                    id: "call_c1".into(),
+                },
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
+            backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
                     sessionID: parent.clone(),
-                }));
-                let resp = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("turn two"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+                    assistantMessageID: "msg_p1".into(),
+                    id: "call_task_1".into(),
+                },
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
+            push_turn_end(&backend, &parent);
+            let resp = request(&cx, text_prompt(sid.clone(), "turn one")).await?;
+            assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
+
+            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: dto::ToolRef {
+                    sessionID: parent.clone(),
+                    assistantMessageID: "msg_p2".into(),
+                    id: "call_task_2".into(),
+                },
+                name: "subagent".into(),
+            }));
+            backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                base: dto::ToolRef {
+                    sessionID: parent.clone(),
+                    assistantMessageID: "msg_p2".into(),
+                    id: "call_task_2".into(),
+                },
+                input: serde_json::json!({
+                    "agent": "explorer",
+                    "prompt": "continue",
+                    "sessionID": "ses_child_1"
+                }),
+                executed: Some(false),
+            }));
+            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_in_child2".into(),
+                sessionID: Some("ses_child_1".into()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("continue".into()),
+                        files: None,
+                    }),
+                }),
+            }));
+            backend.push(child_tool_started("call_c2"));
+            backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
+                    sessionID: "ses_child_1".into(),
+                    assistantMessageID: "msg_c2".into(),
+                    id: "call_c2".into(),
+                },
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
+            push_turn_end(&backend, "ses_child_1");
+            backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
+                    sessionID: parent.clone(),
+                    assistantMessageID: "msg_p2".into(),
+                    id: "call_task_2".into(),
+                },
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
+            push_turn_end(&backend, &parent);
+            let resp = request(&cx, text_prompt(sid.clone(), "turn two")).await?;
+            assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let announce: Vec<_> = notifications
@@ -6461,16 +5678,7 @@ mod tests {
     #[tokio::test]
     async fn child_permission_ask_targets_child_session_and_replies_to_child() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let reply_seen = backend.install_permission_seen();
 
@@ -6496,15 +5704,7 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
                     backend.push(child_created("ses_mock_1"));
                     backend.push(dto::SessionEvent::PermissionAsked(dto::PermissionAsked {
@@ -6520,17 +5720,9 @@ mod tests {
                             id: "call_c1".into(),
                         }),
                     }));
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
-                            sid.clone(),
-                            vec![ContentBlock::Text(TextContent::new("run"))],
-                        ))
-                        .block_task()
-                        .await?;
+                    let prompt_req = request(&cx, text_prompt(sid.clone(), "run")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -6558,7 +5750,7 @@ mod tests {
                 )]
             );
         }
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), reply_seen)
+        let _ = tokio::time::timeout(Duration::from_secs(5), reply_seen)
             .await
             .expect("child permission reply must reach the backend");
     }
@@ -6602,31 +5794,19 @@ mod tests {
             ..Default::default()
         }]);
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(
-                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                            ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
-                        ),
-                    )
-                    .block_task()
-                    .await?;
-                let resp = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
-                    .block_task()
-                    .await?;
-                assert!(resp.modes.is_none());
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, move |_backend, _collected, cx| async move {
+            request(
+                &cx,
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
+                ),
+            )
+            .await?;
+            let resp = request(&cx, LoadSessionRequest::new("ses_mock_1", test_cwd())).await?;
+            assert!(resp.modes.is_none());
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         assert_eq!(
             backend.recorded_child_list_calls(),
@@ -6807,53 +5987,42 @@ mod tests {
             child("ses_child_3", "Worker", 2000),
         ]);
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(
-                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                            ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
-                        ),
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            request(
+                &cx,
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
+                ),
+            )
+            .await?;
+            request(&cx, LoadSessionRequest::new("ses_mock_1", test_cwd())).await?;
+            wait_for_listener(&backend).await;
+            backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
+                    sessionID: "ses_mock_1".into(),
+                    assistantMessageID: "msg_call_task_2".into(),
+                    id: "call_task_2".into(),
+                },
+                content: Some(vec![dto::ToolContent::Text {
+                    text: "continued".into(),
+                }]),
+                metadata: None,
+                executed: None,
+            }));
+            wait_for(&collected, |notifications| {
+                notifications.iter().any(|n| {
+                    matches!(
+                        &n.update,
+                        acp::SessionUpdate::ToolCallUpdate(u)
+                            if u.tool_call_id.0.as_ref() == "call_task_2"
+                                && u.fields.status == Some(acp::ToolCallStatus::Completed)
                     )
-                    .block_task()
-                    .await?;
-                cx.send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
-                    .block_task()
-                    .await?;
-                wait_for_listener(&backend).await;
-                backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_call_task_2".into(),
-                        id: "call_task_2".into(),
-                    },
-                    content: Some(vec![dto::ToolContent::Text {
-                        text: "continued".into(),
-                    }]),
-                    metadata: None,
-                    executed: None,
-                }));
-                wait_for(&collected, |notifications| {
-                    notifications.iter().any(|n| {
-                        matches!(
-                            &n.update,
-                            acp::SessionUpdate::ToolCallUpdate(u)
-                                if u.tool_call_id.0.as_ref() == "call_task_2"
-                                    && u.fields.status == Some(acp::ToolCallStatus::Completed)
-                        )
-                    })
                 })
-                .await;
-                Ok(())
-            },
-        )
+            })
+            .await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         for child_id in ["ses_child_1", "ses_child_3"] {
@@ -6952,26 +6121,12 @@ mod tests {
         };
         backend.set_children(vec![child("ses_child_a", 1), child("ses_child_b", 2)]);
 
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _resp = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", test_cwd()))
-                    .block_task()
-                    .await?;
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, move |_backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let _resp = request(&cx, LoadSessionRequest::new("ses_mock_1", test_cwd())).await?;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let n = notifications
@@ -6993,16 +6148,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_drain_abandons_still_open_tools() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
         let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
         let outcome: Result<(), AcpError> = Client
@@ -7021,21 +6167,10 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
-                    let prompt = cx.send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("run two"))],
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let prompt = cx.send_request(text_prompt(sid.clone(), "run two"));
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     for id in ["call_a", "call_b"] {
                         backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
                             base: dto::ToolRef {
@@ -7047,9 +6182,9 @@ mod tests {
                         }));
                     }
 
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
                         base: dto::ToolRef {
                             sessionID: "ses_mock_1".into(),
@@ -7103,17 +6238,8 @@ mod tests {
     async fn cancel_drain_stops_shell_terminal_pollers() {
         let backend = MockBackend::new();
         backend.set_shell_output("sh_z", vec![("z\n".to_string(), 12, 12)]);
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_shell_terminal(true),
-        );
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let svc = Arc::new(AgentService::new(backend.clone()).with_shell_terminal(true));
+        let (client_side, agent_task) = spawn_agent(svc.clone());
 
         let outcome: Result<(), AcpError> = Client
             .v1()
@@ -7125,21 +6251,10 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
-                    let prompt = cx.send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("run a shell"))],
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    let prompt = cx.send_request(text_prompt(sid.clone(), "run a shell"));
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
                         base: dto::ToolRef {
                             sessionID: "ses_mock_1".into(),
@@ -7170,9 +6285,9 @@ mod tests {
                         }),
                     }));
 
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                         sessionID: "ses_mock_1".into(),
                     }));
@@ -7181,7 +6296,7 @@ mod tests {
                     assert_eq!(resp.stop_reason, acp::StopReason::Cancelled);
 
                     let before = backend.recorded_shell_outputs().len();
-                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                    tokio::time::sleep(Duration::from_millis(2200)).await;
                     let after = backend.recorded_shell_outputs().len();
                     assert!(
                         after <= before + 1,
@@ -7198,49 +6313,22 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_reload_pushes_full_config_option_state() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
+        let backend = MockBackend::with_catalog();
+        let collected = run_client(&backend, async move |backend, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
 
-                backend.push(dto::SessionEvent::ModelUpdated(
-                    dto::ModelOrProviderUpdated {},
-                ));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
+            backend.push(dto::SessionEvent::ModelUpdated(
+                dto::ModelOrProviderUpdated {},
+            ));
+            push_turn_end(&backend, "ses_mock_1");
 
-                let prompt_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+            let prompt_req = request(&cx, text_prompt(sid.clone(), "hi")).await?;
+            assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let configs = config_option_pushes(&notifications);
@@ -7285,28 +6373,55 @@ mod tests {
         }
     }
 
-    async fn run_client<F, Fut>(
+    type Notifications = Arc<Mutex<Vec<SessionNotification>>>;
+
+    fn spawn_agent(
+        svc: Arc<AgentService>,
+    ) -> (agent_client_protocol::Channel, tokio::task::JoinHandle<()>) {
+        let (client, agent) = agent_client_protocol::Channel::duplex();
+        let task = tokio::spawn(async move {
+            let _ = svc.serve(agent).await;
+        });
+        (client, task)
+    }
+
+    async fn request<R: agent_client_protocol::JsonRpcRequest>(
+        cx: &ConnectionTo<Agent>,
+        req: R,
+    ) -> Result<R::Response, AcpError> {
+        cx.send_request(req).block_task().await
+    }
+
+    async fn initialize(cx: &ConnectionTo<Agent>) -> Result<acp::InitializeResponse, AcpError> {
+        request(cx, InitializeRequest::new(ProtocolVersion::V1)).await
+    }
+
+    async fn new_session(
+        cx: &ConnectionTo<Agent>,
+        cwd: String,
+    ) -> Result<acp::SessionId, AcpError> {
+        initialize(cx).await?;
+        Ok(request(cx, NewSessionRequest::new(cwd)).await?.session_id)
+    }
+
+    async fn run_client<F, Fut>(backend: &Arc<MockBackend>, f: F) -> Notifications
+    where
+        F: FnOnce(Arc<MockBackend>, Notifications, ConnectionTo<Agent>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), AcpError>> + Send,
+    {
+        run_service(backend.service(), backend.clone(), f).await
+    }
+
+    async fn run_service<F, Fut>(
         svc: Arc<AgentService>,
         backend: Arc<MockBackend>,
         f: F,
-    ) -> (Result<(), AcpError>, Arc<Mutex<Vec<SessionNotification>>>)
+    ) -> Notifications
     where
-        F: FnOnce(
-                Arc<MockBackend>,
-                Arc<Mutex<Vec<SessionNotification>>>,
-                ConnectionTo<Agent>,
-            ) -> Fut
-            + Send
-            + 'static,
-        Fut: std::future::Future<Output = Result<(), AcpError>> + Send,
+        F: FnOnce(Arc<MockBackend>, Notifications, ConnectionTo<Agent>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), AcpError>> + Send,
     {
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(svc);
         let collected = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
         let outcome: Result<(), AcpError> = Client
             .v1()
@@ -7322,20 +6437,17 @@ mod tests {
                 on_receive_notification!(),
             )
             .connect_with(client_side, {
-                let backend = Arc::clone(&backend);
                 let collected = Arc::clone(&collected);
                 async move |cx| f(backend, collected, cx).await
             })
             .await;
         agent_task.abort();
-        (outcome, collected)
+        outcome.expect("client run ok");
+        collected
     }
 
-    async fn wait_for<F: Fn(&[SessionNotification]) -> bool>(
-        collected: &Arc<Mutex<Vec<SessionNotification>>>,
-        pred: F,
-    ) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    async fn wait_for<F: Fn(&[SessionNotification]) -> bool>(collected: &Notifications, pred: F) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if pred(&collected.lock().expect("collected lock")) {
                 return;
@@ -7343,7 +6455,7 @@ mod tests {
             if tokio::time::Instant::now() > deadline {
                 panic!("notification did not arrive within 5s");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -7361,33 +6473,25 @@ mod tests {
     async fn steering_confirms_delivery_or_returns_input_to_the_client() {
         let backend = MockBackend::new();
         backend.set_commands(vec![serde_json::json!({"name": "review"})]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, backend, |backend, _, cx| async move {
-            let init = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
+        run_client(&backend, |backend, _, cx| async move {
+            let init = initialize(&cx).await?;
             assert_eq!(
                 init.meta.unwrap().get("steering"),
                 Some(&serde_json::json!({"supported": true}))
             );
-            let session = cx
-                .send_request(acp::NewSessionRequest::new(std::env::temp_dir()))
-                .block_task()
-                .await?;
-            let response = cx
-                .send_request(agent_client_protocol::UntypedMessage::new(
+            let session = request(&cx, acp::NewSessionRequest::new(std::env::temp_dir())).await?;
+            let response = request(
+                &cx,
+                agent_client_protocol::UntypedMessage::new(
                     "_session/steering",
                     serde_json::json!({
                         "sessionId": session.session_id,
                         "prompt": [{"type": "text", "text": "Adjust the plan"}],
                         "_meta": {"steering": {"idleBehavior": "promptRequired"}}
                     }),
-                )?)
-                .block_task()
-                .await?;
+                )?,
+            )
+            .await?;
             assert_eq!(
                 response,
                 serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
@@ -7400,10 +6504,7 @@ mod tests {
                     "/review main",
                 ))],
             );
-            let deferred_review = cx
-                .send_request(SteeringRequest(review))
-                .block_task()
-                .await?;
+            let deferred_review = request(&cx, SteeringRequest(review)).await?;
             assert_eq!(deferred_review, response);
             assert!(backend.recorded_command_calls().is_empty());
             assert!(backend.recorded_prompt_bodies().is_empty());
@@ -7422,10 +6523,7 @@ mod tests {
                 session.session_id.clone(),
                 vec![acp::ContentBlock::Text(acp::TextContent::new("Keep going"))],
             );
-            let injected = cx
-                .send_request(SteeringRequest(prompt.clone()))
-                .block_task()
-                .await?;
+            let injected = request(&cx, SteeringRequest(prompt.clone())).await?;
             assert_eq!(injected, serde_json::json!({"outcome": "injected"}));
 
             backend.set_prompt_inbox("msg_steer_race");
@@ -7436,29 +6534,21 @@ mod tests {
                 "steering".into(),
                 serde_json::json!({"idleBehavior": "promptRequired"}),
             )]));
-            let withdrawn = cx
-                .send_request(SteeringRequest(prompt))
-                .block_task()
-                .await?;
+            let withdrawn = request(&cx, SteeringRequest(prompt)).await?;
             assert_eq!(withdrawn, response);
             assert_eq!(backend.prompt_bodies.lock().unwrap().len(), 2);
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn steering_started_new_turn_reports_failure_in_a_session_update() {
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()));
-        let (outcome, _) = run_client(svc, backend, |backend, collected, cx| async move {
-            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let session_id = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
+        run_service(svc, backend, |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let session_id = request(&cx, NewSessionRequest::new(test_cwd()))
                 .await?
                 .session_id;
             backend.set_prompt_inbox("msg_steer_idle");
@@ -7485,13 +6575,14 @@ mod tests {
                 },
             }));
 
-            let response = cx
-                .send_request(SteeringRequest(acp::PromptRequest::new(
+            let response = request(
+                &cx,
+                SteeringRequest(acp::PromptRequest::new(
                     session_id.clone(),
                     vec![acp::ContentBlock::Text(acp::TextContent::new("Start work"))],
-                )))
-                .block_task()
-                .await?;
+                )),
+            )
+            .await?;
             assert_eq!(response, serde_json::json!({"outcome": "startedNewTurn"}));
             wait_for(&collected, |updates| {
                 updates.iter().any(|update| {
@@ -7508,7 +6599,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -7535,7 +6625,7 @@ mod tests {
             .unbounded_send(TransportFrame::Single(request))
             .expect("send initialize request");
 
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), client.rx.next())
+        let frame = tokio::time::timeout(Duration::from_secs(5), client.rx.next())
             .await
             .expect("initialize response timed out")
             .expect("agent closed without an initialize response");
@@ -7556,45 +6646,34 @@ mod tests {
     #[tokio::test]
     async fn initialize_advertises_list_delete_resume_close_fork_capabilities() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let caps = init.agent_capabilities;
-                assert!(caps.load_session);
-                assert!(
-                    caps.session_capabilities.list.is_some(),
-                    "session/list advertised"
-                );
-                assert!(
-                    caps.session_capabilities.delete.is_some(),
-                    "session/delete advertised"
-                );
-                assert!(
-                    caps.session_capabilities.resume.is_some(),
-                    "session/resume advertised"
-                );
-                assert!(
-                    caps.session_capabilities.close.is_some(),
-                    "session/close advertised"
-                );
-                assert!(
-                    caps.session_capabilities.fork.is_some(),
-                    "session/fork advertised"
-                );
-                assert!(caps.session_capabilities.additional_directories.is_none());
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            let init = initialize(&cx).await?;
+            let caps = init.agent_capabilities;
+            assert!(caps.load_session);
+            assert!(
+                caps.session_capabilities.list.is_some(),
+                "session/list advertised"
+            );
+            assert!(
+                caps.session_capabilities.delete.is_some(),
+                "session/delete advertised"
+            );
+            assert!(
+                caps.session_capabilities.resume.is_some(),
+                "session/resume advertised"
+            );
+            assert!(
+                caps.session_capabilities.close.is_some(),
+                "session/close advertised"
+            );
+            assert!(
+                caps.session_capabilities.fork.is_some(),
+                "session/fork advertised"
+            );
+            assert!(caps.session_capabilities.additional_directories.is_none());
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -7605,29 +6684,19 @@ mod tests {
              tried starting one (`opencode serve --service`) but: the `opencode` executable \
              was not found on PATH",
         );
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _c, cx| async move {
-                let err = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await
-                    .expect_err("a failed connection setup must fail initialize");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
-                let message = err.message;
-                assert!(
-                    message.contains("tried starting one"),
-                    "the start attempt is part of the report: {message}"
-                );
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _c, cx| async move {
+            let err = request(&cx, InitializeRequest::new(ProtocolVersion::V1))
+                .await
+                .expect_err("a failed connection setup must fail initialize");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            let message = err.message;
+            assert!(
+                message.contains("tried starting one"),
+                "the start attempt is part of the report: {message}"
+            );
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
@@ -7642,41 +6711,29 @@ mod tests {
             ),
             wire_session("ses_list_2", None, None, None),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let resp = cx
-                    .send_request(
-                        acp::ListSessionsRequest::new()
-                            .cwd(std::path::PathBuf::from(fixture_cwd()))
-                            .cursor("tok-7"),
-                    )
-                    .block_task()
-                    .await?;
-                assert_eq!(resp.next_cursor.as_deref(), Some("tok-7"));
-                assert_eq!(resp.sessions.len(), 2);
-                let s1 = &resp.sessions[0];
-                assert_eq!(s1.session_id.0.as_ref(), "ses_list_1");
-                assert_eq!(s1.cwd.to_string_lossy().as_ref(), "/tmp/elsewhere");
-                assert_eq!(s1.title.as_deref(), Some("checkout review"));
-                assert_eq!(s1.updated_at.as_deref(), Some("2026-10-03T10:23:38Z"));
-                let s2 = &resp.sessions[1];
-                assert_eq!(s2.cwd.to_string_lossy().as_ref(), fixture_cwd());
-                assert!(s2.title.is_none());
-                assert!(s2.updated_at.is_none());
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let resp = request(
+                &cx,
+                acp::ListSessionsRequest::new()
+                    .cwd(std::path::PathBuf::from(fixture_cwd()))
+                    .cursor("tok-7"),
+            )
+            .await?;
+            assert_eq!(resp.next_cursor.as_deref(), Some("tok-7"));
+            assert_eq!(resp.sessions.len(), 2);
+            let s1 = &resp.sessions[0];
+            assert_eq!(s1.session_id.0.as_ref(), "ses_list_1");
+            assert_eq!(s1.cwd.to_string_lossy().as_ref(), "/tmp/elsewhere");
+            assert_eq!(s1.title.as_deref(), Some("checkout review"));
+            assert_eq!(s1.updated_at.as_deref(), Some("2026-10-03T10:23:38Z"));
+            let s2 = &resp.sessions[1];
+            assert_eq!(s2.cwd.to_string_lossy().as_ref(), fixture_cwd());
+            assert!(s2.title.is_none());
+            assert!(s2.updated_at.is_none());
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert_eq!(
             backend.recorded_list_calls(),
             vec![(Some(fixture_cwd()), Some("tok-7".into()))]
@@ -7687,45 +6744,31 @@ mod tests {
     async fn resume_registers_without_replaying_and_prompt_works() {
         let backend = MockBackend::new();
         backend.set_messages(vec![]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let resp = cx
-                    .send_request(acp::ResumeSessionRequest::new(
-                        "ses_never_loaded",
-                        fixture_cwd(),
-                    ))
-                    .block_task()
-                    .await?;
-                assert!(
-                    resp.modes.is_none(),
-                    "empty catalog omits the modes payload"
-                );
-                assert!(resp.config_options.is_none());
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_never_loaded".into(),
-                }));
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        "ses_never_loaded",
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let resp = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_never_loaded", fixture_cwd()),
+            )
+            .await?;
+            assert!(
+                resp.modes.is_none(),
+                "empty catalog omits the modes payload"
+            );
+            assert!(resp.config_options.is_none());
+            push_turn_end(&backend, "ses_never_loaded");
+            let prompt = request(
+                &cx,
+                PromptRequest::new(
+                    "ses_never_loaded",
+                    vec![ContentBlock::Text(TextContent::new("hi"))],
+                ),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert!(
             backend.messages_called.load(Ordering::SeqCst),
             "resume fetches messages for the mode metadata"
@@ -7741,40 +6784,16 @@ mod tests {
     #[tokio::test]
     async fn delete_calls_backend_and_unregisters() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let _ = cx
-                    .send_request(acp::DeleteSessionRequest::new(sid.clone()))
-                    .block_task()
-                    .await?;
-                let err = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("deleted session must be unknown");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+            request(&cx, acp::DeleteSessionRequest::new(sid.clone())).await?;
+            let err = request(&cx, text_prompt(sid, "hi"))
+                .await
+                .expect_err("deleted session must be unknown");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert_eq!(backend.recorded_deleted(), vec!["ses_mock_1".to_string()]);
     }
 
@@ -7786,41 +6805,17 @@ mod tests {
             Vec::new(),
         ]);
         let interrupt_seen = backend.install_interrupt_seen();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let _ = cx
-                    .send_request(acp::CloseSessionRequest::new(sid.clone()))
-                    .block_task()
-                    .await?;
-                let err = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("closed session must be unknown");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+            request(&cx, acp::CloseSessionRequest::new(sid.clone())).await?;
+            let err = request(&cx, text_prompt(sid, "hi"))
+                .await
+                .expect_err("closed session must be unknown");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
-        tokio::time::timeout(std::time::Duration::from_secs(5), interrupt_seen)
+        tokio::time::timeout(Duration::from_secs(5), interrupt_seen)
             .await
             .expect("close must interrupt opencode")
             .expect("interrupt oneshot fired");
@@ -7834,23 +6829,12 @@ mod tests {
     #[tokio::test]
     async fn close_unknown_session_is_noop_success() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _ = cx
-                    .send_request(acp::CloseSessionRequest::new("ses_never_opened"))
-                    .block_task()
-                    .await?;
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            request(&cx, acp::CloseSessionRequest::new("ses_never_opened")).await?;
+            Ok(())
+        })
+        .await;
         assert!(
             !backend.interrupted.load(Ordering::SeqCst),
             "no interrupt without a tracked session"
@@ -7872,7 +6856,7 @@ mod tests {
                 .unwrap(),
             );
             let svc = Arc::new(AgentService::new(backend.clone()));
-            let (outcome, _) = run_client(svc, backend, move |backend, collected, cx| async move {
+            run_service(svc, backend, move |backend, collected, cx| async move {
                 let mut initialize = InitializeRequest::new(ProtocolVersion::V1);
                 if opted_in {
                     initialize = initialize.client_capabilities(
@@ -7882,10 +6866,8 @@ mod tests {
                         ),
                     );
                 }
-                cx.send_request(initialize).block_task().await?;
-                let session = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
+                request(&cx, initialize).await?;
+                let session = request(&cx, NewSessionRequest::new(test_cwd()))
                     .await?
                     .session_id;
                 wait_for_listener(&backend).await;
@@ -7936,14 +6918,11 @@ mod tests {
                 };
                 let live = take_ids();
                 assert_eq!(live.len(), if opted_in { 3 } else { 0 });
-                cx.send_request(acp::LoadSessionRequest::new(session, fixture_cwd()))
-                    .block_task()
-                    .await?;
+                request(&cx, acp::LoadSessionRequest::new(session, fixture_cwd())).await?;
                 assert_eq!(take_ids(), live);
                 Ok(())
             })
             .await;
-            outcome.expect("client run ok");
         }
     }
 
@@ -7960,21 +6939,17 @@ mod tests {
             .unwrap(),
         );
         let svc = Arc::new(AgentService::new(backend.clone()));
-        let (outcome, collected) = run_client(svc, backend, |backend, collected, cx| async move {
-            cx.send_request(
+        let collected = run_service(svc, backend, |backend, collected, cx| async move {
+            request(&cx,
                 InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                     acp::ClientCapabilities::new().session(
                         acp::ClientSessionCapabilities::new()
                             .cursors(acp::SessionCursorsCapabilities::new()),
                     ),
                 ),
-            )
-            .block_task()
-            .await?;
+            ).await?;
             let session = acp::SessionId::new("ses_mock_1");
-            cx.send_request(acp::LoadSessionRequest::new(session.clone(), fixture_cwd()))
-                .block_task()
-                .await?;
+            request(&cx, acp::LoadSessionRequest::new(session.clone(), fixture_cwd())).await?;
             backend.set_messages(
                 serde_json::from_value(serde_json::json!([
                     {"id":"msg_end_2","type":"idle"},
@@ -7996,21 +6971,16 @@ mod tests {
                 event: Box::new(dto::SessionEvent::ExecutionSucceeded(session_ref())),
                 message_id: "msg_end_2".into(),
             });
-            cx.send_request(PromptRequest::new(
+            request(&cx, PromptRequest::new(
                 session.clone(),
                 vec![ContentBlock::Text(TextContent::new("Own prompt"))],
-            ))
-            .block_task()
-            .await?;
+            )).await?;
             assert!(!collected.lock().unwrap().iter().any(|notice| matches!(&notice.update,
                 acp::SessionUpdate::CursorUpdate(cursor) if cursor.cursor_id.0.as_ref() == "after/msg_end_2")));
-            cx.send_request(acp::LoadSessionRequest::new(session, fixture_cwd()))
-                .block_task()
-                .await?;
+            request(&cx, acp::LoadSessionRequest::new(session, fixture_cwd())).await?;
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
         let updates = collected.lock().unwrap();
         let before = updates.iter().find_map(|notice| match &notice.update {
             acp::SessionUpdate::CursorUpdate(cursor)
@@ -8052,11 +7022,9 @@ mod tests {
             ]))
             .unwrap(),
         );
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, Arc::clone(&backend), |_, collected, cx| async move {
-            cx.send_request(
+        run_client(&backend, |_, collected, cx| async move {
+            request(
+                &cx,
                 InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                     acp::ClientCapabilities::new().session(
                         acp::ClientSessionCapabilities::new()
@@ -8064,12 +7032,13 @@ mod tests {
                     ),
                 ),
             )
-            .block_task()
             .await?;
             let session = acp::SessionId::new("ses_parent");
-            cx.send_request(acp::LoadSessionRequest::new(session.clone(), fixture_cwd()))
-                .block_task()
-                .await?;
+            request(
+                &cx,
+                acp::LoadSessionRequest::new(session.clone(), fixture_cwd()),
+            )
+            .await?;
             let cursors: Vec<_> = collected
                 .lock()
                 .unwrap()
@@ -8084,11 +7053,11 @@ mod tests {
                 ["after/msg_end_1", "before/msg_turn_2", "after/msg_end_2",]
             );
             for cursor in &cursors {
-                cx.send_request(
+                request(
+                    &cx,
                     acp::ForkSessionRequest::new(session.clone(), fixture_cwd())
                         .cursor_id(cursor.clone()),
                 )
-                .block_task()
                 .await?;
             }
             for (session, cursor) in [
@@ -8096,33 +7065,31 @@ mod tests {
                 ("ses_parent", acp::CursorId::new("before/msg_turn_1")),
                 ("ses_parent", acp::CursorId::new("after/msg_silent_end")),
             ] {
-                let error = cx
-                    .send_request(
-                        acp::ForkSessionRequest::new(session, fixture_cwd()).cursor_id(cursor),
-                    )
-                    .block_task()
-                    .await
-                    .unwrap_err();
+                let error = request(
+                    &cx,
+                    acp::ForkSessionRequest::new(session, fixture_cwd()).cursor_id(cursor),
+                )
+                .await
+                .unwrap_err();
                 assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             }
             // A cursor issued for the parent forks the forked copy at the same
             // boundary — in both the current and the legacy ID format.
-            cx.send_request(
+            request(
+                &cx,
                 acp::ForkSessionRequest::new("ses_fork_1", fixture_cwd())
                     .cursor_id(cursors[1].clone()),
             )
-            .block_task()
             .await?;
-            cx.send_request(
+            request(
+                &cx,
                 acp::ForkSessionRequest::new("ses_fork_1", fixture_cwd())
                     .cursor_id(acp::CursorId::new("ses_parent/before/msg_turn_2")),
             )
-            .block_task()
             .await?;
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
         assert_eq!(
             *backend.fork_boundaries.lock().unwrap(),
             [
@@ -8152,59 +7119,55 @@ mod tests {
             ]))
             .unwrap(),
         );
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), |_, collected, cx| async move {
-                cx.send_request(
-                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                        acp::ClientCapabilities::new().session(
-                            acp::ClientSessionCapabilities::new()
-                                .cursors(acp::SessionCursorsCapabilities::new())
-                                .compaction(acp::CompactionCapabilities::new()),
-                        ),
+        run_client(&backend, |_, collected, cx| async move {
+            request(
+                &cx,
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    acp::ClientCapabilities::new().session(
+                        acp::ClientSessionCapabilities::new()
+                            .cursors(acp::SessionCursorsCapabilities::new())
+                            .compaction(acp::CompactionCapabilities::new()),
                     ),
-                )
-                .block_task()
-                .await?;
-                let session = acp::SessionId::new("ses_child");
-                cx.send_request(acp::LoadSessionRequest::new(session.clone(), fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let cursors: Vec<_> = collected
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|notice| match &notice.update {
-                        acp::SessionUpdate::CursorUpdate(cursor) => Some(cursor.cursor_id.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(
-                    cursors.iter().map(|id| id.0.as_ref()).collect::<Vec<_>>(),
-                    ["after/msg_end_1"],
-                    "a child replays compactions as markers, so its compaction-only turn gets no cursor"
-                );
-                cx.send_request(
-                    acp::ForkSessionRequest::new(session.clone(), fixture_cwd())
-                        .cursor_id(cursors[0].clone()),
-                )
-                .block_task()
-                .await?;
-                let error = cx
-                    .send_request(
-                        acp::ForkSessionRequest::new(session, fixture_cwd())
-                            .cursor_id(acp::CursorId::new("after/msg_end_2")),
-                    )
-                    .block_task()
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+                ),
+            )
+            .await?;
+            let session = acp::SessionId::new("ses_child");
+            request(
+                &cx,
+                acp::LoadSessionRequest::new(session.clone(), fixture_cwd()),
+            )
+            .await?;
+            let cursors: Vec<_> = collected
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|notice| match &notice.update {
+                    acp::SessionUpdate::CursorUpdate(cursor) => Some(cursor.cursor_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                cursors.iter().map(|id| id.0.as_ref()).collect::<Vec<_>>(),
+                ["after/msg_end_1"],
+                "a child replays compactions as markers, so its compaction-only turn gets no cursor"
+            );
+            request(
+                &cx,
+                acp::ForkSessionRequest::new(session.clone(), fixture_cwd())
+                    .cursor_id(cursors[0].clone()),
+            )
+            .await?;
+            let error = request(
+                &cx,
+                acp::ForkSessionRequest::new(session, fixture_cwd())
+                    .cursor_id(acp::CursorId::new("after/msg_end_2")),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
         assert_eq!(
             *backend.fork_boundaries.lock().unwrap(),
             [Some(dto::ForkBoundary::Before("msg_compaction".into()))]
@@ -8217,48 +7180,34 @@ mod tests {
         let mut fork_info = wire_session("ses_fork_1", None, Some(fixture_cwd().as_str()), None);
         fork_info.agent = Some("orchestrator".into());
         backend.set_fork(fork_info);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let parent = ns.session_id.clone();
-                let fork = cx
-                    .send_request(acp::ForkSessionRequest::new(parent.clone(), fixture_cwd()))
-                    .block_task()
-                    .await?;
-                assert_eq!(fork.session_id.0.as_ref(), "ses_fork_1");
-                assert!(
-                    fork.modes.is_none(),
-                    "empty catalog omits the modes payload"
-                );
-                assert!(fork.config_options.is_none());
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_fork_1".into(),
-                }));
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        fork.session_id,
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, move |backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let parent = ns.session_id.clone();
+            let fork = request(
+                &cx,
+                acp::ForkSessionRequest::new(parent.clone(), fixture_cwd()),
+            )
+            .await?;
+            assert_eq!(fork.session_id.0.as_ref(), "ses_fork_1");
+            assert!(
+                fork.modes.is_none(),
+                "empty catalog omits the modes payload"
+            );
+            assert!(fork.config_options.is_none());
+            push_turn_end(&backend, "ses_fork_1");
+            let prompt = request(
+                &cx,
+                PromptRequest::new(
+                    fork.session_id,
+                    vec![ContentBlock::Text(TextContent::new("hi"))],
+                ),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert_eq!(
             backend.recorded_forked(),
             vec!["ses_mock_1".to_string()],
@@ -8281,165 +7230,104 @@ mod tests {
             });
             info
         });
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let fork = cx
-                    .send_request(acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = fork.modes.as_ref().expect("modes payload present");
-                assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
-                assert_eq!(modes.available_modes.len(), 1);
-                let opts = fork
-                    .config_options
-                    .as_ref()
-                    .expect("config options present");
-                let agent = as_select(option_by_id(opts, "agent"));
-                assert_eq!(agent.current_value.0.as_ref(), "orchestrator");
-                let model = as_select(option_by_id(opts, "model"));
-                assert_eq!(model.current_value.0.as_ref(), "astra/GLM-5.3-astra");
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let fork = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await?;
+            let modes = fork.modes.as_ref().expect("modes payload present");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
+            assert_eq!(modes.available_modes.len(), 1);
+            let opts = fork
+                .config_options
+                .as_ref()
+                .expect("config options present");
+            let agent = as_select(option_by_id(opts, "agent"));
+            assert_eq!(agent.current_value.0.as_ref(), "orchestrator");
+            let model = as_select(option_by_id(opts, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "astra/GLM-5.3-astra");
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn fork_backend_error_surfaces_as_internal_error() {
         let backend = MockBackend::new();
         backend.fail_fork();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let err = cx
-                    .send_request(acp::ForkSessionRequest::new(ns.session_id, test_cwd()))
-                    .block_task()
-                    .await
-                    .expect_err("backend fork failure must surface");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let err = request(&cx, acp::ForkSessionRequest::new(ns.session_id, test_cwd()))
+                .await
+                .expect_err("backend fork failure must surface");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn fork_unknown_source_reports_not_found() {
         let backend = MockBackend::new();
         backend.fork_not_found();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let err = cx
-                    .send_request(acp::ForkSessionRequest::new("ses_missing", fixture_cwd()))
-                    .block_task()
-                    .await
-                    .expect_err("an unknown fork source must surface");
-                assert_eq!(
-                    err.code,
-                    agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-                );
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new("ses_missing", fixture_cwd()),
+            )
+            .await
+            .expect_err("an unknown fork source must surface");
+            assert_eq!(
+                err.code,
+                agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+            );
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn fork_unknown_source_with_cursor_reports_not_found() {
         let backend = MockBackend::new();
         backend.set_session_not_found();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let err = cx
-                    .send_request(
-                        acp::ForkSessionRequest::new("ses_missing", fixture_cwd())
-                            .cursor_id(acp::CursorId::new("ses_missing/before/msg_turn_1")),
-                    )
-                    .block_task()
-                    .await
-                    .expect_err("an unknown fork source must surface");
-                assert_eq!(
-                    err.code,
-                    agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-                );
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new("ses_missing", fixture_cwd())
+                    .cursor_id(acp::CursorId::new("ses_missing/before/msg_turn_1")),
+            )
+            .await
+            .expect_err("an unknown fork source must surface");
+            assert_eq!(
+                err.code,
+                agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+            );
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn fork_rejects_relative_cwd_without_backend_call() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let err = cx
-                    .send_request(acp::ForkSessionRequest::new("ses_any", "relative/path"))
-                    .block_task()
-                    .await
-                    .expect_err("relative cwd must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            },
-        )
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new("ses_any", "relative/path"),
+            )
+            .await
+            .expect_err("relative cwd must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert!(
             backend.recorded_forked().is_empty(),
             "a rejected fork must not reach the backend"
@@ -8455,34 +7343,20 @@ mod tests {
         ]);
         backend.set_argument_commands(&[("review", true), ("changelog", false)]);
         let gate = backend.gate_commands();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns_fut = cx.send_request(NewSessionRequest::new(test_cwd()));
-                let ns =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), ns_fut.block_task())
-                        .await
-                        .expect(
-                            "newSession response within 10s (must not wait for the command fetch)",
-                        )
-                        .expect("newSession ok");
-                let sid = ns.session_id.clone();
-                let _ = gate.send(());
-                wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
-                assert_eq!(sid.0.as_ref(), "ses_mock_1");
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, move |_backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let ns_fut = cx.send_request(NewSessionRequest::new(test_cwd()));
+            let ns = tokio::time::timeout(Duration::from_secs(10), ns_fut.block_task())
+                .await
+                .expect("newSession response within 10s (must not wait for the command fetch)")
+                .expect("newSession ok");
+            let sid = ns.session_id.clone();
+            let _ = gate.send(());
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            assert_eq!(sid.0.as_ref(), "ses_mock_1");
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         assert!(
             notifications
@@ -8519,35 +7393,22 @@ mod tests {
         backend.set_commands(vec![
             serde_json::json!({ "name": "commit", "description": "git commit" }),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _ = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new("ses_mock_2", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                assert!(
-                    resume.modes.is_none(),
-                    "empty catalog omits the modes payload"
-                );
-                wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, move |_backend, collected, cx| async move {
+            initialize(&cx).await?;
+            request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            let resume = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_2", fixture_cwd()),
+            )
+            .await?;
+            assert!(
+                resume.modes.is_none(),
+                "empty catalog omits the modes payload"
+            );
+            wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         let pushes = commands_pushes(&notifications);
         assert_eq!(pushes.len(), 2, "load and resume each push once");
@@ -8592,27 +7453,13 @@ mod tests {
                 "description": "the builtin's name — dropped"
             }),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |_backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _ = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, move |_backend, collected, cx| async move {
+            initialize(&cx).await?;
+            request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         let pushes = commands_pushes(&notifications);
         assert_eq!(pushes.len(), 1);
@@ -8659,76 +7506,62 @@ mod tests {
             "name": "Git Release",
             "description": "prepare a release"
         })]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _ = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
-                assert_eq!(
-                    commands_pushes(&collected.lock().expect("c"))[0]
-                        .available_commands
-                        .len(),
-                    3
-                );
-                wait_for_listener(&backend).await;
+        run_client(&backend, move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            assert_eq!(
+                commands_pushes(&collected.lock().expect("c"))[0]
+                    .available_commands
+                    .len(),
+                3
+            );
+            wait_for_listener(&backend).await;
 
-                backend.set_skills(vec![serde_json::json!({
-                    "id": "git-release",
-                    "name": "Git Release",
-                    "description": "changed"
-                })]);
-                backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
-                    kind: "skill.updated".to_string(),
-                    location: Some(dto::Location {
-                        directory: test_cwd(),
-                    }),
-                }));
-                wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
-                assert_eq!(
-                    commands_pushes(&collected.lock().expect("c"))[1].available_commands[2]
-                        .description
-                        .as_str(),
-                    "changed"
-                );
+            backend.set_skills(vec![serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "changed"
+            })]);
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "skill.updated".to_string(),
+                location: Some(dto::Location {
+                    directory: test_cwd(),
+                }),
+            }));
+            wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
+            assert_eq!(
+                commands_pushes(&collected.lock().expect("c"))[1].available_commands[2]
+                    .description
+                    .as_str(),
+                "changed"
+            );
 
-                backend.set_skills(vec![serde_json::json!({
-                    "id": "git-release",
-                    "name": "Git Release",
-                    "description": "changed"
-                })]);
-                backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
-                    kind: "command.updated".to_string(),
-                    location: None,
-                }));
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                while backend.recorded_listed_directories().len() < 6 {
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "the unchanged-catalog reload never ran"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                assert_eq!(
-                    commands_pushes(&collected.lock().expect("c")).len(),
-                    2,
-                    "an unchanged catalog never republishes"
+            backend.set_skills(vec![serde_json::json!({
+                "id": "git-release",
+                "name": "Git Release",
+                "description": "changed"
+            })]);
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "command.updated".to_string(),
+                location: None,
+            }));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while backend.recorded_listed_directories().len() < 6 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the unchanged-catalog reload never ran"
                 );
-                Ok(())
-            },
-        )
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                commands_pushes(&collected.lock().expect("c")).len(),
+                2,
+                "an unchanged catalog never republishes"
+            );
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[test]
@@ -8947,70 +7780,41 @@ mod tests {
             wire_agent("title", "primary", true, None),
             wire_agent("dreamer-x", "all", false, None),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = ns.modes.expect("newSession carries the mode state");
-                assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
-                let ids: Vec<&str> = modes
-                    .available_modes
-                    .iter()
-                    .map(|m| m.id.0.as_ref())
-                    .collect();
-                assert_eq!(ids, vec!["orchestrator", "build", "dreamer-x"]);
-                assert_eq!(
-                    modes.available_modes[0].description.as_deref(),
-                    Some("plans and delegates"),
-                    "description passthrough"
-                );
-                assert_eq!(modes.available_modes[1].name.as_str(), "build");
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let modes = ns.modes.expect("newSession carries the mode state");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
+            let ids: Vec<&str> = modes
+                .available_modes
+                .iter()
+                .map(|m| m.id.0.as_ref())
+                .collect();
+            assert_eq!(ids, vec!["orchestrator", "build", "dreamer-x"]);
+            assert_eq!(
+                modes.available_modes[0].description.as_deref(),
+                Some("plans and delegates"),
+                "description passthrough"
+            );
+            assert_eq!(modes.available_modes[1].name.as_str(), "build");
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn set_mode_calls_wire_emits_single_update_and_rejects_unknown_session() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let err = cx
-                    .send_request(acp::SetSessionModeRequest::new("ses_unknown", "build"))
-                    .block_task()
-                    .await
-                    .expect_err("unknown session must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                let _ = cx
-                    .send_request(acp::SetSessionModeRequest::new(sid, "build"))
-                    .block_task()
-                    .await?;
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        let collected = run_client(&backend, async move |_, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let err = request(&cx, acp::SetSessionModeRequest::new("ses_unknown", "build"))
+                .await
+                .expect_err("unknown session must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            request(&cx, acp::SetSessionModeRequest::new(sid, "build")).await?;
+            Ok(())
+        })
+        .await;
         assert_eq!(
             backend.recorded_set_agent_calls(),
             vec![("ses_mock_1".to_string(), "build".to_string())],
@@ -9029,57 +7833,29 @@ mod tests {
     #[tokio::test]
     async fn agent_selected_remote_switch_emits_update_then_echo_stays_suppressed() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                backend.push(agent_selected(&sid.0, "build"));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                backend.push(agent_selected(&sid.0, "build"));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(agent_selected(&sid.0, "build"));
+            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            let prompt = request(&cx, text_prompt(sid.clone(), "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(agent_selected(&sid.0, "build"));
+            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            let prompt = request(&cx, text_prompt(sid, "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         let updates = mode_updates(&notifications);
         assert_eq!(
@@ -9093,67 +7869,39 @@ mod tests {
     #[tokio::test]
     async fn step_started_self_heals_desynced_tracked_mode() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let started = |agent: Option<&str>| {
-                    dto::SessionEvent::StepStarted(dto::StepStarted {
-                        session: dto::SessionRef {
-                            sessionID: sid.0.to_string(),
-                        },
-                        agent: agent.map(str::to_string),
-                        model: None,
-                        assistantMessageID: "msg_x".into(),
-                    })
-                };
-                backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                backend.push(started(Some("build")));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                backend.push(started(Some("build")));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: sid.0.to_string(),
-                }));
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        let collected = run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let started = |agent: Option<&str>| {
+                dto::SessionEvent::StepStarted(dto::StepStarted {
+                    session: dto::SessionRef {
+                        sessionID: sid.0.to_string(),
+                    },
+                    agent: agent.map(str::to_string),
+                    model: None,
+                    assistantMessageID: "msg_x".into(),
+                })
+            };
+            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(started(Some("build")));
+            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            let prompt = request(&cx, text_prompt(sid.clone(), "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(started(Some("build")));
+            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            }));
+            let prompt = request(&cx, text_prompt(sid, "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         let updates = mode_updates(&notifications);
         assert_eq!(updates.len(), 1, "self-heal fires once on the desync");
@@ -9172,54 +7920,42 @@ mod tests {
             wire_msg("assistant", Some("build")),
             wire_msg("idle", None),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let load = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = load.modes.expect("load carries the mode state");
-                assert_eq!(modes.current_mode_id.0.as_ref(), "build");
-                backend.set_messages(vec![
-                    wire_msg("user", None),
-                    wire_msg("assistant", Some("build")),
-                    wire_msg("assistant", Some("orchestrator")),
-                ]);
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = resume.modes.expect("resume carries the mode state");
-                assert_eq!(
-                    modes.current_mode_id.0.as_ref(),
-                    "orchestrator",
-                    "newest assistant message wins"
-                );
-                backend.set_messages(vec![wire_msg("user", None)]);
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = resume.modes.expect("resume carries the mode state");
-                assert_eq!(
-                    modes.current_mode_id.0.as_ref(),
-                    "orchestrator",
-                    "no assistant -> default"
-                );
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            initialize(&cx).await?;
+            let load = request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            let modes = load.modes.expect("load carries the mode state");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "build");
+            backend.set_messages(vec![
+                wire_msg("user", None),
+                wire_msg("assistant", Some("build")),
+                wire_msg("assistant", Some("orchestrator")),
+            ]);
+            let resume = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()),
+            )
+            .await?;
+            let modes = resume.modes.expect("resume carries the mode state");
+            assert_eq!(
+                modes.current_mode_id.0.as_ref(),
+                "orchestrator",
+                "newest assistant message wins"
+            );
+            backend.set_messages(vec![wire_msg("user", None)]);
+            let resume = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()),
+            )
+            .await?;
+            let modes = resume.modes.expect("resume carries the mode state");
+            assert_eq!(
+                modes.current_mode_id.0.as_ref(),
+                "orchestrator",
+                "no assistant -> default"
+            );
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[test]
@@ -9255,63 +7991,38 @@ mod tests {
             wire_agent("dreamer-x", "all", false, None),
             wire_agent("compaction", "primary", true, None),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = ns.modes.expect("newSession carries the mode state");
-                assert_eq!(modes.current_mode_id.0.as_ref(), "build");
-                let ids: Vec<&str> = modes
-                    .available_modes
-                    .iter()
-                    .map(|m| m.id.0.as_ref())
-                    .collect();
-                assert_eq!(ids, vec!["build", "dreamer-x"]);
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let modes = ns.modes.expect("newSession carries the mode state");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "build");
+            let ids: Vec<&str> = modes
+                .available_modes
+                .iter()
+                .map(|m| m.id.0.as_ref())
+                .collect();
+            assert_eq!(ids, vec!["build", "dreamer-x"]);
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn new_session_without_pickable_modes_omits_the_modes_payload() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                assert!(ns.modes.is_none(), "empty catalog omits the modes payload");
-                b.fail_agents();
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                assert!(
-                    ns.modes.is_none(),
-                    "failed agents fetch omits the modes payload"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, move |b, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            assert!(ns.modes.is_none(), "empty catalog omits the modes payload");
+            b.fail_agents();
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            assert!(
+                ns.modes.is_none(),
+                "failed agents fetch omits the modes payload"
+            );
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -9321,137 +8032,95 @@ mod tests {
             wire_agent("build", "primary", false, None),
             wire_agent("explorer", "subagent", false, None),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let load = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = load.modes.expect("load carries the mode state");
-                assert_eq!(modes.current_mode_id.0.as_ref(), "build");
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let modes = resume.modes.expect("resume carries the mode state");
-                assert_eq!(modes.current_mode_id.0.as_ref(), "build");
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let load = request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            let modes = load.modes.expect("load carries the mode state");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "build");
+            let resume = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()),
+            )
+            .await?;
+            let modes = resume.modes.expect("resume carries the mode state");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "build");
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn new_session_config_options_both_pickers_capability_gated() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                assert!(
-                    ns.modes.is_some(),
-                    "modes payload stays for non-declaring clients"
-                );
-                assert!(
-                    ns.config_options.is_none(),
-                    "no capability → no config options"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        let backend = MockBackend::with_catalog();
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            assert!(
+                ns.modes.is_some(),
+                "modes payload stays for non-declaring clients"
+            );
+            assert!(
+                ns.config_options.is_none(),
+                "no capability → no config options"
+            );
+            Ok(())
+        })
+        .await;
 
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let options = ns.config_options.expect("config options present");
-                assert_eq!(options.len(), 2, "agent + model options");
+        let backend = MockBackend::with_catalog();
+        run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let options = ns.config_options.expect("config options present");
+            assert_eq!(options.len(), 2, "agent + model options");
 
-                let agent = option_by_id(&options, "agent");
-                assert_eq!(agent.category, Some(acp::SessionConfigOptionCategory::Mode));
-                assert_eq!(agent.name, "Agent");
-                let select = as_select(agent);
-                assert_eq!(select.current_value.0.as_ref(), "orchestrator");
-                let acp::SessionConfigSelectOptions::Ungrouped(values) = &select.options else {
-                    panic!("agent options must be ungrouped");
-                };
-                let ids: Vec<&str> = values.iter().map(|v| v.value.0.as_ref()).collect();
-                assert_eq!(ids, vec!["orchestrator", "build"]);
+            let agent = option_by_id(&options, "agent");
+            assert_eq!(agent.category, Some(acp::SessionConfigOptionCategory::Mode));
+            assert_eq!(agent.name, "Agent");
+            let select = as_select(agent);
+            assert_eq!(select.current_value.0.as_ref(), "orchestrator");
+            let acp::SessionConfigSelectOptions::Ungrouped(values) = &select.options else {
+                panic!("agent options must be ungrouped");
+            };
+            let ids: Vec<&str> = values.iter().map(|v| v.value.0.as_ref()).collect();
+            assert_eq!(ids, vec!["orchestrator", "build"]);
 
-                let model = option_by_id(&options, "model");
-                assert_eq!(
-                    model.category,
-                    Some(acp::SessionConfigOptionCategory::Model)
-                );
-                assert_eq!(model.name, "Model");
-                let select = as_select(model);
-                assert_eq!(select.current_value.0.as_ref(), "__default__");
-                let groups = grouped(select);
-                assert_eq!(groups.len(), 2);
-                assert_eq!(groups[0].group.0.as_ref(), "astra");
-                assert_eq!(groups[0].name, "astra");
-                assert_eq!(groups[1].group.0.as_ref(), "openai");
-                assert_eq!(groups[1].name, "openai");
-                let astra: Vec<(String, String)> = groups[0]
-                    .options
-                    .iter()
-                    .map(|o| (o.value.0.as_ref().to_string(), o.name.clone()))
-                    .collect();
-                assert_eq!(
-                    astra,
-                    vec![
-                        ("__default__".to_string(), "Default".to_string()),
-                        ("astra/GLM-5.3-astra".to_string(), "GLM 5.3".to_string()),
-                        (
-                            "astra/deepseek_v4_flash_code".to_string(),
-                            "deepseek_v4_flash_code".to_string()
-                        ),
-                    ]
-                );
-                assert_eq!(groups[1].options.len(), 2);
-                assert_eq!(groups[1].options[0].value.0.as_ref(), "openai/gpt-6");
-                assert_eq!(groups[1].options[0].name, "GPT-6");
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+            let model = option_by_id(&options, "model");
+            assert_eq!(
+                model.category,
+                Some(acp::SessionConfigOptionCategory::Model)
+            );
+            assert_eq!(model.name, "Model");
+            let select = as_select(model);
+            assert_eq!(select.current_value.0.as_ref(), "__default__");
+            let groups = grouped(select);
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].group.0.as_ref(), "astra");
+            assert_eq!(groups[0].name, "astra");
+            assert_eq!(groups[1].group.0.as_ref(), "openai");
+            assert_eq!(groups[1].name, "openai");
+            let astra: Vec<(String, String)> = groups[0]
+                .options
+                .iter()
+                .map(|o| (o.value.0.as_ref().to_string(), o.name.clone()))
+                .collect();
+            assert_eq!(
+                astra,
+                vec![
+                    ("__default__".to_string(), "Default".to_string()),
+                    ("astra/GLM-5.3-astra".to_string(), "GLM 5.3".to_string()),
+                    (
+                        "astra/deepseek_v4_flash_code".to_string(),
+                        "deepseek_v4_flash_code".to_string()
+                    ),
+                ]
+            );
+            assert_eq!(groups[1].options.len(), 2);
+            assert_eq!(groups[1].options[0].value.0.as_ref(), "openai/gpt-6");
+            assert_eq!(groups[1].options[0].name, "GPT-6");
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -9466,17 +8135,9 @@ mod tests {
             wire_agent("plan", "primary", false, None),
         ]);
         backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, Arc::clone(&backend), |backend, _, cx| async move {
-            cx.send_request(init_with_config_options())
-                .block_task()
-                .await?;
-            let session = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
+        run_client(&backend, |backend, _, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let session = request(&cx, NewSessionRequest::new(test_cwd())).await?;
             let options = session.config_options.unwrap();
             let model = as_select(option_by_id(&options, "model"));
             assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
@@ -9484,45 +8145,41 @@ mod tests {
             assert_eq!(effort.current_value.0.as_ref(), "low");
             assert!(backend.recorded_set_model_calls().is_empty());
 
-            cx.send_request(acp::SetSessionConfigOptionRequest::new(
-                session.session_id.clone(),
-                "reasoning_effort",
-                "high",
-            ))
-            .block_task()
+            request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    session.session_id.clone(),
+                    "reasoning_effort",
+                    "high",
+                ),
+            )
             .await?;
-            let switched = cx
-                .send_request(acp::SetSessionConfigOptionRequest::new(
-                    session.session_id,
-                    "agent",
-                    "plan",
-                ))
-                .block_task()
-                .await?;
+            let switched = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(session.session_id, "agent", "plan"),
+            )
+            .await?;
             let options = switched.config_options;
             let model = as_select(option_by_id(&options, "model"));
             assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
             let effort = as_select(option_by_id(&options, "reasoning_effort"));
             assert_eq!(effort.current_value.0.as_ref(), "high");
 
-            let session = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let switched = cx
-                .send_request(acp::SetSessionConfigOptionRequest::new(
+            let session = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let switched = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
                     session.session_id,
                     "model",
                     "astra/GLM-5.3-astra",
-                ))
-                .block_task()
-                .await?;
+                ),
+            )
+            .await?;
             let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
             assert_eq!(effort.current_value.0.as_ref(), "low");
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
         let calls = backend.recorded_set_model_calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].1.effort(), Some("high"));
@@ -9540,17 +8197,9 @@ mod tests {
         });
         backend.set_agents(vec![wire_agent("build", "primary", false, None), plan]);
         *backend.default_model.lock().unwrap() = catalog_models().into_iter().next();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _) = run_client(svc, Arc::clone(&backend), |backend, _, cx| async move {
-            cx.send_request(init_with_config_options())
-                .block_task()
-                .await?;
-            let session = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
+        run_client(&backend, |backend, _, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let session = request(&cx, NewSessionRequest::new(test_cwd())).await?;
             let options = session.config_options.unwrap();
             let model = as_select(option_by_id(&options, "model"));
             assert_eq!(model.current_value.0.as_ref(), "astra/GLM-5.3-astra");
@@ -9562,14 +8211,15 @@ mod tests {
                     .any(|option| option.value.0.as_ref() == "high")
             );
 
-            let switched = cx
-                .send_request(acp::SetSessionConfigOptionRequest::new(
+            let switched = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
                     session.session_id.clone(),
                     "agent",
                     "plan",
-                ))
-                .block_task()
-                .await?;
+                ),
+            )
+            .await?;
             let model = as_select(option_by_id(&switched.config_options, "model"));
             assert_eq!(model.current_value.0.as_ref(), "openai/custom");
             let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
@@ -9579,22 +8229,17 @@ mod tests {
 
             backend.set_models(catalog_models());
             for (id, value) in [("model", "openai/gpt-6"), ("reasoning_effort", "high")] {
-                cx.send_request(acp::SetSessionConfigOptionRequest::new(
-                    session.session_id.clone(),
-                    id,
-                    value,
-                ))
-                .block_task()
+                request(
+                    &cx,
+                    acp::SetSessionConfigOptionRequest::new(session.session_id.clone(), id, value),
+                )
                 .await?;
             }
-            let switched = cx
-                .send_request(acp::SetSessionConfigOptionRequest::new(
-                    session.session_id,
-                    "agent",
-                    "build",
-                ))
-                .block_task()
-                .await?;
+            let switched = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(session.session_id, "agent", "build"),
+            )
+            .await?;
             let model = as_select(option_by_id(&switched.config_options, "model"));
             assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
             let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
@@ -9602,7 +8247,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
         assert_eq!(backend.recorded_set_model_calls().len(), 2);
     }
 
@@ -9613,132 +8257,85 @@ mod tests {
             wire_agent("orchestrator", "primary", false, None),
             wire_agent("build", "primary", false, None),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let options = ns.config_options.expect("agent option present");
-                assert_eq!(options.len(), 1);
-                assert_eq!(options[0].id.0.as_ref(), "agent");
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let options = ns.config_options.expect("agent option present");
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].id.0.as_ref(), "agent");
+            Ok(())
+        })
+        .await;
 
         let backend = MockBackend::new();
         backend.set_models(catalog_models());
         backend.fail_agents();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let options = ns.config_options.expect("model option present");
-                assert_eq!(options.len(), 1);
-                let model = option_by_id(&options, "model");
-                assert_eq!(as_select(model).current_value.0.as_ref(), "__default__");
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let options = ns.config_options.expect("model option present");
+            assert_eq!(options.len(), 1);
+            let model = option_by_id(&options, "model");
+            assert_eq!(as_select(model).current_value.0.as_ref(), "__default__");
+            Ok(())
+        })
+        .await;
 
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                assert!(
-                    ns.config_options.is_none(),
-                    "nothing to render → omit the field"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            assert!(
+                ns.config_options.is_none(),
+                "nothing to render → omit the field"
+            );
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn set_config_option_model_calls_wire_and_tracks() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        "ses_unknown",
-                        "model",
-                        "astra/GLM-5.3-astra",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("unknown session must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "astra/GLM-5.3-astra",
-                    ))
-                    .block_task()
-                    .await?;
-                let model = option_by_id(&resp.config_options, "model");
-                assert_eq!(
-                    as_select(model).current_value.0.as_ref(),
-                    "astra/GLM-5.3-astra"
-                );
-                let groups = grouped(as_select(model));
-                let first = &groups[0].options[0];
-                assert_ne!(
-                    first.value.0.as_ref(),
-                    "__default__",
-                    "concrete model → Default option is gone"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        let backend = MockBackend::with_catalog();
+        let collected = run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    "ses_unknown",
+                    "model",
+                    "astra/GLM-5.3-astra",
+                ),
+            )
+            .await
+            .expect_err("unknown session must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "astra/GLM-5.3-astra",
+                ),
+            )
+            .await?;
+            let model = option_by_id(&resp.config_options, "model");
+            assert_eq!(
+                as_select(model).current_value.0.as_ref(),
+                "astra/GLM-5.3-astra"
+            );
+            let groups = grouped(as_select(model));
+            let first = &groups[0].options[0];
+            assert_ne!(
+                first.value.0.as_ref(),
+                "__default__",
+                "concrete model → Default option is gone"
+            );
+            Ok(())
+        })
+        .await;
         let calls = backend.recorded_set_model_calls();
         assert_eq!(calls.len(), 1, "exactly one wire model switch");
         assert_eq!(calls[0].0, "ses_mock_1");
@@ -9752,175 +8349,148 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_effort_option_is_model_specific_and_switches_variant() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                assert!(
-                    ns.config_options
-                        .expect("config options present")
-                        .iter()
-                        .all(|option| option.id.0.as_ref() != "reasoning_effort"),
-                    "unknown model must not expose an effort option"
-                );
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "reasoning_effort",
-                        "high",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("effort before the model is known must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "astra/GLM-5.3-astra",
-                    ))
-                    .block_task()
-                    .await?;
-                let effort = option_by_id(&resp.config_options, "reasoning_effort");
-                assert_eq!(
-                    effort.category,
-                    Some(acp::SessionConfigOptionCategory::ThoughtLevel)
-                );
-                assert_eq!(effort.name, "Reasoning effort");
-                let select = as_select(effort);
-                assert_eq!(select.current_value.0.as_ref(), "__default__");
-                let values: Vec<(&str, &str)> = ungrouped(select)
+        let backend = MockBackend::with_catalog();
+        let collected = run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
+            assert!(
+                ns.config_options
+                    .expect("config options present")
                     .iter()
-                    .map(|o| (o.value.0.as_ref(), o.name.as_str()))
-                    .collect();
-                assert_eq!(
-                    values,
-                    vec![
-                        ("__default__", "Default"),
-                        ("low", "Low"),
-                        ("medium", "Medium"),
-                        ("high", "High"),
-                    ]
-                );
+                    .all(|option| option.id.0.as_ref() != "reasoning_effort"),
+                "unknown model must not expose an effort option"
+            );
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "reasoning_effort", "high"),
+            )
+            .await
+            .expect_err("effort before the model is known must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
 
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "reasoning_effort",
-                        "high",
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(
-                    as_select(option_by_id(&resp.config_options, "reasoning_effort"))
-                        .current_value
-                        .0
-                        .as_ref(),
-                    "high"
-                );
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "astra/GLM-5.3-astra",
+                ),
+            )
+            .await?;
+            let effort = option_by_id(&resp.config_options, "reasoning_effort");
+            assert_eq!(
+                effort.category,
+                Some(acp::SessionConfigOptionCategory::ThoughtLevel)
+            );
+            assert_eq!(effort.name, "Reasoning effort");
+            let select = as_select(effort);
+            assert_eq!(select.current_value.0.as_ref(), "__default__");
+            let values: Vec<(&str, &str)> = ungrouped(select)
+                .iter()
+                .map(|o| (o.value.0.as_ref(), o.name.as_str()))
+                .collect();
+            assert_eq!(
+                values,
+                vec![
+                    ("__default__", "Default"),
+                    ("low", "Low"),
+                    ("medium", "Medium"),
+                    ("high", "High"),
+                ]
+            );
 
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "reasoning_effort",
-                        "max",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("unsupported effort must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "reasoning_effort", "high"),
+            )
+            .await?;
+            assert_eq!(
+                as_select(option_by_id(&resp.config_options, "reasoning_effort"))
+                    .current_value
+                    .0
+                    .as_ref(),
+                "high"
+            );
 
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "reasoning_effort",
-                        "__default__",
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(
-                    as_select(option_by_id(&resp.config_options, "reasoning_effort"))
-                        .current_value
-                        .0
-                        .as_ref(),
-                    "__default__"
-                );
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "reasoning_effort", "max"),
+            )
+            .await
+            .expect_err("unsupported effort must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
 
-                let _ = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "reasoning_effort",
-                        "high",
-                    ))
-                    .block_task()
-                    .await?;
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "openai/gpt-6",
-                    ))
-                    .block_task()
-                    .await?;
-                let effort = option_by_id(&resp.config_options, "reasoning_effort");
-                assert_eq!(as_select(effort).current_value.0.as_ref(), "high");
-                let values: Vec<&str> = ungrouped(as_select(effort))
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "reasoning_effort",
+                    "__default__",
+                ),
+            )
+            .await?;
+            assert_eq!(
+                as_select(option_by_id(&resp.config_options, "reasoning_effort"))
+                    .current_value
+                    .0
+                    .as_ref(),
+                "__default__"
+            );
+
+            request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "reasoning_effort", "high"),
+            )
+            .await?;
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "model", "openai/gpt-6"),
+            )
+            .await?;
+            let effort = option_by_id(&resp.config_options, "reasoning_effort");
+            assert_eq!(as_select(effort).current_value.0.as_ref(), "high");
+            let values: Vec<&str> = ungrouped(as_select(effort))
+                .iter()
+                .map(|o| o.value.0.as_ref())
+                .collect();
+            assert_eq!(values, vec!["__default__", "low", "high"]);
+
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "openai/gpt-6-medium",
+                ),
+            )
+            .await?;
+            let effort = option_by_id(&resp.config_options, "reasoning_effort");
+            assert_eq!(as_select(effort).current_value.0.as_ref(), "__default__");
+            let values: Vec<&str> = ungrouped(as_select(effort))
+                .iter()
+                .map(|o| o.value.0.as_ref())
+                .collect();
+            assert_eq!(values, vec!["__default__", "medium"]);
+
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    sid,
+                    "model",
+                    "astra/deepseek_v4_flash_code",
+                ),
+            )
+            .await?;
+            assert!(
+                resp.config_options
                     .iter()
-                    .map(|o| o.value.0.as_ref())
-                    .collect();
-                assert_eq!(values, vec!["__default__", "low", "high"]);
-
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "openai/gpt-6-medium",
-                    ))
-                    .block_task()
-                    .await?;
-                let effort = option_by_id(&resp.config_options, "reasoning_effort");
-                assert_eq!(as_select(effort).current_value.0.as_ref(), "__default__");
-                let values: Vec<&str> = ungrouped(as_select(effort))
-                    .iter()
-                    .map(|o| o.value.0.as_ref())
-                    .collect();
-                assert_eq!(values, vec!["__default__", "medium"]);
-
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid,
-                        "model",
-                        "astra/deepseek_v4_flash_code",
-                    ))
-                    .block_task()
-                    .await?;
-                assert!(
-                    resp.config_options
-                        .iter()
-                        .all(|option| option.id.0.as_ref() != "reasoning_effort"),
-                    "a model without variants offers no effort option"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+                    .all(|option| option.id.0.as_ref() != "reasoning_effort"),
+                "a model without variants offers no effort option"
+            );
+            Ok(())
+        })
+        .await;
 
         let calls = backend.recorded_set_model_calls();
         assert_eq!(calls.len(), 7, "model + effort switches each hit the wire");
@@ -9968,72 +8538,56 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_models(catalog_models());
         backend.set_agents(vec![wire_agent("build", "build", false, None)]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
 
-                backend.remote_push(dto::SessionEvent::ModelSelected(
-                    dto::SessionModelSelected {
-                        sessionID: "ses_mock_1".into(),
-                        model: dto::ModelRef {
-                            id: "GLM-5.3-astra".into(),
-                            providerID: "astra".into(),
-                            variant: Some("high".into()),
-                        },
+            backend.remote_push(dto::SessionEvent::ModelSelected(
+                dto::SessionModelSelected {
+                    sessionID: "ses_mock_1".into(),
+                    model: dto::ModelRef {
+                        id: "GLM-5.3-astra".into(),
+                        providerID: "astra".into(),
+                        variant: Some("high".into()),
                     },
-                ));
-                wait_for(&collected, |n| {
-                    config_option_pushes(n).iter().any(|push| {
-                        push.config_options
-                            .iter()
-                            .find(|option| option.id.0.as_ref() == "reasoning_effort")
-                            .is_some_and(|option| {
-                                as_select(option).current_value.0.as_ref() == "high"
-                            })
-                    })
+                },
+            ));
+            wait_for(&collected, |n| {
+                config_option_pushes(n).iter().any(|push| {
+                    push.config_options
+                        .iter()
+                        .find(|option| option.id.0.as_ref() == "reasoning_effort")
+                        .is_some_and(|option| as_select(option).current_value.0.as_ref() == "high")
                 })
-                .await;
+            })
+            .await;
 
-                backend.remote_push(dto::SessionEvent::ModelSelected(
-                    dto::SessionModelSelected {
-                        sessionID: "ses_mock_1".into(),
-                        model: dto::ModelRef {
-                            id: "GLM-5.3-astra".into(),
-                            providerID: "astra".into(),
-                            variant: None,
-                        },
+            backend.remote_push(dto::SessionEvent::ModelSelected(
+                dto::SessionModelSelected {
+                    sessionID: "ses_mock_1".into(),
+                    model: dto::ModelRef {
+                        id: "GLM-5.3-astra".into(),
+                        providerID: "astra".into(),
+                        variant: None,
                     },
-                ));
-                wait_for(&collected, |n| {
-                    config_option_pushes(n).iter().any(|push| {
-                        push.config_options
-                            .iter()
-                            .find(|option| option.id.0.as_ref() == "reasoning_effort")
-                            .is_some_and(|option| {
-                                as_select(option).current_value.0.as_ref() == "__default__"
-                            })
-                    })
+                },
+            ));
+            wait_for(&collected, |n| {
+                config_option_pushes(n).iter().any(|push| {
+                    push.config_options
+                        .iter()
+                        .find(|option| option.id.0.as_ref() == "reasoning_effort")
+                        .is_some_and(|option| {
+                            as_select(option).current_value.0.as_ref() == "__default__"
+                        })
                 })
-                .await;
-                Ok(())
-            },
-        )
+            })
+            .await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let pushes = config_option_pushes(&notifications);
@@ -10087,74 +8641,50 @@ mod tests {
 
     #[tokio::test]
     async fn set_config_option_default_noop_and_invalid_values_push_state() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "__default__",
-                    ))
-                    .block_task()
-                    .await?;
-                let model = option_by_id(&resp.config_options, "model");
-                assert_eq!(as_select(model).current_value.0.as_ref(), "__default__");
-                assert_eq!(
-                    grouped(as_select(model))[0].options[0].value.0.as_ref(),
-                    "__default__"
-                );
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "codebuddy/gpt-6-sol",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("value not in the catalog must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid.clone(),
-                        "model",
-                        "not-a-model-ref",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("malformed value must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid,
-                        "bogus_config_id",
-                        "x",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("unknown config id must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        let backend = MockBackend::with_catalog();
+        let collected = run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "model", "__default__"),
+            )
+            .await?;
+            let model = option_by_id(&resp.config_options, "model");
+            assert_eq!(as_select(model).current_value.0.as_ref(), "__default__");
+            assert_eq!(
+                grouped(as_select(model))[0].options[0].value.0.as_ref(),
+                "__default__"
+            );
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    "model",
+                    "codebuddy/gpt-6-sol",
+                ),
+            )
+            .await
+            .expect_err("value not in the catalog must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid.clone(), "model", "not-a-model-ref"),
+            )
+            .await
+            .expect_err("malformed value must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid, "bogus_config_id", "x"),
+            )
+            .await
+            .expect_err("unknown config id must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
         assert!(
             backend.recorded_set_model_calls().is_empty(),
             "__default__ is a no-op; invalid values never reach the wire"
@@ -10170,38 +8700,21 @@ mod tests {
 
     #[tokio::test]
     async fn set_config_option_agent_reuses_set_mode_semantics() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let resp = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid, "agent", "build",
-                    ))
-                    .block_task()
-                    .await?;
-                let agent = option_by_id(&resp.config_options, "agent");
-                assert_eq!(as_select(agent).current_value.0.as_ref(), "build");
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        let backend = MockBackend::with_catalog();
+        let collected = run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
+            let resp = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid, "agent", "build"),
+            )
+            .await?;
+            let agent = option_by_id(&resp.config_options, "agent");
+            assert_eq!(as_select(agent).current_value.0.as_ref(), "build");
+            Ok(())
+        })
+        .await;
         assert_eq!(
             backend.recorded_set_agent_calls(),
             vec![("ses_mock_1".to_string(), "build".to_string())]
@@ -10219,41 +8732,22 @@ mod tests {
 
     #[tokio::test]
     async fn set_model_failure_rejects_and_pushes_current_state() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
+        let backend = MockBackend::with_catalog();
         backend.fail_set_model();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let err = cx
-                    .send_request(acp::SetSessionConfigOptionRequest::new(
-                        sid,
-                        "model",
-                        "astra/GLM-5.3-astra",
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("wire failure must surface as an error");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        let collected = run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
+            let err = request(
+                &cx,
+                acp::SetSessionConfigOptionRequest::new(sid, "model", "astra/GLM-5.3-astra"),
+            )
+            .await
+            .expect_err("wire failure must surface as an error");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
         assert_eq!(
             backend.recorded_set_model_calls().len(),
             1,
@@ -10272,98 +8766,61 @@ mod tests {
 
     #[tokio::test]
     async fn model_selected_and_step_started_track_and_push_with_echo_suppression() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let exec_started = || {
-                    dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                        sessionID: sid.0.to_string(),
-                    })
-                };
-                let exec_succeeded = || {
-                    dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: sid.0.to_string(),
-                    })
-                };
-                backend.push(exec_started());
-                backend.push(dto::SessionEvent::StepStarted(dto::StepStarted {
-                    session: dto::SessionRef {
-                        sessionID: sid.0.to_string(),
-                    },
-                    agent: Some("orchestrator".into()),
-                    model: Some(dto::ModelRef {
-                        id: "GLM-5.3-astra".into(),
-                        providerID: "astra".into(),
-                        variant: None,
-                    }),
-                    assistantMessageID: "msg_1".into(),
-                }));
-                backend.push(exec_succeeded());
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                backend.push(exec_started());
-                backend.push(dto::SessionEvent::StepStarted(dto::StepStarted {
-                    session: dto::SessionRef {
-                        sessionID: sid.0.to_string(),
-                    },
-                    agent: Some("orchestrator".into()),
-                    model: Some(dto::ModelRef {
-                        id: "GLM-5.3-astra".into(),
-                        providerID: "astra".into(),
-                        variant: None,
-                    }),
-                    assistantMessageID: "msg_2".into(),
-                }));
-                backend.push(exec_succeeded());
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                backend.push(exec_started());
-                backend.push(model_selected(&sid.0, "openai", "gpt-6"));
-                backend.push(exec_succeeded());
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![ContentBlock::Text(TextContent::new("hi"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        let backend = MockBackend::with_catalog();
+        let collected = run_client(&backend, async move |backend, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let sid = ns.session_id.clone();
+            let exec_started = || {
+                dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                    sessionID: sid.0.to_string(),
+                })
+            };
+            let exec_succeeded = || {
+                dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    sessionID: sid.0.to_string(),
+                })
+            };
+            backend.push(exec_started());
+            backend.push(dto::SessionEvent::StepStarted(dto::StepStarted {
+                session: dto::SessionRef {
+                    sessionID: sid.0.to_string(),
+                },
+                agent: Some("orchestrator".into()),
+                model: Some(dto::ModelRef {
+                    id: "GLM-5.3-astra".into(),
+                    providerID: "astra".into(),
+                    variant: None,
+                }),
+                assistantMessageID: "msg_1".into(),
+            }));
+            backend.push(exec_succeeded());
+            let prompt = request(&cx, text_prompt(sid.clone(), "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            backend.push(exec_started());
+            backend.push(dto::SessionEvent::StepStarted(dto::StepStarted {
+                session: dto::SessionRef {
+                    sessionID: sid.0.to_string(),
+                },
+                agent: Some("orchestrator".into()),
+                model: Some(dto::ModelRef {
+                    id: "GLM-5.3-astra".into(),
+                    providerID: "astra".into(),
+                    variant: None,
+                }),
+                assistantMessageID: "msg_2".into(),
+            }));
+            backend.push(exec_succeeded());
+            let prompt = request(&cx, text_prompt(sid.clone(), "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            backend.push(exec_started());
+            backend.push(model_selected(&sid.0, "openai", "gpt-6"));
+            backend.push(exec_succeeded());
+            let prompt = request(&cx, text_prompt(sid, "hi")).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         let pushes = config_option_pushes(&notifications);
         assert_eq!(pushes.len(), 2, "turn 1 self-heal + turn 3 remote switch");
@@ -10380,12 +8837,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_and_resume_use_session_record_agent_and_model() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
+        let backend = MockBackend::with_catalog();
         let mut info = wire_session("ses_mock_1", None, Some(fixture_cwd().as_str()), None);
         info.agent = Some("build".into());
         info.model = Some(dto::ModelRef {
@@ -10398,43 +8850,33 @@ mod tests {
             wire_msg("user", None),
             wire_msg("assistant", Some("orchestrator")),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let load = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let options = load.config_options.expect("config options present");
-                let agent = option_by_id(&options, "agent");
-                assert_eq!(as_select(agent).current_value.0.as_ref(), "build");
-                let model = option_by_id(&options, "model");
-                assert_eq!(
-                    as_select(model).current_value.0.as_ref(),
-                    "astra/GLM-5.3-astra"
-                );
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let options = resume.config_options.expect("config options present");
-                let agent = option_by_id(&options, "agent");
-                assert_eq!(as_select(agent).current_value.0.as_ref(), "build");
-                let model = option_by_id(&options, "model");
-                assert_eq!(
-                    as_select(model).current_value.0.as_ref(),
-                    "astra/GLM-5.3-astra"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |_, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let load = request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            let options = load.config_options.expect("config options present");
+            let agent = option_by_id(&options, "agent");
+            assert_eq!(as_select(agent).current_value.0.as_ref(), "build");
+            let model = option_by_id(&options, "model");
+            assert_eq!(
+                as_select(model).current_value.0.as_ref(),
+                "astra/GLM-5.3-astra"
+            );
+            let resume = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()),
+            )
+            .await?;
+            let options = resume.config_options.expect("config options present");
+            let agent = option_by_id(&options, "agent");
+            assert_eq!(as_select(agent).current_value.0.as_ref(), "build");
+            let model = option_by_id(&options, "model");
+            assert_eq!(
+                as_select(model).current_value.0.as_ref(),
+                "astra/GLM-5.3-astra"
+            );
+            Ok(())
+        })
+        .await;
         assert_eq!(
             backend.recorded_get_session_calls(),
             vec!["ses_mock_1".to_string(), "ses_mock_1".to_string()],
@@ -10444,12 +8886,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_falls_back_to_last_assistant_model_and_omits_drifted_agent_option() {
-        let backend = MockBackend::new();
-        backend.set_agents(vec![
-            wire_agent("orchestrator", "primary", false, None),
-            wire_agent("build", "primary", false, None),
-        ]);
-        backend.set_models(catalog_models());
+        let backend = MockBackend::with_catalog();
         backend.set_messages(vec![
             wire_msg("user", None),
             wire_msg_model(
@@ -10462,89 +8899,65 @@ mod tests {
                 }),
             ),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) =
-            run_client(svc, Arc::clone(&backend), move |_b, _c, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let load = cx
-                    .send_request(LoadSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let options = load.config_options.expect("model option present");
-                let model = option_by_id(&options, "model");
-                assert_eq!(
-                    as_select(model).current_value.0.as_ref(),
-                    "astra/deepseek_v4_flash_code",
-                    "last assistant message's model"
-                );
-                assert!(
-                    !options.iter().any(|o| o.id.0.as_ref() == "agent"),
-                    "drifted current agent must omit the agent option"
-                );
-                backend.set_messages(vec![wire_msg("user", None)]);
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()))
-                    .block_task()
-                    .await?;
-                let options = resume.config_options.expect("options present");
-                let model = option_by_id(&options, "model");
-                assert_eq!(as_select(model).current_value.0.as_ref(), "__default__");
-                assert_eq!(
-                    grouped(as_select(model))[0].options[0].value.0.as_ref(),
-                    "__default__"
-                );
-                Ok(())
-            })
-            .await;
-        outcome.expect("client run ok");
+        run_client(&backend, async move |backend, _, cx| {
+            request(&cx, init_with_config_options()).await?;
+            let load = request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            let options = load.config_options.expect("model option present");
+            let model = option_by_id(&options, "model");
+            assert_eq!(
+                as_select(model).current_value.0.as_ref(),
+                "astra/deepseek_v4_flash_code",
+                "last assistant message's model"
+            );
+            assert!(
+                !options.iter().any(|o| o.id.0.as_ref() == "agent"),
+                "drifted current agent must omit the agent option"
+            );
+            backend.set_messages(vec![wire_msg("user", None)]);
+            let resume = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_1", fixture_cwd()),
+            )
+            .await?;
+            let options = resume.config_options.expect("options present");
+            let model = option_by_id(&options, "model");
+            assert_eq!(as_select(model).current_value.0.as_ref(), "__default__");
+            assert_eq!(
+                grouped(as_select(model))[0].options[0].value.0.as_ref(),
+                "__default__"
+            );
+            Ok(())
+        })
+        .await;
+    }
+
+    fn text_prompt(session: acp::SessionId, text: &str) -> PromptRequest {
+        PromptRequest::new(session, vec![ContentBlock::Text(TextContent::new(text))])
     }
 
     fn push_turn_end(backend: &Arc<MockBackend>, sid: &str) {
         backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-            sessionID: sid.to_string(),
+            sessionID: sid.into(),
         }));
     }
 
     #[tokio::test]
     async fn prompt_resource_link_becomes_files_entry() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc")
-                    .mime_type(Some("application/json".to_string()));
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![acp::ContentBlock::ResourceLink(link)],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc")
+                .mime_type(Some("application/json".to_string()));
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::ResourceLink(link)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert_eq!(
             backend.recorded_prompt_bodies(),
             vec![(
@@ -10564,37 +8977,19 @@ mod tests {
     #[tokio::test]
     async fn prompt_resource_link_defaults_name_and_mime() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let link = acp::ResourceLink::new("", "file:///tmp/notes.md");
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![acp::ContentBlock::ResourceLink(link)],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let link = acp::ResourceLink::new("", "file:///tmp/notes.md");
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::ResourceLink(link)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(
             bodies[0].2,
@@ -10609,35 +9004,20 @@ mod tests {
     #[tokio::test]
     async fn prompt_image_data_becomes_data_url_entry() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let img = acp::ImageContent::new("aGVsbG8=", "image/png")
-                    .uri(Some("file:///tmp/shot.png".to_string()));
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let img = acp::ImageContent::new("aGVsbG8=", "image/png")
+                .uri(Some("file:///tmp/shot.png".to_string()));
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(
             bodies[0].2,
@@ -10649,35 +9029,20 @@ mod tests {
         );
 
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let img = acp::ImageContent::new("", "image/png")
-                    .uri(Some("https://example.com/a/b.png".to_string()));
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let img = acp::ImageContent::new("", "image/png")
+                .uri(Some("https://example.com/a/b.png".to_string()));
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(
             bodies[0].2,
@@ -10689,36 +9054,21 @@ mod tests {
         );
 
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let img = acp::ImageContent::new("", "image/png")
-                    .uri(Some("ftp://example.com/x.png".to_string()));
-                push_turn_end(&backend, &sid.0);
-                let err = cx
-                    .send_request(PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]))
-                    .block_task()
-                    .await
-                    .expect_err("nothing mappable left → both-empty guard");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let img = acp::ImageContent::new("", "image/png")
+                .uri(Some("ftp://example.com/x.png".to_string()));
+            push_turn_end(&backend, &sid.0);
+            let err = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
+            )
+            .await
+            .expect_err("nothing mappable left → both-empty guard");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert!(
             backend.recorded_prompt_bodies().is_empty(),
             "no wire call for a dropped-only prompt"
@@ -10728,40 +9078,21 @@ mod tests {
     #[tokio::test]
     async fn prompt_mixed_text_and_resource_link_use_both_surfaces() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let blocks = vec![
-                    acp::ContentBlock::Text(TextContent::new("look at ")),
-                    acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
-                        "notes.md",
-                        "file:///tmp/notes.md",
-                    )),
-                ];
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(sid, blocks))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let blocks = vec![
+                acp::ContentBlock::Text(TextContent::new("look at ")),
+                acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+                    "notes.md",
+                    "file:///tmp/notes.md",
+                )),
+            ];
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(bodies[0].0, "ses_mock_1");
         assert_eq!(bodies[0].1, "look at ");
@@ -10778,52 +9109,30 @@ mod tests {
     #[tokio::test]
     async fn prompt_file_only_empty_text_is_accepted_and_both_empty_rejected() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc");
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![acp::ContentBlock::ResourceLink(link)],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                let err = cx
-                    .send_request(PromptRequest::new(sid.clone(), vec![]))
-                    .block_task()
-                    .await
-                    .expect_err("empty prompt must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                let err = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![acp::ContentBlock::Text(TextContent::new("   "))],
-                    ))
-                    .block_task()
-                    .await
-                    .expect_err("whitespace-only prompt must be rejected");
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc");
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid.clone(), vec![acp::ContentBlock::ResourceLink(link)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            let err = request(&cx, PromptRequest::new(sid.clone(), vec![]))
+                .await
+                .expect_err("empty prompt must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            let err = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::Text(TextContent::new("   "))]),
+            )
+            .await
+            .expect_err("whitespace-only prompt must be rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(
             bodies.len(),
@@ -10837,37 +9146,18 @@ mod tests {
     #[tokio::test]
     async fn prompt_audio_is_dropped_with_warning_not_an_error() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let blocks = vec![
-                    acp::ContentBlock::Audio(acp::AudioContent::new("QUJD", "audio/wav")),
-                    acp::ContentBlock::Text(TextContent::new("transcribe this")),
-                ];
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(sid, blocks))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let blocks = vec![
+                acp::ContentBlock::Audio(acp::AudioContent::new("QUJD", "audio/wav")),
+                acp::ContentBlock::Text(TextContent::new("transcribe this")),
+            ];
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].1, "transcribe this");
@@ -10904,129 +9194,72 @@ mod tests {
     #[tokio::test]
     async fn prompt_text_resource_folds_into_text_others_into_files() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let res = acp::EmbeddedResource::new(
-                    acp::EmbeddedResourceResource::TextResourceContents(
-                        acp::TextResourceContents::new("the file content", "file:///tmp/notes.md"),
-                    ),
-                );
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![acp::ContentBlock::Resource(res)],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let res =
+                acp::EmbeddedResource::new(acp::EmbeddedResourceResource::TextResourceContents(
+                    acp::TextResourceContents::new("the file content", "file:///tmp/notes.md"),
+                ));
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::Resource(res)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(bodies[0].1, "[/tmp/notes.md] the file content");
 
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let res = acp::EmbeddedResource::new(
-                    acp::EmbeddedResourceResource::TextResourceContents(
-                        acp::TextResourceContents::new(
-                            "line 10..20",
-                            "file:///tmp/notes.md?column=5#L10:20",
-                        ),
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let res =
+                acp::EmbeddedResource::new(acp::EmbeddedResourceResource::TextResourceContents(
+                    acp::TextResourceContents::new(
+                        "line 10..20",
+                        "file:///tmp/notes.md?column=5#L10:20",
                     ),
-                );
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(
-                        sid,
-                        vec![acp::ContentBlock::Resource(res)],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+                ));
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(
+                &cx,
+                PromptRequest::new(sid, vec![acp::ContentBlock::Resource(res)]),
+            )
+            .await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert_eq!(bodies[0].1, "[/tmp/notes.md:10] line 10..20");
 
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
-                let blocks = vec![
-                    acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                        acp::EmbeddedResourceResource::TextResourceContents(
-                            acp::TextResourceContents::new(
-                                "dGV4dA==",
-                                "data:text/plain;base64,dGV4dA==",
-                            ),
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let blocks = vec![
+                acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                    acp::EmbeddedResourceResource::TextResourceContents(
+                        acp::TextResourceContents::new(
+                            "dGV4dA==",
+                            "data:text/plain;base64,dGV4dA==",
                         ),
-                    )),
-                    acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                        acp::EmbeddedResourceResource::BlobResourceContents(
-                            acp::BlobResourceContents::new("QUJD", "file:///tmp/blob.bin"),
-                        ),
-                    )),
-                ];
-                push_turn_end(&backend, &sid.0);
-                let prompt = cx
-                    .send_request(PromptRequest::new(sid, blocks))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+                    ),
+                )),
+                acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                    acp::EmbeddedResourceResource::BlobResourceContents(
+                        acp::BlobResourceContents::new("QUJD", "file:///tmp/blob.bin"),
+                    ),
+                )),
+            ];
+            push_turn_end(&backend, &sid.0);
+            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let bodies = backend.recorded_prompt_bodies();
         assert!(bodies[0].1.is_empty());
         assert_eq!(
@@ -11103,16 +9336,7 @@ mod tests {
     #[tokio::test]
     async fn form_created_elicits_and_replies() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
 
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
             ElicitReply::Accept(std::collections::BTreeMap::from([
@@ -11167,14 +9391,8 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(init_with_form_elicitation())
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
+                    request(&cx, init_with_form_elicitation()).await?;
+                    let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
                     let sid = ns.session_id.clone();
 
                     backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -11186,17 +9404,9 @@ mod tests {
                         name: "question".into(),
                     }));
                     backend.push(question_form());
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
-                            sid.clone(),
-                            vec![ContentBlock::Text(TextContent::new("ask me"))],
-                        ))
-                        .block_task()
-                        .await?;
+                    let prompt_req = request(&cx, text_prompt(sid.clone(), "ask me")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -11231,7 +9441,7 @@ mod tests {
         let q0 = serde_json::to_value(&props["q0"]).expect("q0 serializes");
         assert_eq!(q0["oneOf"].as_array().expect("oneOf").len(), 2);
 
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), reply_seen)
+        let _ = tokio::time::timeout(Duration::from_secs(5), reply_seen)
             .await
             .expect("form reply must reach the backend");
         let replies = backend.recorded_form_replies();
@@ -11246,16 +9456,7 @@ mod tests {
     #[tokio::test]
     async fn form_decline_and_failure_cancel() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
 
         let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
             ElicitReply::Decline,
@@ -11289,29 +9490,15 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(init_with_form_elicitation())
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
+                    request(&cx, init_with_form_elicitation()).await?;
+                    let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
                     let sid = ns.session_id.clone();
 
                     backend.push(question_form());
                     backend.push(question_form());
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
-                            sid.clone(),
-                            vec![ContentBlock::Text(TextContent::new("ask twice"))],
-                        ))
-                        .block_task()
-                        .await?;
+                    let prompt_req = request(&cx, text_prompt(sid.clone(), "ask twice")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -11339,16 +9526,7 @@ mod tests {
     #[tokio::test]
     async fn form_without_capability_is_cancelled() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
         let outcome: Result<(), AcpError> = Client
             .v1()
             .name("acp-test-client")
@@ -11371,30 +9549,21 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
                     backend.push(question_form());
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
+                    push_turn_end(&backend, "ses_mock_1");
 
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
+                    let prompt_req = request(
+                        &cx,
+                        PromptRequest::new(
                             sid.clone(),
                             vec![ContentBlock::Text(TextContent::new(
                                 "ask but no capability",
                             ))],
-                        ))
-                        .block_task()
-                        .await?;
+                        ),
+                    )
+                    .await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -11413,16 +9582,7 @@ mod tests {
     #[tokio::test]
     async fn permission_asked_carries_diff_previews_kind_and_locations() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-        let agent_task = tokio::spawn({
-            let svc = Arc::clone(&svc);
-            async move {
-                let _ = svc.serve(agent_side).await;
-            }
-        });
+        let (client_side, agent_task) = spawn_agent(backend.service());
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let outcome: Result<(), AcpError> = Client.v1()
             .name("acp-test-client")
@@ -11445,15 +9605,7 @@ mod tests {
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
-                    let _ = cx
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let ns = cx
-                        .send_request(NewSessionRequest::new(test_cwd()))
-                        .block_task()
-                        .await?;
-                    let sid = ns.session_id.clone();
+                    let sid = new_session(&cx, test_cwd()).await?;
 
                     let preview_path = fixture_file("a.txt");
                     backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -11500,16 +9652,8 @@ mod tests {
                         metadata: None,
                         source: None,
                     }));
-                    backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }));
-                    let prompt_req = cx
-                        .send_request(PromptRequest::new(
-                            sid.clone(),
-                            vec![ContentBlock::Text(TextContent::new("do it"))],
-                        ))
-                        .block_task()
-                        .await?;
+                    push_turn_end(&backend, "ses_mock_1");
+                    let prompt_req = request(&cx, text_prompt(sid.clone(), "do it")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
                 }
@@ -11550,23 +9694,12 @@ mod tests {
     async fn shell_terminal_streams_output_then_exits() {
         let backend = MockBackend::new();
         backend.set_shell_output("sh_9", vec![("hello world\n".to_string(), 12, 12)]);
-        let svc = Arc::new(
-            AgentService::new(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>)
-                .with_shell_terminal(true),
-        );
-        let (outcome, collected) = run_client(
+        let svc = Arc::new(AgentService::new(backend.clone()).with_shell_terminal(true));
+        let collected = run_service(
             svc,
             Arc::clone(&backend),
             move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
+                let sid = new_session(&cx, test_cwd()).await?;
 
                 backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
                     base: dto::ToolRef {
@@ -11615,23 +9748,14 @@ mod tests {
                     }),
                     executed: Some(true),
                 }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
+                push_turn_end(&backend, "ses_mock_1");
 
-                let prompt_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("run it"))],
-                    ))
-                    .block_task()
-                    .await?;
+                let prompt_req = request(&cx, text_prompt(sid.clone(), "run it")).await?;
                 assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                 Ok(())
             },
         )
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let decl = notifications
@@ -11742,86 +9866,62 @@ mod tests {
     async fn shell_terminal_stays_off_without_the_flag() {
         let backend = MockBackend::new();
         backend.set_shell_output("sh_9", vec![("secret\n".to_string(), 12, 12)]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
 
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_s2".into(),
-                        id: "call_s2".into(),
-                    },
-                    name: "bash".into(),
-                }));
-                backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_s2".into(),
-                        id: "call_s2".into(),
-                    },
-                    input: serde_json::json!({ "command": "echo secret" }),
-                    executed: Some(true),
-                }));
-                backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_s2".into(),
-                        id: "call_s2".into(),
-                    },
-                    metadata: Some(dto::ToolProgressMeta {
-                        sessionID: Some("ses_mock_1".into()),
-                        status: Some("running".into()),
-                        shellID: Some("sh_9".into()),
-                    }),
-                }));
-                backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_s2".into(),
-                        id: "call_s2".into(),
-                    },
-                    content: Some(vec![dto::ToolContent::Text {
-                        text: "done\n".into(),
-                    }]),
-                    metadata: Some(dto::ToolMetadata {
-                        status: Some("completed".into()),
-                        exit: Some(0),
-                        signal: None,
-                        ..Default::default()
-                    }),
-                    executed: Some(true),
-                }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: dto::ToolRef {
                     sessionID: "ses_mock_1".into(),
-                }));
+                    assistantMessageID: "msg_s2".into(),
+                    id: "call_s2".into(),
+                },
+                name: "bash".into(),
+            }));
+            backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                base: dto::ToolRef {
+                    sessionID: "ses_mock_1".into(),
+                    assistantMessageID: "msg_s2".into(),
+                    id: "call_s2".into(),
+                },
+                input: serde_json::json!({ "command": "echo secret" }),
+                executed: Some(true),
+            }));
+            backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
+                base: dto::ToolRef {
+                    sessionID: "ses_mock_1".into(),
+                    assistantMessageID: "msg_s2".into(),
+                    id: "call_s2".into(),
+                },
+                metadata: Some(dto::ToolProgressMeta {
+                    sessionID: Some("ses_mock_1".into()),
+                    status: Some("running".into()),
+                    shellID: Some("sh_9".into()),
+                }),
+            }));
+            backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
+                    sessionID: "ses_mock_1".into(),
+                    assistantMessageID: "msg_s2".into(),
+                    id: "call_s2".into(),
+                },
+                content: Some(vec![dto::ToolContent::Text {
+                    text: "done\n".into(),
+                }]),
+                metadata: Some(dto::ToolMetadata {
+                    status: Some("completed".into()),
+                    exit: Some(0),
+                    signal: None,
+                    ..Default::default()
+                }),
+                executed: Some(true),
+            }));
+            push_turn_end(&backend, "ses_mock_1");
 
-                let prompt_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("run a shell"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+            let prompt_req = request(&cx, text_prompt(sid.clone(), "run a shell")).await?;
+            assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         assert!(
             backend.recorded_shell_outputs().is_empty(),
@@ -11853,77 +9953,37 @@ mod tests {
             "name": "mycmd",
             "description": "MYCMD-DESC",
         })]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
-                backend.push(dto::SessionEvent::CompactionStarted(
-                    dto::CompactionStarted {
-                        sessionID: "ses_mock_1".into(),
-                        inputID: Some("msg_compact".into()),
-                        reason: Some("requested".into()),
-                        recent: None,
-                    },
-                ));
-                backend.push(dto::SessionEvent::CompactionEnded(dto::CompactionEnded {
+            backend.push(dto::SessionEvent::CompactionStarted(
+                dto::CompactionStarted {
                     sessionID: "ses_mock_1".into(),
                     inputID: Some("msg_compact".into()),
                     reason: Some("requested".into()),
-                    text: None,
-                }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
-                let compact_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("/compact"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(compact_req.stop_reason, acp::StopReason::EndTurn);
+                    recent: None,
+                },
+            ));
+            backend.push(dto::SessionEvent::CompactionEnded(dto::CompactionEnded {
+                sessionID: "ses_mock_1".into(),
+                inputID: Some("msg_compact".into()),
+                reason: Some("requested".into()),
+                text: None,
+            }));
+            push_turn_end(&backend, "ses_mock_1");
+            let compact_req = request(&cx, text_prompt(sid.clone(), "/compact")).await?;
+            assert_eq!(compact_req.stop_reason, acp::StopReason::EndTurn);
 
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
-                let cmd_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("/mycmd   arg1  arg2"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
+            push_turn_end(&backend, "ses_mock_1");
+            let cmd_req = request(&cx, text_prompt(sid.clone(), "/mycmd   arg1  arg2")).await?;
+            assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
 
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
-                let plain_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("/nope just text"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(plain_req.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+            push_turn_end(&backend, "ses_mock_1");
+            let plain_req = request(&cx, text_prompt(sid.clone(), "/nope just text")).await?;
+            assert_eq!(plain_req.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         assert_eq!(
             backend.recorded_compact_calls(),
@@ -11964,54 +10024,29 @@ mod tests {
                 "description": "dropped from the push"
             }),
         ]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _c, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id.clone();
+        run_client(&backend, async move |backend, _, cx| {
+            let sid = new_session(&cx, test_cwd()).await?;
 
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
-                let skill_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new(
-                            "/git-release   summarize",
-                        ))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(skill_req.stop_reason, acp::StopReason::EndTurn);
-                assert!(backend.recorded_command_calls().is_empty());
+            push_turn_end(&backend, "ses_mock_1");
+            let skill_req = request(
+                &cx,
+                PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new(
+                        "/git-release   summarize",
+                    ))],
+                ),
+            )
+            .await?;
+            assert_eq!(skill_req.stop_reason, acp::StopReason::EndTurn);
+            assert!(backend.recorded_command_calls().is_empty());
 
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
-                let cmd_req = cx
-                    .send_request(PromptRequest::new(
-                        sid.clone(),
-                        vec![ContentBlock::Text(TextContent::new("/mycmd arg"))],
-                    ))
-                    .block_task()
-                    .await?;
-                assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+            push_turn_end(&backend, "ses_mock_1");
+            let cmd_req = request(&cx, text_prompt(sid.clone(), "/mycmd arg")).await?;
+            assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let prompts = backend.recorded_prompt_bodies();
         assert_eq!(prompts.len(), 1);
@@ -12062,191 +10097,163 @@ mod tests {
             "name": "Git Release",
             "description": "prepare a release"
         })]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let _ = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
-                wait_for_listener(&backend).await;
+        run_client(&backend, move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            wait_for(&collected, |n| !commands_pushes(n).is_empty()).await;
+            wait_for_listener(&backend).await;
 
-                let gate = backend.gate_commands();
-                backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
-                    kind: "skill.updated".to_string(),
-                    location: Some(dto::Location {
-                        directory: test_cwd(),
-                    }),
-                }));
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                while backend.recorded_listed_directories().len() < 3 {
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "reload A never reached its command fetch"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-
-                backend.set_commands(vec![
-                    serde_json::json!({ "name": "review", "description": "review changes" }),
-                    serde_json::json!({ "name": "newcmd", "description": "added later" }),
-                ]);
-                backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
-                    kind: "command.updated".to_string(),
-                    location: None,
-                }));
-
-                let _ = gate.send(());
-                wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
-                let notifications = collected.lock().expect("c").clone();
-                let pushes = commands_pushes(&notifications);
-                let last = pushes.last().expect("a reload push happened");
-                let names: Vec<&str> = last
-                    .available_commands
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect();
-                assert_eq!(
-                    names,
-                    vec!["review", "newcmd", "compact", "git-release"],
-                    "the freshest catalog wins the burst"
+            let gate = backend.gate_commands();
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "skill.updated".to_string(),
+                location: Some(dto::Location {
+                    directory: test_cwd(),
+                }),
+            }));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while backend.recorded_listed_directories().len() < 3 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "reload A never reached its command fetch"
                 );
-                Ok(())
-            },
-        )
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            backend.set_commands(vec![
+                serde_json::json!({ "name": "review", "description": "review changes" }),
+                serde_json::json!({ "name": "newcmd", "description": "added later" }),
+            ]);
+            backend.remote_push(dto::SessionEvent::CatalogUpdated(dto::CatalogUpdated {
+                kind: "command.updated".to_string(),
+                location: None,
+            }));
+
+            let _ = gate.send(());
+            wait_for(&collected, |n| commands_pushes(n).len() >= 2).await;
+            let notifications = collected.lock().expect("c").clone();
+            let pushes = commands_pushes(&notifications);
+            let last = pushes.last().expect("a reload push happened");
+            let names: Vec<&str> = last
+                .available_commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["review", "newcmd", "compact", "git-release"],
+                "the freshest catalog wins the burst"
+            );
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
     }
 
     #[tokio::test]
     async fn background_projects_full_remote_turn() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                backend.set_models(catalog_models());
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            backend.set_models(catalog_models());
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
 
-                backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_remote_1".into(),
-                    sessionID: Some("ses_mock_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("do the thing remotely".into()),
-                            files: None,
-                        }),
+            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_remote_1".into(),
+                sessionID: Some("ses_mock_1".into()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("do the thing remotely".into()),
+                        files: None,
                     }),
-                }));
-                backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                }),
+            }));
+            backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+                sessionID: "ses_mock_1".into(),
+            }));
+            backend.remote_deliver("ses_mock_1", "msg_remote_1");
+            backend.remote_push(dto::SessionEvent::ModelSelected(
+                dto::SessionModelSelected {
                     sessionID: "ses_mock_1".into(),
-                }));
-                backend.remote_deliver("ses_mock_1", "msg_remote_1");
-                backend.remote_push(dto::SessionEvent::ModelSelected(
-                    dto::SessionModelSelected {
-                        sessionID: "ses_mock_1".into(),
-                        model: dto::ModelRef {
-                            id: "GLM-5.3-astra".into(),
-                            providerID: "astra".into(),
-                            variant: None,
-                        },
+                    model: dto::ModelRef {
+                        id: "GLM-5.3-astra".into(),
+                        providerID: "astra".into(),
+                        variant: None,
                     },
-                ));
-                let base = dto::ToolRef {
+                },
+            ));
+            let base = dto::ToolRef {
+                sessionID: "ses_mock_1".into(),
+                assistantMessageID: "msg_remote_1".into(),
+                id: "call_remote_1".into(),
+            };
+            backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: base.clone(),
+                name: "read".into(),
+            }));
+            backend.remote_push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                base: base.clone(),
+                input: serde_json::json!({ "path": "/tmp/x" }),
+                executed: Some(true),
+            }));
+            backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: base.clone(),
+                content: Some(vec![dto::ToolContent::Text {
+                    text: "file contents".into(),
+                }]),
+                metadata: None,
+                executed: Some(true),
+            }));
+            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
+                base: dto::OrdinalRef {
                     sessionID: "ses_mock_1".into(),
                     assistantMessageID: "msg_remote_1".into(),
-                    id: "call_remote_1".into(),
-                };
-                backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: base.clone(),
-                    name: "read".into(),
-                }));
-                backend.remote_push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: base.clone(),
-                    input: serde_json::json!({ "path": "/tmp/x" }),
-                    executed: Some(true),
-                }));
-                backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: base.clone(),
-                    content: Some(vec![dto::ToolContent::Text {
-                        text: "file contents".into(),
-                    }]),
-                    metadata: None,
-                    executed: Some(true),
-                }));
-                backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                    base: dto::OrdinalRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_remote_1".into(),
-                        ordinal: Some(0),
-                    },
-                    delta: "remote reply".into(),
-                }));
-                backend.remote_push(dto::SessionEvent::StepEnded(dto::StepEnded {
-                    session: dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    },
-                    assistantMessageID: "msg_remote_1".into(),
-                    finish: Some("stop".into()),
-                    rawFinish: None,
-                    cost: None,
-                    tokens: Some(dto::Usage {
-                        input: Some(7),
-                        output: Some(3),
-                        reasoning: None,
-                        cache: None,
-                    }),
-                    snapshot: None,
-                    files: None,
-                }));
-                backend.remote_push(dto::SessionEvent::UsageUpdated(dto::UsageUpdated {
-                    session: dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    },
-                    cost: None,
-                    tokens: Some(dto::Usage {
-                        input: Some(77),
-                        output: Some(33),
-                        reasoning: None,
-                        cache: None,
-                    }),
-                }));
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    ordinal: Some(0),
+                },
+                delta: "remote reply".into(),
+            }));
+            backend.remote_push(dto::SessionEvent::StepEnded(dto::StepEnded {
+                session: dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
-                }));
-                wait_for(&collected, |n| {
-                    n.iter().any(
-                        |x| matches!(&x.update, acp::SessionUpdate::UsageUpdate(u) if u.used == 10),
-                    )
-                })
-                .await;
-                Ok(())
-            },
-        )
+                },
+                assistantMessageID: "msg_remote_1".into(),
+                finish: Some("stop".into()),
+                rawFinish: None,
+                cost: None,
+                tokens: Some(dto::Usage {
+                    input: Some(7),
+                    output: Some(3),
+                    reasoning: None,
+                    cache: None,
+                }),
+                snapshot: None,
+                files: None,
+            }));
+            backend.remote_push(dto::SessionEvent::UsageUpdated(dto::UsageUpdated {
+                session: dto::SessionRef {
+                    sessionID: "ses_mock_1".into(),
+                },
+                cost: None,
+                tokens: Some(dto::Usage {
+                    input: Some(77),
+                    output: Some(33),
+                    reasoning: None,
+                    cache: None,
+                }),
+            }));
+            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: "ses_mock_1".into(),
+            }));
+            wait_for(&collected, |n| {
+                n.iter().any(
+                    |x| matches!(&x.update, acp::SessionUpdate::UsageUpdate(u) if u.used == 10),
+                )
+            })
+            .await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         assert!(
@@ -12312,67 +10319,53 @@ mod tests {
     #[tokio::test]
     async fn background_remote_prompt_with_attachments_projects_resource_links() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
 
-                backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_remote_att".into(),
-                    sessionID: Some("ses_mock_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("read the attached file".into()),
-                            files: Some(vec![
-                                dto::AttachmentFile {
-                                    name: Some("notes.txt".into()),
-                                    mime: Some("text/plain".into()),
-                                    source: Some(dto::AttachmentSource {
-                                        kind: Some("uri".into()),
-                                        uri: Some(
-                                            "file:///tmp/opencode/acp-v072-live/notes.txt".into(),
-                                        ),
-                                    }),
-                                },
-                                dto::AttachmentFile {
-                                    name: Some("broken.md".into()),
-                                    mime: None,
-                                    source: None,
-                                },
-                            ]),
-                        }),
+            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_remote_att".into(),
+                sessionID: Some("ses_mock_1".into()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("read the attached file".into()),
+                        files: Some(vec![
+                            dto::AttachmentFile {
+                                name: Some("notes.txt".into()),
+                                mime: Some("text/plain".into()),
+                                source: Some(dto::AttachmentSource {
+                                    kind: Some("uri".into()),
+                                    uri: Some(
+                                        "file:///tmp/opencode/acp-v072-live/notes.txt".into(),
+                                    ),
+                                }),
+                            },
+                            dto::AttachmentFile {
+                                name: Some("broken.md".into()),
+                                mime: None,
+                                source: None,
+                            },
+                        ]),
                     }),
-                }));
-                backend.remote_deliver("ses_mock_1", "msg_remote_att");
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
-                wait_for(&collected, |n| {
-                    n.iter()
-                        .filter(|x| matches!(&x.update, acp::SessionUpdate::UserMessageChunk(_)))
-                        .count()
-                        == 2
-                })
-                .await;
-                Ok(())
-            },
-        )
+                }),
+            }));
+            backend.remote_deliver("ses_mock_1", "msg_remote_att");
+            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: "ses_mock_1".into(),
+            }));
+            wait_for(&collected, |n| {
+                n.iter()
+                    .filter(|x| matches!(&x.update, acp::SessionUpdate::UserMessageChunk(_)))
+                    .count()
+                    == 2
+            })
+            .await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let user_chunks: Vec<&acp::ContentChunk> = notifications
@@ -12407,13 +10400,9 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_prompt_inbox("msg_own_prompt");
         let svc = Arc::new(AgentService::new(backend.clone()));
-        let (outcome, _) = run_client(svc, backend, |backend, _, cx| async move {
-            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let sid = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
+        run_service(svc, backend, |backend, _, cx| async move {
+            initialize(&cx).await?;
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
                 .await?
                 .session_id;
 
@@ -12455,14 +10444,11 @@ mod tests {
                 } else {
                     None
                 };
-                let prompt = cx.send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new("local prompt"))],
-                ));
+                let prompt = cx.send_request(text_prompt(sid.clone(), "local prompt"));
                 if let Some((release, interrupt_seen)) = submission {
-                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                    tokio::time::timeout(Duration::from_secs(1), async {
                         while backend.recorded_prompt_bodies().len() < 3 {
-                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         cx.send_notification(CancelNotification::new(sid.clone()))?;
                         interrupt_seen.await.expect("interrupt observed");
@@ -12476,14 +10462,14 @@ mod tests {
                 assert_eq!(response.stop_reason, acp::StopReason::Cancelled);
             }
 
-            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(1), async {
                 while backend
                     .viewed_terminals
                     .lock()
                     .expect("viewed terminals lock")
                     .is_empty()
                 {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
@@ -12498,36 +10484,21 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run");
     }
 
     #[tokio::test]
     async fn local_turn_shows_external_prompt_once_at_delivery() {
         let backend = MockBackend::new();
         backend.set_prompt_inbox("msg_own_prompt");
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
-            let sid = ns.session_id;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
             wait_for_listener(&backend).await;
 
-            let pending = cx.send_request(PromptRequest::new(
-                sid.clone(),
-                vec![ContentBlock::Text(TextContent::new("local prompt"))],
-            ));
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let pending = cx.send_request(text_prompt(sid.clone(), "local prompt"));
+            let deadline = Instant::now() + Duration::from_secs(5);
             while backend.recorded_prompt_bodies().is_empty() {
-                assert!(std::time::Instant::now() < deadline, "prompt never recorded");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                assert!(Instant::now() < deadline, "prompt never recorded");
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let enqueue = |id: &str, text: &str| {
                 dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
@@ -12598,7 +10569,7 @@ mod tests {
                 delta: "response to external prompt".into(),
             }));
             let early_response = tokio::time::timeout(
-                std::time::Duration::from_millis(50),
+                Duration::from_millis(50),
                 wait_for(&collected, |notifications| {
                     notifications.iter().any(|notification| matches!(
                         &notification.update,
@@ -12610,9 +10581,7 @@ mod tests {
             assert!(early_response.is_err(), "response overtook the background enqueue");
             backend.remote_push(enqueue("msg_remote_during", "remote during local"));
             backend.remote_deliver("ses_mock_1", "msg_remote_during");
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            push_turn_end(&backend, "ses_mock_1");
             let prompt = pending.block_task().await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
             backend.remote_deliver("ses_mock_1", "msg_remote_queued");
@@ -12635,7 +10604,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let remote_text = |n: &SessionNotification| match &n.update {
@@ -12700,71 +10668,45 @@ mod tests {
     #[tokio::test]
     async fn background_drops_child_events_during_local_turn() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let sid = ns.session_id;
-                wait_for_listener(&backend).await;
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+            wait_for_listener(&backend).await;
 
-                let pending = cx.send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new("local"))],
-                ));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while backend.recorded_prompt_bodies().is_empty() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "prompt never recorded"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                backend.remote_push(child_created("ses_mock_1"));
-                backend.remote_push(child_tool_started("call_remote_child"));
-                backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_child_1".into(),
-                        assistantMessageID: "msg_c1".into(),
-                        id: "call_remote_child".into(),
-                    },
-                    content: None,
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_p".into(),
-                        id: "call_task_1".into(),
-                    },
-                    name: "subagent".into(),
-                }));
-                backend.push(child_created("ses_mock_1"));
-                backend.push(child_tool_started("call_c1"));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            let pending = cx.send_request(text_prompt(sid.clone(), "local"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while backend.recorded_prompt_bodies().is_empty() {
+                assert!(Instant::now() < deadline, "prompt never recorded");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            backend.remote_push(child_created("ses_mock_1"));
+            backend.remote_push(child_tool_started("call_remote_child"));
+            backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
                     sessionID: "ses_child_1".into(),
-                }));
-                backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                    assistantMessageID: "msg_c1".into(),
+                    id: "call_remote_child".into(),
+                },
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
+            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: dto::ToolRef {
                     sessionID: "ses_mock_1".into(),
-                }));
-                let prompt = pending.block_task().await?;
-                assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-                Ok(())
-            },
-        )
+                    assistantMessageID: "msg_p".into(),
+                    id: "call_task_1".into(),
+                },
+                name: "subagent".into(),
+            }));
+            backend.push(child_created("ses_mock_1"));
+            backend.push(child_tool_started("call_c1"));
+            push_turn_end(&backend, "ses_child_1");
+            push_turn_end(&backend, "ses_mock_1");
+            let prompt = pending.block_task().await?;
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let child_updates: Vec<&SessionNotification> = notifications
@@ -12799,93 +10741,81 @@ mod tests {
     #[tokio::test]
     async fn background_projects_child_to_its_own_session() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(
-                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                            ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
-                        ),
-                    )
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            request(
+                &cx,
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
+                ),
+            )
+            .await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
 
-                backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_p".into(),
-                        id: "call_task_1".into(),
-                    },
-                    name: "subagent".into(),
-                }));
-                backend.remote_push(child_created("ses_mock_1"));
-                backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_in_child".into(),
-                    sessionID: Some("ses_child_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("remote child prompt".into()),
-                            files: None,
-                        }),
-                    }),
-                }));
-                backend.remote_push(child_tool_started("call_c1"));
-                backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_child_1".into(),
-                        assistantMessageID: "msg_c1".into(),
-                        id: "call_c1".into(),
-                    },
-                    content: None,
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_child_1".into(),
-                }));
-                backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_p".into(),
-                        id: "call_task_1".into(),
-                    },
-                    content: Some(vec![dto::ToolContent::Text {
-                        text: "remote done".into(),
-                    }]),
-                    metadata: None,
-                    executed: None,
-                }));
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
+                base: dto::ToolRef {
                     sessionID: "ses_mock_1".into(),
-                }));
-                wait_for(&collected, |n| {
-                    n.iter().any(|x| {
-                        matches!(
-                            &x.update,
-                            acp::SessionUpdate::ToolCallUpdate(u)
-                                if u.tool_call_id.0.as_ref() == "call_task_1"
-                                    && u.fields.status == Some(acp::ToolCallStatus::Completed)
-                        )
-                    })
+                    assistantMessageID: "msg_p".into(),
+                    id: "call_task_1".into(),
+                },
+                name: "subagent".into(),
+            }));
+            backend.remote_push(child_created("ses_mock_1"));
+            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_in_child".into(),
+                sessionID: Some("ses_child_1".into()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("remote child prompt".into()),
+                        files: None,
+                    }),
+                }),
+            }));
+            backend.remote_push(child_tool_started("call_c1"));
+            backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
+                    sessionID: "ses_child_1".into(),
+                    assistantMessageID: "msg_c1".into(),
+                    id: "call_c1".into(),
+                },
+                content: None,
+                metadata: None,
+                executed: None,
+            }));
+            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: "ses_child_1".into(),
+            }));
+            backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                base: dto::ToolRef {
+                    sessionID: "ses_mock_1".into(),
+                    assistantMessageID: "msg_p".into(),
+                    id: "call_task_1".into(),
+                },
+                content: Some(vec![dto::ToolContent::Text {
+                    text: "remote done".into(),
+                }]),
+                metadata: None,
+                executed: None,
+            }));
+            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: "ses_mock_1".into(),
+            }));
+            wait_for(&collected, |n| {
+                n.iter().any(|x| {
+                    matches!(
+                        &x.update,
+                        acp::SessionUpdate::ToolCallUpdate(u)
+                            if u.tool_call_id.0.as_ref() == "call_task_1"
+                                && u.fields.status == Some(acp::ToolCallStatus::Completed)
+                    )
                 })
-                .await;
-                Ok(())
-            },
-        )
+            })
+            .await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let decl_idx = notifications
@@ -12998,16 +10928,8 @@ mod tests {
     #[tokio::test]
     async fn background_child_outliving_turn_projects_to_child_id() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx.send_request(NewSessionRequest::new(test_cwd())).block_task().await?;
-            let sid = ns.session_id;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
             wait_for_listener(&backend).await;
 
             backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
@@ -13021,16 +10943,8 @@ mod tests {
             backend.push(child_created("ses_mock_1"));
             backend.remote_push(child_created("ses_mock_1"));
             backend.push(child_tool_started("call_c1"));
-            backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            let prompt = cx
-                .send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new("spawn background"))],
-                ))
-                .block_task()
-                .await?;
+            push_turn_end(&backend, "ses_mock_1");
+            let prompt = request(&cx, text_prompt(sid.clone(), "spawn background")).await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
             backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
                 base: dto::OrdinalRef {
@@ -13083,7 +10997,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         assert!(notifications.iter().any(|n| {
@@ -13120,18 +11033,9 @@ mod tests {
     #[tokio::test]
     async fn background_projector_fresh_per_remote_turn() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
-            let _ = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let ns = cx
-                .send_request(NewSessionRequest::new(test_cwd()))
-                .block_task()
-                .await?;
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
             let _sid = ns.session_id;
             wait_for_listener(&backend).await;
             for _ in 0..2 {
@@ -13172,7 +11076,6 @@ mod tests {
             Ok(())
         })
         .await;
-        outcome.expect("client run ok");
 
         let notifications = collected.lock().expect("collected lock");
         let declarations: Vec<&acp::ToolCall> = notifications
@@ -13196,43 +11099,29 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_models(catalog_models());
         backend.set_agents(vec![wire_agent("build", "build", false, None)]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, collected, cx| async move {
-                let _ = cx
-                    .send_request(init_with_config_options())
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
-                backend.remote_push(dto::SessionEvent::ModelSelected(
-                    dto::SessionModelSelected {
-                        sessionID: "ses_mock_1".into(),
-                        model: dto::ModelRef {
-                            id: "GLM-5.3-astra".into(),
-                            providerID: "astra".into(),
-                            variant: None,
-                        },
+        let collected = run_client(&backend, move |backend, collected, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
+            backend.remote_push(dto::SessionEvent::ModelSelected(
+                dto::SessionModelSelected {
+                    sessionID: "ses_mock_1".into(),
+                    model: dto::ModelRef {
+                        id: "GLM-5.3-astra".into(),
+                        providerID: "astra".into(),
+                        variant: None,
                     },
-                ));
-                wait_for(&collected, |n| {
-                    n.iter()
-                        .any(|x| matches!(&x.update, acp::SessionUpdate::ConfigOptionUpdate(_)))
-                })
-                .await;
-                Ok(())
-            },
-        )
+                },
+            ));
+            wait_for(&collected, |n| {
+                n.iter()
+                    .any(|x| matches!(&x.update, acp::SessionUpdate::ConfigOptionUpdate(_)))
+            })
+            .await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         {
             let notifications = collected.lock().expect("collected lock");
             let pushes = config_option_pushes(&notifications);
@@ -13252,50 +11141,36 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_models(catalog_models());
         backend.set_agents(vec![wire_agent("build", "build", false, None)]);
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
-                backend.remote_push(dto::SessionEvent::ModelSelected(
-                    dto::SessionModelSelected {
-                        sessionID: "ses_mock_1".into(),
-                        model: dto::ModelRef {
-                            id: "GLM-5.3-astra".into(),
-                            providerID: "astra".into(),
-                            variant: None,
-                        },
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
+            backend.remote_push(dto::SessionEvent::ModelSelected(
+                dto::SessionModelSelected {
+                    sessionID: "ses_mock_1".into(),
+                    model: dto::ModelRef {
+                        id: "GLM-5.3-astra".into(),
+                        providerID: "astra".into(),
+                        variant: None,
                     },
-                ));
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                backend.remote_push(dto::SessionEvent::ModelSelected(
-                    dto::SessionModelSelected {
-                        sessionID: "ses_mock_1".into(),
-                        model: dto::ModelRef {
-                            id: "GLM-5.3-astra".into(),
-                            providerID: "astra".into(),
-                            variant: None,
-                        },
+                },
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            backend.remote_push(dto::SessionEvent::ModelSelected(
+                dto::SessionModelSelected {
+                    sessionID: "ses_mock_1".into(),
+                    model: dto::ModelRef {
+                        id: "GLM-5.3-astra".into(),
+                        providerID: "astra".into(),
+                        variant: None,
                     },
-                ));
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                Ok(())
-            },
-        )
+                },
+            ));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         let notifications = collected.lock().expect("collected lock");
         assert!(
             config_option_pushes(&notifications).is_empty(),
@@ -13306,46 +11181,35 @@ mod tests {
     #[tokio::test]
     async fn background_ignores_unregistered_sessions() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                wait_for_listener(&backend).await;
-                backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_other".into(),
-                    sessionID: Some("ses_other_frontend".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("stranger".into()),
-                            files: None,
-                        }),
+        let collected = run_client(&backend, move |backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            wait_for_listener(&backend).await;
+            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_other".into(),
+                sessionID: Some("ses_other_frontend".into()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("stranger".into()),
+                        files: None,
                     }),
-                }));
-                backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                    base: dto::OrdinalRef {
-                        sessionID: "ses_other_frontend".into(),
-                        assistantMessageID: "msg_other".into(),
-                        ordinal: Some(0),
-                    },
-                    delta: "stranger text".into(),
-                }));
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                }),
+            }));
+            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
+                base: dto::OrdinalRef {
                     sessionID: "ses_other_frontend".into(),
-                }));
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                Ok(())
-            },
-        )
+                    assistantMessageID: "msg_other".into(),
+                    ordinal: Some(0),
+                },
+                delta: "stranger text".into(),
+            }));
+            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+                sessionID: "ses_other_frontend".into(),
+            }));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
         assert!(
             collected.lock().expect("collected lock").is_empty(),
             "unregistered sessions produce no notifications"
@@ -13355,46 +11219,29 @@ mod tests {
     #[tokio::test]
     async fn background_listener_terminates_with_connection() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(
-            Arc::clone(&backend) as Arc<dyn OpenCodeBackend>
-        ));
-        let (outcome, _collected) = run_client(
-            svc,
-            Arc::clone(&backend),
-            move |backend, _collected, cx| async move {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(test_cwd()))
-                    .block_task()
-                    .await?;
-                let _sid = ns.session_id;
-                wait_for_listener(&backend).await;
-                Ok(())
-            },
-        )
+        run_client(&backend, move |backend, _collected, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let _sid = ns.session_id;
+            wait_for_listener(&backend).await;
+            Ok(())
+        })
         .await;
-        outcome.expect("client run ok");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while backend.remote_subscription_count() > 0 {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "listener subscription did not terminate with the connection"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
     async fn wait_for_listener(backend: &Arc<MockBackend>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while backend.remote_subscription_count() == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "listener never subscribed"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert!(Instant::now() < deadline, "listener never subscribed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

@@ -1,9 +1,3 @@
-//! Word of caution on the wire: opencode's `session.*` events do NOT carry
-//! ACP-style part IDs, only `{assistantMessageID, ordinal}`. ACP chunks need a
-//! `messageId` — the official adapter emits `${assistantMessageID}:reasoning:`
-//! `<ordinal>` for thought chunks (text keeps the bare assistant message id);
-//! the bridge mirrors that exactly (Release 0.8.5).
-
 mod subagents;
 
 pub use subagents::*;
@@ -26,23 +20,12 @@ use crate::dto::{self, ToolContent, ToolMetadata};
 
 use super::diff;
 
-/// Per-session bookkeeping for the event → update mapping.
-///
-/// The only cross-event state the wire forces on us: opencode tool call ids
-/// (`call_*`) carry no display title after `input.started`, so the name seen
-/// there is indexed for later update stages. Everything else (message ids,
-/// ordinals) is carried inside each event payload.
 #[derive(Debug, Default)]
 pub struct MappingState {
     tool_titles: HashMap<String, String>,
     pub(crate) tool_inputs: HashMap<String, serde_json::Value>,
     open_tools: HashSet<String>,
-    /// ToolCallIds already DECLARED to the client as an initial `ToolCall`
-    /// (Release 0.3.2). ACP requires the declaration before any
-    /// `ToolCallUpdate` — Zed otherwise renders a "Tool call not found"
-    /// placeholder card. Filled on the FIRST emission for each id; keyed by
-    /// the FINAL (namespaced) id like `open_tools`, so child projections
-    /// declare their own calls.
+    /// Zed requires a ToolCall declaration before the first update for each id.
     introduced_tools: HashSet<String>,
     retry: Option<serde_json::Value>,
     no_aft: bool,
@@ -98,9 +81,7 @@ impl MappingState {
             .or_insert_with(|| {
                 let stream = Arc::new(TerminalStream {
                     terminal_id,
-                    stop: AtomicBool::new(false),
-                    streamed: AtomicBool::new(false),
-                    drained_rx: Mutex::new(None),
+                    ..Default::default()
                 });
                 registry
                     .lock()
@@ -246,18 +227,29 @@ impl MappingState {
             .collect()
     }
 
-    /// Release 0.3.2: declare a tool call to the client on its FIRST
-    /// emission — ACP requires the initial `ToolCall` before any
-    /// `ToolCallUpdate` (the live path historically pushed updates only,
-    /// which Zed renders as a "Tool call not found" placeholder). Returns
-    /// the initial `ToolCall` update, or `None` when the id was already
-    /// introduced.
-    ///
-    /// Release 0.8.5: `terminal` — when the call is a shell tool, the first
-    /// declaration ALSO mounts the display-only terminal: `_meta.terminal_info`
-    /// (snake_case, Zed reads it ONLY from the initial ToolCall) plus a
-    /// `content: [{type: "terminal", terminalId}]` part (camelCase — without
-    /// it the terminal never mounts and the whole update is dropped).
+    fn finish_tool(
+        &mut self,
+        id: &str,
+        status: ToolCallStatus,
+        title: Option<&str>,
+    ) -> Option<SessionUpdate> {
+        self.close_tool(id);
+        if self.is_introduced(id) {
+            return None;
+        }
+        let name = self.tool_name(id);
+        let title = title.or(name).unwrap_or(id).to_owned();
+        let name = name.unwrap_or_default();
+        self.introduce_tool(
+            id,
+            title,
+            tool_kind(name),
+            status,
+            None,
+            shell_terminal(self, id, name),
+        )
+    }
+
     fn introduce_tool_from_input(
         &mut self,
         id: &str,
@@ -460,11 +452,7 @@ pub fn to_updates_annotated(
         }
 
         dto::SessionEvent::StepEnded(s) => {
-            // Release 0.8.6: `usage.updated` carries CUMULATIVE session
-            // tokens — the official `used` is the LAST STEP's total
-            // (turn.ts `recordStep` on step.ended / step.failed). Record
-            // the step's own tokens here; the next usage.updated maps it.
-            // No ACP update of its own (v1 has no per-step surface).
+            // Only the last step counts toward the context gauge; usage.updated is cumulative.
             if let Some(t) = &s.tokens {
                 state.last_step_used = Some(usage_total(t));
             }
@@ -478,16 +466,6 @@ pub fn to_updates_annotated(
         }
 
         dto::SessionEvent::UsageUpdated(u) => {
-            // Release 0.8.4: mirror the official adapter's usage gate — the
-            // update is dropped when nothing was used or the current model's
-            // context size is unknown (the agent layer stashes it on the
-            // state from the model catalog).
-            // Release 0.8.6: `used` is the LAST STEP's total token count
-            // (recorded on step.ended/step.failed) — the wire's own tokens
-            // are CUMULATIVE session totals (usage#2 = usage#1 + step#1;
-            // verified on the fixture) and would inflate the context gauge.
-            // `None` until the first step boundary → no update (official
-            // `used == 0 → return` parity).
             let (Some(used), Some(size)) = (state.last_step_used, state.context_limit) else {
                 return vec![];
             };
@@ -553,29 +531,19 @@ fn to_tool_updates(
                 };
             }
             state.open_tool(id.clone());
-            // Release 0.7.1: a subagent-SPAWNER call's declaration is DEFERRED
-            // to `tool.input.ended` — its card title is the dispatch
-            // `description` (Zed's spawn_agent convention), which only exists
-            // in the input, and the input has not arrived yet. Declaring here
-            // would paint the card with the bare tool name ("subagent") until
-            // a later retitle; declaring once at input.ended (same emission as
-            // the raw input) makes the FIRST sight of the call carry the
-            // description title — no flash, no retitle update. Non-spawner
-            // tools declare exactly as before.
+            // Wait for the input description so the first card has its final title.
             if is_spawner_name(&t.name) {
                 return Vec::new();
             }
             let mut out = Vec::with_capacity(2);
-            if let Some(decl) = state.introduce_tool(
+            out.extend(state.introduce_tool(
                 &id,
                 t.name.clone(),
                 tool_kind(&t.name),
                 ToolCallStatus::Pending,
                 None,
                 shell_terminal(state, &id, &t.name),
-            ) {
-                out.push(decl);
-            }
+            ));
             out.push(tool_update(
                 &id,
                 ToolCallUpdateFields::new()
@@ -606,17 +574,12 @@ fn to_tool_updates(
             let id = t.base.id.clone();
             state.tool_inputs.insert(id.clone(), t.input.clone());
             let mut out = Vec::with_capacity(2);
-            // Release 0.7.1: introduce-with-input for a spawner whose input
-            // events were skipped uses the same description title as the
-            // deferred declaration (the input is on hand here) — fallback:
-            // the tool name. Non-spawner degenerate introductions keep the
-            // id-as-title behavior (never a truthful name on this event).
             if let Some(decl) =
                 state.introduce_tool_from_input(&id, ToolCallStatus::InProgress, t.input.clone())
             {
                 out.push(decl);
             }
-            let name = state.tool_titles.get(&id).map(String::as_str).unwrap_or("");
+            let name = state.tool_name(&id).unwrap_or_default();
             let mut fields = ToolCallUpdateFields::new()
                 .status(ToolCallStatus::InProgress)
                 .kind(tool_kind(name))
@@ -630,39 +593,17 @@ fn to_tool_updates(
         }
         dto::SessionEvent::ToolSuccess(t) => {
             let id = t.base.id.clone();
-            state.close_tool(&id);
-            let title = t
-                .metadata
-                .as_ref()
-                .and_then(|m| m.title.clone())
-                .or_else(|| state.tool_titles.get(&id).cloned())
-                .unwrap_or_else(|| id.clone());
+            let title = t.metadata.as_ref().and_then(|m| m.title.as_deref());
             let mut out = Vec::with_capacity(2);
-            let name = state.tool_titles.get(&id).map(String::as_str).unwrap_or("");
-            if let Some(decl) = state.introduce_tool(
-                &id,
-                title,
-                state
-                    .tool_titles
-                    .get(&id)
-                    .map_or(ToolKind::Other, |n| tool_kind(n)),
-                ToolCallStatus::Completed,
-                None,
-                shell_terminal(state, &id, name),
-            ) {
-                out.push(decl);
-            }
+            out.extend(state.finish_tool(&id, ToolCallStatus::Completed, title));
             let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
-            if let Some(meta) = &t.metadata
-                && let Some(title) = &meta.title
-            {
-                match state.tool_titles.get(&id) {
-                    Some(name) if is_spawner_name(name) => {
-                        let spawner_title = spawner_display_title(name, state.tool_input(&id));
-                        fields = fields.title(spawner_title);
-                    }
-                    _ => fields = fields.title(title.clone()),
-                }
+            if let Some(title) = title {
+                let name = state.tool_name(&id).unwrap_or_default();
+                fields = fields.title(if is_spawner_name(name) {
+                    spawner_display_title(name, state.tool_input(&id))
+                } else {
+                    title.to_owned()
+                });
             }
             let blocks = tool_result_blocks(
                 t.content.as_deref().unwrap_or_default(),
@@ -676,18 +617,10 @@ fn to_tool_updates(
                 }
                 fields = fields.content(Some(blocks));
             }
-            // Release 0.8.5: terminal close-out for shell calls — the
-            // agent layer stopped the poller and waited for its final drain
-            // BEFORE this mapping ran, so the completed update (with
-            // `_meta.terminal_exit`, when metadata.exit says the process
-            // ended) always follows the last output. Skipped when the shell
-            // stays running (no exit) and consumed thereafter (a reused id
-            // never re-mounts). Nothing streamed at all → the success text
-            // rides a terminal_output chunk so the terminal is never empty
-            // (the fallback chunk is pushed BEFORE the completed update).
+            // Flush fallback output before the completion update closes the terminal.
             let mut terminal_exit: Option<serde_json::Map<String, serde_json::Value>> = None;
-            if let Some(stream) = state.terminal_streams.get(&id) {
-                let terminal_id = stream.terminal_id.clone();
+            if let Some(stream) = state.terminal_streams.remove(&id) {
+                let terminal_id = &stream.terminal_id;
                 if let Some(exit) = t.metadata.as_ref().and_then(|m| m.exit) {
                     let mut obj = serde_json::Map::new();
                     obj.insert("terminal_id".into(), terminal_id.clone().into());
@@ -705,10 +638,9 @@ fn to_tool_updates(
                         .filter_map(ToolContent::text)
                         .collect();
                     if !fallback.is_empty() {
-                        out.push(terminal_output_update(&id, &terminal_id, fallback));
+                        out.push(terminal_output_update(&id, terminal_id, fallback));
                     }
                 }
-                state.remove_terminal(&id);
             }
             out.push(match terminal_exit {
                 Some(exit) => {
@@ -722,29 +654,10 @@ fn to_tool_updates(
         }
         dto::SessionEvent::ToolFailed(t) => {
             let id = t.base.id.clone();
-            state.close_tool(&id);
             let mut out = Vec::with_capacity(2);
-            let title = state
-                .tool_titles
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| id.clone());
-            let name = state.tool_titles.get(&id).cloned().unwrap_or_default();
-            if let Some(decl) = state.introduce_tool(
-                &id,
-                title,
-                state
-                    .tool_titles
-                    .get(&id)
-                    .map_or(ToolKind::Other, |n| tool_kind(n)),
-                ToolCallStatus::Failed,
-                None,
-                shell_terminal(state, &id, &name),
-            ) {
-                out.push(decl);
-            }
+            out.extend(state.finish_tool(&id, ToolCallStatus::Failed, None));
             let fields = failed_tool_fields(
-                &name,
+                state.tool_name(&id).unwrap_or_default(),
                 state.tool_input(&id).unwrap_or(&serde_json::Value::Null),
                 &t.error,
                 t.content.as_deref(),
@@ -920,8 +833,6 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         dto::SessionEvent::SessionCreated(_) => None,
         dto::SessionEvent::AgentSelected(sel) => Some(&sel.sessionID),
         dto::SessionEvent::ModelSelected(sel) => Some(&sel.sessionID),
-        // Release 0.5.0: inbox events ride their session id (the payload's
-        // `sessionID` is optional on the wire; absent → unroutable).
         dto::SessionEvent::InboxEnqueued(e) => e.sessionID.as_deref(),
         dto::SessionEvent::InboxDelivered(e) => Some(&e.sessionID),
         dto::SessionEvent::InboxCancelled(e) => Some(&e.sessionID),
@@ -977,7 +888,7 @@ pub struct TerminalAttach {
 }
 
 pub fn is_shell(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "bash" | "shell")
+    name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("shell")
 }
 
 pub fn shell_terminal(state: &MappingState, id: &str, name: &str) -> Option<TerminalAttach> {
@@ -1020,11 +931,6 @@ pub(crate) fn tool_kind(name: &str) -> ToolKind {
     }
 }
 
-/// Release 0.8.4: the file locations of a STARTING tool call — mirrors the
-/// official adapter's `toLocations` plus the v2 input-field reconciliation:
-/// the permission layer's full `filePath()` read is `path ?? filePath ??
-/// filepath` (the official event stream only reads the latter two — its own
-/// v1/v2 drift; v2 tool inputs carry `path`). Path-only — no line.
 pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<ToolCallLocation> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
@@ -1123,9 +1029,6 @@ pub fn tool_result_blocks(
                 }
             }
             ToolContent::Unknown => {
-                // Release 0.8.9: the `serde(other)` catch-all — never
-                // mapped (official adapter drops it too), but silence hid
-                // future dialects; log what we threw away.
                 tracing::warn!(
                     "unrecognized tool result content block variant dropped (serde(other))"
                 );
@@ -1138,9 +1041,6 @@ pub fn tool_result_blocks(
     blocks
 }
 
-/// Release 0.8.2: exactly one Diff block carries a file location for the
-/// diff card's clickable "Go to File" header — Zed renders it only when
-/// `locations` has exactly 1 entry, so multi-file results get none.
 pub fn single_diff_location(blocks: &[ToolCallContent]) -> Option<ToolCallLocation> {
     let mut diffs = blocks.iter().filter_map(|b| match b {
         ToolCallContent::Diff(d) => Some(d),

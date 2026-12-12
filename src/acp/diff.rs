@@ -1,26 +1,3 @@
-//! The 2.0.21 wire carries file changes in `session.tool.success` /
-//! persisted completed-tool metadata. Priority chain:
-//!
-//! 1. `metadata.filediff` — `{file: <absolute path>, patch: <unified diff>, ...}`
-//! 2. `metadata.files[]` — one per file. TWO dialects: the aft hoist's
-//!    `{filePath (absolute), relativePath, type}` and core's `FileDiff.Info`
-//!    `{file (session-relative), status}`; both carry `patch`. Present ⇒
-//!    authoritative: a failing entry is skipped with a warning, there is NO
-//!    fallback to the combined string.
-//! 3. `metadata.diff` — the combined patch as a single string (fallback;
-//!    may contain several `Index:` sections for multi-file tools).
-//!
-//! Relative entry paths (the core dialect's `file` is location-relative)
-//! resolve against the session directory — official parity with
-//! `absolutePath(file.file, cwd)`.
-//!
-//! `patch` is an SVN-style unified diff with an `Index: <path>` header. Real
-//! fixture quirk: **new files end with a stray `-\n` line** (a phantom empty
-//! removed line) that must not leak into `oldText`.
-//!
-//! Contract (ACP v1): `Diff.old_text` is `None` for new files; `new_text`
-//! carries the post-change content; a deletion yields `new_text = ""`.
-
 use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema::{Diff, ToolCallContent};
@@ -28,25 +5,17 @@ use tracing::warn;
 
 use crate::dto::ToolMetadata;
 
-impl From<ParsedDiff> for Diff {
-    fn from(p: ParsedDiff) -> Self {
-        Diff::new(p.path, p.new_text).old_text(p.old_text)
-    }
-}
-
 #[cfg(test)]
 pub fn diff_blocks(meta: &ToolMetadata) -> Vec<ToolCallContent> {
     diff_blocks_at(meta, None)
 }
 
-/// Shared section-parse outcome: success passes through, no-hunks and
-/// parse-failure warn (with the caller's wording) and skip the section.
 fn warn_parse(
-    result: Result<Option<ParsedDiff>, String>,
+    result: Result<Option<Diff>, String>,
     file: &str,
     no_hunks: &str,
     failed: &str,
-) -> Option<ParsedDiff> {
+) -> Option<Diff> {
     match result {
         Ok(Some(d)) => Some(d),
         Ok(None) => {
@@ -84,25 +53,9 @@ pub fn diff_blocks_at(meta: &ToolMetadata, cwd: Option<&str>) -> Vec<ToolCallCon
         return Vec::new();
     };
 
-    diffs
-        .into_iter()
-        .map(Diff::from)
-        .map(ToolCallContent::Diff)
-        .collect()
+    diffs.into_iter().map(ToolCallContent::Diff).collect()
 }
 
-/// Level ②: map `metadata.files[]` to diff blocks.
-///
-/// `filePath` (aft, absolute) is authoritative when present; otherwise the
-/// entry's `file` (core, session-relative) anchors the diff. Each entry's
-/// `patch` is its own `Index:` section (the header line is stripped, the
-/// body feeds the shared hunk parser). Entry semantics, both vocabularies:
-/// `add`/`added` drops the old side entirely; `delete`/`deleted` empties the
-/// new side; any other value uses the generic reconstruction from the patch
-/// body. `move_path` is deliberately ignored (not observed on the wire).
-/// Entry-level isolation: an entry without a path, without a patch, or with
-/// an unparseable patch is skipped with a warning; the remaining entries
-/// still map.
 fn diff_blocks_from_files(
     files: &[crate::dto::FileEntry],
     cwd: Option<&str>,
@@ -118,13 +71,8 @@ fn diff_blocks_from_files(
             continue;
         };
         let resolved = resolve_entry_path(path, cwd);
-        let lines: Vec<&str> = patch.lines().collect();
-        let body: &[&str] = match lines.first() {
-            Some(l) if l.starts_with("Index: ") => &lines[1..],
-            _ => &lines,
-        };
         if let Some(mut d) = warn_parse(
-            parse_section(&resolved, body),
+            parse_section(&resolved, patch.lines()),
             &resolved,
             "files[] entry has no hunks — skipping",
             "files[] entry parse failed — skipping",
@@ -134,7 +82,7 @@ fn diff_blocks_from_files(
                 Some("delete" | "deleted") => d.new_text = String::new(),
                 _ => {}
             }
-            out.push(ToolCallContent::Diff(d.into()));
+            out.push(ToolCallContent::Diff(d));
         }
     }
     out
@@ -150,170 +98,116 @@ fn resolve_entry_path(path: &str, cwd: Option<&str>) -> String {
     }
 }
 
-struct ParsedDiff {
-    path: PathBuf,
-    old_text: Option<String>,
-    new_text: String,
-}
-
-fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<ParsedDiff> {
+fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<Diff> {
     let lines: Vec<&str> = patch.lines().collect();
 
-    let mut sections: Vec<(Option<&str>, &[&str])> = Vec::new();
-    let index_lines: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.starts_with("Index: "))
-        .map(|(i, _)| i)
-        .collect();
-
-    if index_lines.is_empty() {
-        sections.push((fallback_path, lines.as_slice()));
-    } else {
-        for (k, &start) in index_lines.iter().enumerate() {
-            let end = index_lines.get(k + 1).copied().unwrap_or(lines.len());
-            let path = lines[start].strip_prefix("Index: ").map(str::trim);
-            let body = &lines[start + 1..end];
-            sections.push((path, body));
-        }
-    }
-
-    let mut out = Vec::new();
-    for (header_path, body) in sections {
-        let file = header_path
-            .map(str::to_string)
-            .or_else(|| derive_path_from_headers(body))
-            .filter(|p| !p.is_empty());
-        let Some(file) = file else {
+    let parse = |path: Option<&str>, body: &[&str]| {
+        let Some(file) = path.filter(|p| !p.is_empty()) else {
             warn!("diff section without a file path — skipping section");
-            continue;
+            return None;
         };
-        if let Some(d) = warn_parse(
-            parse_section(&file, body),
-            &file,
+        warn_parse(
+            parse_section(file, body.iter().copied()),
+            file,
             "diff section has no hunks — skipping",
             "diff hunk parse failed — skipping section",
-        ) {
-            out.push(d);
-        }
+        )
+    };
+
+    let Some(start) = lines.iter().position(|line| line.starts_with("Index: ")) else {
+        let path = fallback_path.or_else(|| derive_path_from_headers(&lines));
+        return parse(path, &lines).into_iter().collect();
+    };
+    lines[start..]
+        .chunk_by(|_, next| !next.starts_with("Index: "))
+        .filter_map(|section| {
+            let path = section[0].strip_prefix("Index: ").map(str::trim);
+            parse(path, &section[1..])
+        })
+        .collect()
+}
+
+fn derive_path_from_headers<'a>(body: &[&'a str]) -> Option<&'a str> {
+    let header = |prefix: &str| body.iter().find_map(|line| line.strip_prefix(prefix));
+    let path = header("+++ ").or_else(|| header("--- "))?.trim();
+    Some(
+        path.strip_prefix("a/")
+            .or_else(|| path.strip_prefix("b/"))
+            .unwrap_or(path),
+    )
+}
+
+#[derive(Default)]
+struct Side<'a> {
+    lines: Vec<&'a str>,
+    no_newline: bool,
+}
+
+impl<'a> Side<'a> {
+    fn push(&mut self, line: &'a str) {
+        self.lines.push(line);
+        self.no_newline = false;
     }
-    out
-}
 
-fn derive_path_from_headers(body: &[&str]) -> Option<String> {
-    let mut candidate: Option<String> = None;
-    for line in body {
-        if let Some(p) = line.strip_prefix("+++ ") {
-            return Some(strip_git_prefix(p.trim()));
+    fn text(self) -> String {
+        let mut text = self.lines.join("\n");
+        if !self.lines.is_empty() && !self.no_newline {
+            text.push('\n');
         }
-        if candidate.is_none()
-            && let Some(p) = line.strip_prefix("--- ")
-        {
-            candidate = Some(strip_git_prefix(p.trim()));
-        }
+        text
     }
-    candidate
 }
 
-fn strip_git_prefix(p: &str) -> String {
-    p.strip_prefix("a/")
-        .or_else(|| p.strip_prefix("b/"))
-        .unwrap_or(p)
-        .to_string()
-}
-
-#[derive(Clone, Copy)]
-enum Side {
-    Both,
-    Old,
-    New,
-}
-
-fn parse_section(file: &str, body: &[&str]) -> Result<Option<ParsedDiff>, String> {
-    let mut old_lines = Vec::new();
-    let mut new_lines = Vec::new();
-    // `\ No newline at end of file` marker state: true ⇒ the side's last
-    // line carries NO terminating newline. A marker sets its side(s); any
-    // later content line on that side clears it again — so only a marker
-    // on the side's final line survives.
-    //
-    // Release 0.8.3: without marker-aware trailing newlines (and
-    // `join_lines` defaulting to `\n`), EOF-appended blocks whose tail
-    // repeats the old file's closing lines rendered shifted in Zed —
-    // imara-diff tokenizes the final "x" and the mid-file "x\n"
-    // differently, so the common-suffix match latched onto the wrong
-    // duplicate.
-    let mut old_no_nl = false;
-    let mut new_no_nl = false;
-
+fn parse_section<'a>(
+    file: &str,
+    body: impl Iterator<Item = &'a str>,
+) -> Result<Option<Diff>, String> {
+    let mut old = Side::default();
+    let mut new = Side::default();
     let mut in_hunk = false;
-    let mut prev: Option<Side> = None;
+    let mut previous = None;
     for line in body {
         if let Some(header) = line.strip_prefix("@@") {
             if !header.trim_start().starts_with('-') {
                 return Err(format!("malformed hunk header: {line:?}"));
             }
             in_hunk = true;
-            prev = None;
+            previous = None;
             continue;
         }
         if !in_hunk {
             continue;
         }
-        match line.chars().next() {
-            Some(' ') => {
-                old_no_nl = false;
-                new_no_nl = false;
-                old_lines.push(&line[1..]);
-                new_lines.push(&line[1..]);
-                prev = Some(Side::Both);
-            }
-            Some('-') => {
-                old_no_nl = false;
-                old_lines.push(&line[1..]);
-                prev = Some(Side::Old);
-            }
-            Some('+') => {
-                new_no_nl = false;
-                new_lines.push(&line[1..]);
-                prev = Some(Side::New);
-            }
-            Some('\\') => match prev {
-                Some(Side::Both) => {
-                    old_no_nl = true;
-                    new_no_nl = true;
+        match line.as_bytes().first().copied() {
+            Some(prefix @ (b' ' | b'-' | b'+')) => {
+                if prefix != b'+' {
+                    old.push(&line[1..]);
                 }
-                Some(Side::Old) => old_no_nl = true,
-                Some(Side::New) => new_no_nl = true,
-                None => {}
-            },
+                if prefix != b'-' {
+                    new.push(&line[1..]);
+                }
+                previous = Some(prefix);
+            }
+            Some(b'\\') => {
+                if matches!(previous, Some(b' ' | b'-')) {
+                    old.no_newline = true;
+                }
+                if matches!(previous, Some(b' ' | b'+')) {
+                    new.no_newline = true;
+                }
+            }
             _ => {}
         }
     }
 
-    if old_lines.is_empty() && new_lines.is_empty() {
+    if old.lines.is_empty() && new.lines.is_empty() {
         return Ok(None);
     }
 
-    // New-file detection: the old side is empty (git `-0,0`) or only carries
-    // the fixture's phantom empty `-\n` trailer. ACP: old_text = None.
-    let new_file = !new_lines.is_empty() && old_lines.iter().all(|line| line.is_empty());
-    Ok(Some(ParsedDiff {
-        path: PathBuf::from(file),
-        old_text: (!new_file).then(|| join_lines(&old_lines, old_no_nl)),
-        new_text: join_lines(&new_lines, new_no_nl),
-    }))
-}
-
-fn join_lines(lines: &[&str], no_nl: bool) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut s = lines.join("\n");
-    if !no_nl {
-        s.push('\n');
-    }
-    s
+    let new_file = !new.lines.is_empty() && old.lines.iter().all(|line| line.is_empty());
+    Ok(Some(
+        Diff::new(file, new.text()).old_text((!new_file).then(|| old.text())),
+    ))
 }
 
 #[cfg(test)]
@@ -329,21 +223,18 @@ mod tests {
 +bridge test line\n\
 -\n";
 
+    fn single_diff(patch: &str) -> Diff {
+        let mut blocks = diff_blocks(&meta_with(patch));
+        assert_eq!(blocks.len(), 1);
+        let ToolCallContent::Diff(diff) = blocks.pop().unwrap() else {
+            panic!("Diff expected");
+        };
+        diff
+    }
+
     #[test]
     fn fallback_diff_field_without_filediff() {
-        let meta = ToolMetadata {
-            diff: Some(FIXTURE_PATCH.to_string()),
-            filediff: None,
-            files: None,
-            title: None,
-            ..Default::default()
-        };
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
-        assert_eq!(d.new_text, "bridge test line\n");
+        assert_eq!(single_diff(FIXTURE_PATCH).new_text, "bridge test line\n");
     }
 
     #[test]
@@ -362,12 +253,7 @@ mod tests {
             "    println!(\"hi\");\n",
             " }\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.path.to_string_lossy(), "/repo/src/main.rs");
         assert_eq!(
             d.old_text.as_deref(),
@@ -389,12 +275,7 @@ mod tests {
 -line one\n\
 -line two\n\
 -line three\n";
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(
             d.old_text.as_deref(),
             Some("line one\nline two\nline three\n")
@@ -416,12 +297,7 @@ mod tests {
             "+}\n",
             "+  \"venus\": {}\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.old_text.as_deref(), Some("{\n  \"a\": 1\n}\n"));
         assert_eq!(d.new_text, "{\n  \"a\": 1\n}\n  \"venus\": {}\n");
     }
@@ -437,12 +313,7 @@ mod tests {
             "     println!(\"{x}\");\n",
             " }\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(
             d.old_text.as_deref(),
             Some("fn f() {\n    println!(\"{x}\");\n}\n")
@@ -464,12 +335,7 @@ mod tests {
             "+last\n",
             "+appended\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.old_text.as_deref(), Some("last"));
         assert_eq!(d.new_text, "last\nappended\n");
     }
@@ -484,12 +350,7 @@ mod tests {
             " two\n",
             "\\ No newline at end of file\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.old_text.as_deref(), Some("one\ntwo"));
         assert_eq!(d.new_text, "one\ntwo");
     }
@@ -505,12 +366,7 @@ mod tests {
             "+b\n",
             "-c\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.old_text.as_deref(), Some("a\nc\n"));
         assert_eq!(d.new_text, "b\n");
     }
@@ -531,12 +387,7 @@ mod tests {
             "+  \"venus\": {}\n",
             "\\ No newline at end of file\n",
         );
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.old_text.as_deref(), Some("{\n  \"a\": 1\n}"));
         assert_eq!(d.new_text, "{\n  \"a\": 1\n}\n  \"venus\": {}");
     }
@@ -555,9 +406,6 @@ mod tests {
         );
         let meta = ToolMetadata {
             diff: Some(patch),
-            filediff: None,
-            files: None,
-            title: None,
             ..Default::default()
         };
         let blocks = diff_blocks(&meta);
@@ -580,12 +428,7 @@ mod tests {
     #[test]
     fn git_style_path_derivation_without_index_header() {
         let patch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
-        let meta = meta_with(patch);
-        let blocks = diff_blocks(&meta);
-        assert_eq!(blocks.len(), 1);
-        let ToolCallContent::Diff(d) = &blocks[0] else {
-            panic!("Diff expected")
-        };
+        let d = single_diff(patch);
         assert_eq!(d.path.to_string_lossy(), "src/lib.rs");
     }
 
@@ -610,9 +453,6 @@ mod tests {
     fn empty_metadata_yields_nothing() {
         let meta = ToolMetadata {
             diff: None,
-            filediff: None,
-            files: None,
-            title: None,
             ..Default::default()
         };
         assert!(diff_blocks(&meta).is_empty());
@@ -621,9 +461,6 @@ mod tests {
     fn meta_with(diff: &str) -> ToolMetadata {
         ToolMetadata {
             diff: Some(diff.to_string()),
-            filediff: None,
-            files: None,
-            title: None,
             ..Default::default()
         }
     }

@@ -1,21 +1,3 @@
-//! REST client for the opencode 2.4.5 `/api/*` surface.
-//!
-//! Contract: `docs/opencode-api.md` (verified wire dialect) +
-//! `tests/fixtures/openapi-2021.json` (authoritative schemas), both validated
-//! against a live 2.0.21 server. Response shapes were probed live on
-//! `127.0.0.1:47779` (scratch server, `opencode:test123`) before this file was
-//! written:
-//!
-//! - Most endpoints answer `{"data": …, "location"?: …, "cursor"?: …}` →
-//!   parsed via [`crate::dto::Envelope`].
-//! - `PATCH /session/{id}`-style mutations answer **204 no body**
-//!   (PATCH session, set model, delete session, delete message).
-//! - `POST /session/{id}/interrupt` answers **bare** `{"interrupted": bool}`
-//!   (not enveloped) → [`InterruptResponse`].
-//! - `GET /config` answers a **bare array** (not enveloped).
-//! - `POST …/compact` and `POST …/fork` reject a missing body with
-//!   `InvalidRequestError "Expected object"` — always send `{}`-shaped objects.
-
 use crate::dto::{
     AgentInfo, Cursor, Envelope, FormReplyRequest, InboxUserMessage, JobInfo, MessageRecord,
     MessagesEnvelope, ModelInfo, ModelRef, PermissionReplyRequest, PromptRequest,
@@ -73,7 +55,7 @@ fn truncate_body(s: String) -> String {
     s.chars().take(500).collect()
 }
 
-fn value_ident<'a>(value: &'a Value, key: &'a str) -> &'a str {
+fn value_ident<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("?")
 }
 
@@ -84,13 +66,11 @@ fn value_ident<'a>(value: &'a Value, key: &'a str) -> &'a str {
 fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
     let mut records = Vec::with_capacity(values.len());
     for value in values {
-        let id = value_ident(&value, "id").to_owned();
-        let kind = value_ident(&value, "type").to_owned();
-        match serde_json::from_value::<MessageRecord>(value) {
+        match MessageRecord::deserialize(&value) {
             Ok(record) => records.push(record),
             Err(e) => tracing::warn!(
-                record = %id,
-                kind = %kind,
+                record = %value_ident(&value, "id"),
+                kind = %value_ident(&value, "type"),
                 error = %e,
                 "malformed persisted message record — skipping it (the rest of the session still loads)"
             ),
@@ -666,25 +646,25 @@ fn encode_segment(s: &str) -> String {
 pub struct CommandRequest {
     pub name: String,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<crate::dto::PromptFile>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionPatchRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ForkRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
 }
 

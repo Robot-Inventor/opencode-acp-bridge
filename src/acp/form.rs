@@ -11,11 +11,6 @@ use crate::dto::{FormField, FormFieldBase, FormInfo, FormOption};
 
 const ELICITED_KINDS: &[&str] = &["question", "websearch.provider"];
 
-/// Credential-looking key/title patterns — official
-/// `/password|passphrase|secret|token|api[_-]?key|credential|private[_-]?key/i`.
-/// Hand-rolled contains check (no regex dependency); the list is the exact
-/// expansion of each regex literal branch (spaced forms like "api key" do
-/// NOT match the official `[_-]?` — they elicit normally).
 fn looks_credential(haystack: &str) -> bool {
     let haystack = haystack.to_ascii_lowercase();
     [
@@ -55,10 +50,6 @@ impl FormField {
         self.base().title.as_deref()
     }
 
-    fn description(&self) -> Option<&str> {
-        self.base().description.as_deref()
-    }
-
     fn required(&self) -> bool {
         !matches!(self, FormField::External(_)) && self.base().required.unwrap_or(false)
     }
@@ -67,14 +58,9 @@ impl FormField {
         !matches!(self, FormField::External(_)) && self.base().hidden.unwrap_or(false)
     }
 
-    fn has_when(&self) -> bool {
-        !matches!(self, FormField::External(_))
-            && self.base().when.as_ref().is_some_and(|w| !w.is_empty())
-    }
-
     fn custom(&self) -> bool {
         match self {
-            FormField::String(f) => f.custom.unwrap_or(false),
+            FormField::String(f) => f.options.is_some() && f.custom.unwrap_or(false),
             FormField::Multiselect(f) => f.custom.unwrap_or(false),
             _ => false,
         }
@@ -86,10 +72,7 @@ impl FormField {
             FormField::Number(f) => f.default.map(Value::from),
             FormField::Integer(f) => f.default.map(Value::from),
             FormField::Boolean(f) => f.default.map(Value::from),
-            FormField::Multiselect(f) => f
-                .default
-                .clone()
-                .map(|d| Value::Array(d.into_iter().map(Value::String).collect())),
+            FormField::Multiselect(f) => f.default.clone().map(Value::from),
             FormField::External(_) => None,
         }
     }
@@ -99,52 +82,20 @@ fn custom_key(field: &FormField) -> String {
     format!("{}_custom", field.key())
 }
 
-/// Official `hasOptions`: every multiselect has options on the wire; a
-/// string field only when the `options` key is PRESENT (`options: []` still
-/// counts — official `field.options !== undefined`).
-fn has_options(field: &FormField) -> bool {
-    match field {
-        FormField::String(f) => f.options.is_some(),
-        FormField::Multiselect(_) => true,
-        _ => false,
+fn text_property(field: &FormField) -> StringPropertySchema {
+    let FormField::String(f) = field else {
+        return StringPropertySchema::new();
+    };
+    let length = |n: u64| n.min(u32::MAX as u64) as u32;
+    let mut min = f.min_length.map(length);
+    if field.required() {
+        min = Some(min.unwrap_or(0).max(1));
     }
-}
-
-fn options_of(field: &FormField) -> &[FormOption] {
-    match field {
-        FormField::String(f) => f.options.as_deref().unwrap_or(&[]),
-        FormField::Multiselect(f) => &f.options,
-        _ => &[],
-    }
-}
-
-fn string_text(
-    field: &FormField,
-) -> (
-    Option<StringFormat>,
-    Option<u32>,
-    Option<u32>,
-    Option<String>,
-) {
-    match field {
-        FormField::String(f) => {
-            // Official `text()`: core rejects an empty string for a required
-            // field, so the client is told it needs at least one character.
-            let min_length = f.min_length.map(|n| n.min(u32::MAX as u64) as u32);
-            let min_length = if field.required() {
-                Some(min_length.unwrap_or(0).max(1))
-            } else {
-                min_length
-            };
-            (
-                f.format.as_deref().and_then(to_string_format),
-                min_length,
-                f.max_length.map(|n| n.min(u32::MAX as u64) as u32),
-                f.pattern.clone(),
-            )
-        }
-        _ => (None, None, None, None),
-    }
+    StringPropertySchema::new()
+        .format(f.format.as_deref().and_then(to_string_format))
+        .min_length(min)
+        .max_length(f.max_length.map(length))
+        .pattern(f.pattern.clone())
 }
 
 fn to_string_format(format: &str) -> Option<StringFormat> {
@@ -169,33 +120,25 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
     if !ELICITED_KINDS.contains(&kind) {
         return None;
     }
-    if form
-        .fields
-        .iter()
-        .any(|f| looks_credential(f.key()) || f.title().is_some_and(looks_credential))
-    {
-        return None;
-    }
-    let fields = &form.fields;
-    if fields
-        .iter()
-        .any(|f| matches!(f, FormField::External(_)) || f.has_when())
-    {
-        return None;
-    }
-    if fields
-        .iter()
-        .any(|f| f.hidden() && f.required() && f.default().is_none())
-    {
-        return None;
-    }
-    let keys: Vec<&str> = fields.iter().map(|f| f.key()).collect();
-    let visible: Vec<&FormField> = fields.iter().filter(|f| !f.hidden()).collect();
-    if !visible.iter().all(|f| representable(f, &keys)) {
-        return None;
-    }
     let mut schema = ElicitationSchema::new();
-    for field in visible {
+    for field in &form.fields {
+        let base = field.base();
+        if matches!(field, FormField::External(_))
+            || looks_credential(field.key())
+            || field.title().is_some_and(looks_credential)
+            || base.when.as_ref().is_some_and(|w| !w.is_empty())
+        {
+            return None;
+        }
+        if field.hidden() {
+            if field.required() {
+                field.default()?;
+            }
+            continue;
+        }
+        if !representable(field, &form.fields) {
+            return None;
+        }
         for (key, property) in properties(field) {
             schema = schema.property(key, property, field.required());
         }
@@ -203,30 +146,31 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
     Some(schema)
 }
 
-fn representable(field: &FormField, keys: &[&str]) -> bool {
-    if !has_options(field) {
-        return true;
-    }
-    let values: Vec<&str> = options_of(field).iter().map(|o| o.value.as_str()).collect();
-    let defaults: Vec<&str> = match field {
-        FormField::String(f) => f.default.iter().map(String::as_str).collect(),
-        FormField::Multiselect(f) => f.default.iter().flatten().map(String::as_str).collect(),
-        _ => Vec::new(),
+fn representable(field: &FormField, fields: &[FormField]) -> bool {
+    let (options, defaults): (&[FormOption], &[String]) = match field {
+        FormField::String(f) => {
+            let Some(options) = &f.options else {
+                return true;
+            };
+            (options, f.default.as_slice())
+        }
+        FormField::Multiselect(f) => {
+            if field.custom() && (f.min_items.is_some() || f.max_items.is_some()) {
+                return false;
+            }
+            (&f.options, f.default.as_deref().unwrap_or_default())
+        }
+        _ => return true,
     };
-    if defaults.iter().any(|d| !values.contains(d)) {
-        return false;
+    if field.custom() {
+        let key = custom_key(field);
+        if field.required() || fields.iter().any(|f| f.key() == key) {
+            return false;
+        }
     }
-    if !field.custom() {
-        return true;
-    }
-    if field.required() || keys.contains(&custom_key(field).as_str()) {
-        return false;
-    }
-    match field {
-        FormField::String(_) => true,
-        FormField::Multiselect(f) => f.min_items.is_none() && f.max_items.is_none(),
-        _ => false,
-    }
+    defaults
+        .iter()
+        .all(|d| options.iter().any(|o| o.value == *d))
 }
 
 fn single_prop(
@@ -243,43 +187,29 @@ fn select_props(
 ) -> Vec<(String, ElicitationPropertySchema)> {
     let mut props = vec![(field.key().to_owned(), select)];
     if field.custom() {
-        props.push(other_property(
-            field,
-            field.title().map(str::to_string),
-            other_label,
-        ));
+        let title = field.title().unwrap_or(field.key());
+        let other = text_property(field)
+            .title(format!("{title} (other)"))
+            .description(other_label);
+        props.push((custom_key(field), other.into()));
     }
     props
 }
 
 fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
-    let title = field.title().map(str::to_string);
-    let description = field.description().map(str::to_string);
+    let title = field.base().title.clone();
+    let description = field.base().description.clone();
     match field {
         FormField::String(f) => {
-            let (format, min_length, max_length, pattern) = string_text(field);
-            if !has_options(field) {
-                let prop = StringPropertySchema::new()
-                    .title(title)
-                    .description(description)
-                    .format(format)
-                    .min_length(min_length)
-                    .max_length(max_length)
-                    .pattern(pattern)
-                    .default_value(f.default.clone());
-                return single_prop(field, prop.into());
+            let property = match &f.options {
+                Some(options) => StringPropertySchema::new()
+                    .one_of(options.iter().map(enum_option).collect::<Vec<_>>()),
+                None => text_property(field),
             }
-            let select = StringPropertySchema::new()
-                .one_of(
-                    options_of(field)
-                        .iter()
-                        .map(enum_option)
-                        .collect::<Vec<_>>(),
-                )
-                .title(title.clone())
-                .description(description)
-                .default_value(f.default.clone());
-            select_props(field, select.into(), "Type your own answer")
+            .title(title)
+            .description(description)
+            .default_value(f.default.clone());
+            select_props(field, property.into(), "Type your own answer")
         }
         FormField::Multiselect(f) => {
             // Official: a required multiselect needs at least one item.
@@ -289,12 +219,12 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
                 f.min_items
             };
             let select = MultiSelectPropertySchema::titled(
-                options_of(field)
+                f.options
                     .iter()
                     .map(enum_option)
                     .collect::<Vec<EnumOption>>(),
             )
-            .title(title.clone())
+            .title(title)
             .description(description)
             .min_items(min_items)
             .max_items(f.max_items)
@@ -330,25 +260,6 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
     }
 }
 
-fn other_property(
-    field: &FormField,
-    title: Option<String>,
-    description: &str,
-) -> (String, ElicitationPropertySchema) {
-    let (format, min_length, max_length, pattern) = string_text(field);
-    let prop = StringPropertySchema::new()
-        .title(format!(
-            "{} (other)",
-            title.unwrap_or_else(|| field.key().to_string())
-        ))
-        .description(description)
-        .format(format)
-        .min_length(min_length)
-        .max_length(max_length)
-        .pattern(pattern);
-    (custom_key(field), prop.into())
-}
-
 fn enum_option(option: &FormOption) -> EnumOption {
     EnumOption::new(option.value.clone(), option.label.clone())
         .description(option.description.clone())
@@ -358,60 +269,39 @@ pub fn answer(
     form: &FormInfo,
     content: &BTreeMap<String, ElicitationContentValue>,
 ) -> Option<Map<String, Value>> {
-    let content: Map<String, Value> = content
-        .iter()
-        .map(|(key, value)| (key.clone(), content_to_value(value)))
-        .collect();
     let mut out = Map::new();
     for field in &form.fields {
-        if let Some(value) = field_answer(field, &content) {
+        if let Some(value) = field_answer(field, content) {
             out.insert(field.key().to_string(), value);
         }
     }
     Some(out)
 }
 
-fn content_to_value(value: &ElicitationContentValue) -> Value {
-    match value {
-        ElicitationContentValue::String(s) => Value::String(s.clone()),
-        ElicitationContentValue::Integer(i) => Value::from(*i),
-        ElicitationContentValue::Number(n) => Value::from(*n),
-        ElicitationContentValue::Boolean(b) => Value::from(*b),
-        ElicitationContentValue::StringArray(v) => {
-            Value::Array(v.iter().map(|s| Value::String(s.clone())).collect())
-        }
-        _ => Value::Null,
-    }
-}
-
-fn field_answer(field: &FormField, content: &Map<String, Value>) -> Option<Value> {
+fn field_answer(
+    field: &FormField,
+    content: &BTreeMap<String, ElicitationContentValue>,
+) -> Option<Value> {
     if field.hidden() {
         return field.default();
     }
-    let value = content.get(field.key()).cloned();
-    let custom_eligible = has_options(field) && field.custom();
-    if !custom_eligible {
-        return value;
+    let value = content.get(field.key()).map(|v| serde_json::json!(v));
+    if field.custom()
+        && let Some(ElicitationContentValue::String(custom)) = content.get(&custom_key(field))
+        && !custom.trim().is_empty()
+    {
+        let text = Value::from(custom.trim());
+        if matches!(field, FormField::String(_)) {
+            return Some(text);
+        }
+        let mut items = match value {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        items.push(text);
+        return Some(Value::Array(items));
     }
-    let custom = content
-        .get(&custom_key(field))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match custom {
-        Some(text) => match field {
-            FormField::String(_) => Some(Value::String(text.to_string())),
-            _ => {
-                let mut items: Vec<Value> = match value {
-                    Some(Value::Array(items)) => items,
-                    _ => Vec::new(),
-                };
-                items.push(Value::String(text.to_string()));
-                Some(Value::Array(items))
-            }
-        },
-        None => value,
-    }
+    value
 }
 
 #[cfg(test)]

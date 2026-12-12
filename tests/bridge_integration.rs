@@ -30,6 +30,41 @@ const PROMPT_TEXT: &str =
 const MODEL_ID: &str = "GLM-5.3-astra";
 const MODEL_PROVIDER: &str = "astra";
 
+fn service(client: &OpencodeClient) -> Arc<AgentService> {
+    Arc::new(AgentService::new(Arc::new(HttpBackend::new(
+        client.clone(),
+    ))))
+}
+
+fn spawn_agent(
+    svc: Arc<AgentService>,
+) -> (agent_client_protocol::Channel, tokio::task::JoinHandle<()>) {
+    let (client, agent) = agent_client_protocol::Channel::duplex();
+    let task = tokio::spawn(async move {
+        let _ = svc.serve(agent).await;
+    });
+    (client, task)
+}
+
+async fn request<R: agent_client_protocol::JsonRpcRequest>(
+    cx: &ConnectionTo<Agent>,
+    req: R,
+) -> Result<R::Response, AcpError> {
+    cx.send_request(req).block_task().await
+}
+
+async fn set_test_model(client: &OpencodeClient, sid: &acp::SessionId) {
+    let model = ModelRef {
+        id: MODEL_ID.into(),
+        providerID: MODEL_PROVIDER.into(),
+        variant: None,
+    };
+    client
+        .set_model(&sid.0, &model)
+        .await
+        .expect("set test model");
+}
+
 fn it_enabled() -> bool {
     std::env::var("BRIDGE_IT").as_deref() == Ok("1")
 }
@@ -69,17 +104,7 @@ async fn lane_c_duplex_e2e() {
         )
     });
 
-    let http_backend = Arc::new(HttpBackend::new(client.clone()));
-    let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>
-    ));
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(service(&client));
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
@@ -100,16 +125,10 @@ async fn lane_c_duplex_e2e() {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
-                let init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
+                let init = request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
                 assert!(init.agent_capabilities.load_session);
 
-                let ns = cx
-                    .send_request(NewSessionRequest::new(SESSION_DIR))
-                    .block_task()
-                    .await?;
+                let ns = request(&cx, NewSessionRequest::new(SESSION_DIR)).await?;
                 let sid = ns.session_id.clone();
                 assert!(
                     sid.0.starts_with("ses_"),
@@ -117,17 +136,7 @@ async fn lane_c_duplex_e2e() {
                     sid.0
                 );
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on scratch");
+                set_test_model(&client, &sid).await;
 
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
@@ -139,10 +148,8 @@ async fn lane_c_duplex_e2e() {
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
                 let replayed_before = all_updates.lock().expect("updates lock").len();
-                let load = cx
-                    .send_request(LoadSessionRequest::new(sid.0.clone(), SESSION_DIR))
-                    .block_task()
-                    .await?;
+                let load =
+                    request(&cx, LoadSessionRequest::new(sid.0.clone(), SESSION_DIR)).await?;
                 let modes = load.modes.expect("modes present since wave 6b");
                 assert!(!modes.available_modes.is_empty());
 
@@ -241,17 +248,7 @@ async fn wave6a_session_management_e2e() {
         )
     });
 
-    let http_backend = Arc::new(HttpBackend::new(client.clone()));
-    let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>
-    ));
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(service(&client));
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
@@ -272,20 +269,14 @@ async fn wave6a_session_management_e2e() {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
-                let init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
+                let init = request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
                 let sc = &init.agent_capabilities.session_capabilities;
                 assert!(
                     sc.list.is_some() && sc.delete.is_some() && sc.resume.is_some(),
                     "list/delete/resume advertised: {sc:?}"
                 );
 
-                let ns = cx
-                    .send_request(NewSessionRequest::new(SESSION_DIR))
-                    .block_task()
-                    .await?;
+                let ns = request(&cx, NewSessionRequest::new(SESSION_DIR)).await?;
                 let sid = ns.session_id.clone();
                 assert!(
                     sid.0.starts_with("ses_"),
@@ -328,17 +319,7 @@ async fn wave6a_session_management_e2e() {
                     "review advertises an argument input"
                 );
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on scratch");
+                set_test_model(&client, &sid).await;
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new(
@@ -350,12 +331,11 @@ async fn wave6a_session_management_e2e() {
                     .expect("live turn did not finish within 120s")?;
                 assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-                let list = cx
-                    .send_request(
-                        acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
-                    )
-                    .block_task()
-                    .await?;
+                let list = request(
+                    &cx,
+                    acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
+                )
+                .await?;
                 let listed = list
                     .sessions
                     .iter()
@@ -370,10 +350,11 @@ async fn wave6a_session_management_e2e() {
                 }
 
                 let before = all_updates.lock().expect("updates lock").len();
-                let resume = cx
-                    .send_request(acp::ResumeSessionRequest::new(sid.clone(), SESSION_DIR))
-                    .block_task()
-                    .await?;
+                let resume = request(
+                    &cx,
+                    acp::ResumeSessionRequest::new(sid.clone(), SESSION_DIR),
+                )
+                .await?;
                 let modes = resume.modes.expect("resume carries the mode state");
                 assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
                 assert!(
@@ -390,16 +371,12 @@ async fn wave6a_session_management_e2e() {
                     );
                 }
 
-                let _ = cx
-                    .send_request(acp::DeleteSessionRequest::new(sid.clone()))
-                    .block_task()
-                    .await?;
-                let list = cx
-                    .send_request(
-                        acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
-                    )
-                    .block_task()
-                    .await?;
+                let _ = request(&cx, acp::DeleteSessionRequest::new(sid.clone())).await?;
+                let list = request(
+                    &cx,
+                    acp::ListSessionsRequest::new().cwd(std::path::PathBuf::from(SESSION_DIR)),
+                )
+                .await?;
                 assert!(
                     !list.sessions.iter().any(|s| s.session_id == sid),
                     "deleted session gone from session/list"
@@ -438,17 +415,7 @@ async fn wave6b_modes_e2e() {
         )
     });
 
-    let http_backend = Arc::new(HttpBackend::new(client.clone()));
-    let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>
-    ));
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(service(&client));
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
@@ -468,12 +435,9 @@ async fn wave6b_modes_e2e() {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
-                let _ = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
+                let _ = request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
 
-                let ns = cx.send_request(NewSessionRequest::new(SESSION_DIR)).block_task().await?;
+                let ns = request(&cx, NewSessionRequest::new(SESSION_DIR)).await?;
                 let sid = ns.session_id.clone();
                 let modes = ns.modes.expect("newSession carries the mode state");
                 assert_eq!(modes.current_mode_id.0.as_ref(), "orchestrator");
@@ -487,10 +451,7 @@ async fn wave6b_modes_e2e() {
                     "subagents must not surface as modes: {ids:?}"
                 );
 
-                let _ = cx
-                    .send_request(acp::SetSessionModeRequest::new(sid.clone(), "build"))
-                    .block_task()
-                    .await?;
+                let _ = request(&cx, acp::SetSessionModeRequest::new(sid.clone(), "build")).await?;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     if all_updates.lock().expect("updates lock").iter().any(|n| {
@@ -509,17 +470,7 @@ async fn wave6b_modes_e2e() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on scratch");
+                set_test_model(&client, &sid).await;
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
                     vec![ContentBlock::Text(TextContent::new("Reply with: e2e modes ok"))],
@@ -539,10 +490,7 @@ async fn wave6b_modes_e2e() {
                     "own-switch SSE echo suppressed — exactly one mode update"
                 );
 
-                let _ = cx
-                    .send_request(acp::SetSessionModeRequest::new(sid.clone(), "orchestrator"))
-                    .block_task()
-                    .await?;
+                let _ = request(&cx, acp::SetSessionModeRequest::new(sid.clone(), "orchestrator")).await?;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     if all_updates.lock().expect("updates lock").iter().any(|n| {
@@ -561,10 +509,7 @@ async fn wave6b_modes_e2e() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
 
-                let _ = cx
-                    .send_request(acp::DeleteSessionRequest::new(sid.clone()))
-                    .block_task()
-                    .await?;
+                let _ = request(&cx, acp::DeleteSessionRequest::new(sid.clone())).await?;
                 Ok(())
             }
         })
@@ -662,17 +607,7 @@ async fn wave3_permission_loop_e2e() {
         )
     });
 
-    let http_backend = Arc::new(HttpBackend::new(client.clone()));
-    let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>
-    ));
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(service(&client));
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
     let seen_asks = Arc::new(Mutex::new(Vec::new()));
@@ -713,28 +648,12 @@ async fn wave3_permission_loop_e2e() {
             let all_updates = Arc::clone(&all_updates);
             let seen_asks = Arc::clone(&seen_asks);
             async move |cx| {
-                let _init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(FIXTURE_DIR))
-                    .block_task()
-                    .await?;
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let ns = request(&cx, NewSessionRequest::new(FIXTURE_DIR)).await?;
                 let sid = ns.session_id.clone();
                 *sid_seen.lock().expect("sid lock") = sid.0.as_ref().to_string();
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on scratch");
+                set_test_model(&client, &sid).await;
 
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
@@ -862,17 +781,7 @@ async fn wave4_child_projection_e2e() {
         .await
         .unwrap_or_else(|e| panic!("scratch server {SCRATCH} unreachable: {e}"));
 
-    let http_backend = Arc::new(HttpBackend::new(client.clone()));
-    let svc = Arc::new(AgentService::new(
-        http_backend.clone() as Arc<dyn OpenCodeBackend>
-    ));
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(service(&client));
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
     let sid_seen = Arc::new(Mutex::new(String::new()));
@@ -908,32 +817,18 @@ async fn wave4_child_projection_e2e() {
             let sid_seen = Arc::clone(&sid_seen);
             let all_updates = Arc::clone(&all_updates);
             async move |cx| {
-                let _init = cx
-                    .send_request(
-                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                            ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
-                        ),
-                    )
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(FIXTURE_DIR))
-                    .block_task()
-                    .await?;
+                let _init = request(
+                    &cx,
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new().subagents(acp::SubagentCapabilities::new()),
+                    ),
+                )
+                .await?;
+                let ns = request(&cx, NewSessionRequest::new(FIXTURE_DIR)).await?;
                 let sid = ns.session_id.clone();
                 *sid_seen.lock().expect("sid lock") = sid.0.as_ref().to_string();
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on scratch");
+                set_test_model(&client, &sid).await;
 
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
@@ -1108,13 +1003,7 @@ async fn run_image_read_turn(
     client: OpencodeClient,
     dir: &str,
 ) -> (Vec<SessionNotification>, TurnOutcome) {
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(svc);
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
     let outcome_seen: Arc<Mutex<Option<TurnOutcome>>> = Arc::new(Mutex::new(None));
@@ -1155,27 +1044,11 @@ async fn run_image_read_turn(
             let prompt_text = prompt_text.clone();
             let outcome_seen = Arc::clone(&outcome_seen);
             async move |cx| {
-                let _init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(dir.to_string()))
-                    .block_task()
-                    .await?;
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let ns = request(&cx, NewSessionRequest::new(dir.to_string())).await?;
                 let sid = ns.session_id.clone();
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on the aft server");
+                set_test_model(&client, &sid).await;
 
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),
@@ -1357,16 +1230,7 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
         .await
         .unwrap_or_else(|e| panic!("scratch {SCRATCH} unreachable: {e}"));
 
-    let svc = Arc::new(AgentService::new(
-        Arc::new(HttpBackend::new(client.clone())) as Arc<dyn OpenCodeBackend>,
-    ));
-    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
-    let agent_task = tokio::spawn({
-        let svc = Arc::clone(&svc);
-        async move {
-            let _ = svc.serve(agent_side).await;
-        }
-    });
+    let (client_side, agent_task) = spawn_agent(service(&client));
 
     let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
 
@@ -1399,27 +1263,11 @@ async fn wave5_5_apply_patch_files_diff_e2e() {
         .connect_with(client_side, {
             let client = client.clone();
             async move |cx| {
-                let _init = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let ns = cx
-                    .send_request(NewSessionRequest::new(FIXTURE_DIR.to_string()))
-                    .block_task()
-                    .await?;
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let ns = request(&cx, NewSessionRequest::new(FIXTURE_DIR.to_string())).await?;
                 let sid = ns.session_id.clone();
 
-                client
-                    .set_model(
-                        &sid.0,
-                        &ModelRef {
-                            id: MODEL_ID.into(),
-                            providerID: MODEL_PROVIDER.into(),
-                            variant: None,
-                        },
-                    )
-                    .await
-                    .expect("set_model on scratch");
+                set_test_model(&client, &sid).await;
 
                 let prompt = cx.send_request(PromptRequest::new(
                     sid.clone(),

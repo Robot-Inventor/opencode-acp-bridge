@@ -82,19 +82,16 @@ where
 {
     let mut args = args.into_iter().skip(1).peekable();
     let mut attach: Option<Option<String>> = None;
-    let mut no_aft = false;
-    let mut zed_git_add = false;
-    let mut show_synthetic = false;
-    let mut shell_terminal = false;
+    let mut options = RunOptions::default();
 
     while let Some(arg) = args.next() {
         let enabled = match arg.as_str() {
             "--help" => return ParseOutcome::Help,
             "--version" => return ParseOutcome::Version,
-            "--no-aft" => &mut no_aft,
-            "--zed-git-add" => &mut zed_git_add,
-            "--show-synthetic" => &mut show_synthetic,
-            "--shell-terminal" => &mut shell_terminal,
+            "--no-aft" => &mut options.no_aft,
+            "--zed-git-add" => &mut options.zed_git_add,
+            "--show-synthetic" => &mut options.show_synthetic,
+            "--shell-terminal" => &mut options.shell_terminal,
             "--attach" => {
                 if attach.is_some() {
                     return ParseOutcome::Error(
@@ -115,7 +112,7 @@ where
         }
     }
 
-    let mode = match attach {
+    options.mode = match attach {
         Some(Some(url)) => ConnectMode::ExplicitUrl(url),
         Some(None) => {
             return ParseOutcome::Error(
@@ -125,13 +122,7 @@ where
         }
         None => ConnectMode::Default,
     };
-    ParseOutcome::Run(RunOptions {
-        mode,
-        no_aft,
-        zed_git_add,
-        show_synthetic,
-        shell_terminal,
-    })
+    ParseOutcome::Run(options)
 }
 
 #[cfg(test)]
@@ -195,105 +186,80 @@ mod tests {
     }
 
     #[test]
-    fn no_aft_flag_composes_with_any_attach_form() {
-        assert_eq!(
-            parse(&["prog", "--no-aft"]),
-            ParseOutcome::Run(RunOptions {
-                mode: ConnectMode::Default,
-                no_aft: true,
-                ..Default::default()
-            })
-        );
-        assert_eq!(
-            parse(&["prog", "--no-aft", "--attach", "http://127.0.0.1:44041"]),
-            ParseOutcome::Run(RunOptions {
-                mode: ConnectMode::ExplicitUrl("http://127.0.0.1:44041".into()),
-                no_aft: true,
-                ..Default::default()
-            })
-        );
-        match parse(&["prog", "--attach", "--no-aft"]) {
-            ParseOutcome::Error(msg) => {
-                assert!(msg.contains("--attach requires a URL"), "got {msg}")
-            }
-            other => panic!("expected Error, got {other:?}"),
+    fn flags_compose_with_or_without_attach() {
+        for (flag, options) in [
+            (
+                "--no-aft",
+                RunOptions {
+                    no_aft: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "--zed-git-add",
+                RunOptions {
+                    zed_git_add: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "--shell-terminal",
+                RunOptions {
+                    shell_terminal: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "--show-synthetic",
+                RunOptions {
+                    show_synthetic: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert_eq!(parse(&["prog", flag]), ParseOutcome::Run(options.clone()));
+            assert_eq!(
+                parse(&["prog", flag, "--attach", "http://x"]),
+                ParseOutcome::Run(RunOptions {
+                    mode: ConnectMode::ExplicitUrl("http://x".into()),
+                    ..options
+                })
+            );
+            assert!(
+                matches!(parse(&["prog", "--attach", flag]), ParseOutcome::Error(msg) if msg.contains("--attach requires a URL"))
+            );
         }
-    }
-
-    #[test]
-    fn duplicate_no_aft_is_rejected() {
-        match parse(&["prog", "--no-aft", "--no-aft"]) {
-            ParseOutcome::Error(msg) => assert!(msg.contains("duplicate"), "got {msg}"),
-            other => panic!("expected Error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn zed_git_add_flag_composes_with_any_attach_form() {
-        assert_eq!(
-            parse(&["prog", "--zed-git-add"]),
-            ParseOutcome::Run(RunOptions {
-                mode: ConnectMode::Default,
-                zed_git_add: true,
-                ..Default::default()
-            })
-        );
         assert_eq!(
             parse(&[
                 "prog",
                 "--no-aft",
                 "--zed-git-add",
-                "--attach",
-                "http://127.0.0.1:44041"
+                "--show-synthetic",
+                "--shell-terminal"
             ]),
             ParseOutcome::Run(RunOptions {
-                mode: ConnectMode::ExplicitUrl("http://127.0.0.1:44041".into()),
-                no_aft: true,
-                zed_git_add: true,
-                ..Default::default()
-            })
-        );
-        assert_eq!(
-            parse(&["prog", "--show-synthetic", "--zed-git-add"]),
-            ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
+                no_aft: true,
                 zed_git_add: true,
                 show_synthetic: true,
-                ..Default::default()
+                shell_terminal: true
             })
         );
     }
 
     #[test]
-    fn duplicate_zed_git_add_is_rejected() {
-        match parse(&["prog", "--zed-git-add", "--zed-git-add"]) {
-            ParseOutcome::Error(msg) => assert!(msg.contains("duplicate"), "got {msg}"),
-            other => panic!("expected Error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn shell_terminal_parses_and_rejects_duplicates() {
-        assert_eq!(
-            parse(&["prog", "--shell-terminal"]),
-            ParseOutcome::Run(RunOptions {
-                mode: ConnectMode::Default,
-                shell_terminal: true,
-                ..Default::default()
-            })
-        );
-        assert_eq!(
-            parse(&["prog", "--shell-terminal", "--no-aft"]),
-            ParseOutcome::Run(RunOptions {
-                mode: ConnectMode::Default,
-                no_aft: true,
-                shell_terminal: true,
-                ..Default::default()
-            })
-        );
-        match parse(&["prog", "--shell-terminal", "--shell-terminal"]) {
-            ParseOutcome::Error(msg) => assert!(msg.contains("duplicate"), "got {msg}"),
-            other => panic!("expected Error, got {other:?}"),
+    fn duplicate_flags_are_rejected() {
+        for flag in [
+            "--no-aft",
+            "--zed-git-add",
+            "--show-synthetic",
+            "--shell-terminal",
+            "--attach",
+        ] {
+            assert!(
+                matches!(parse(&["prog", flag, flag]), ParseOutcome::Error(msg) if msg.contains("duplicate")),
+                "{flag}"
+            );
         }
     }
 
@@ -307,14 +273,6 @@ mod tests {
                 );
                 assert!(msg.contains("--help"), "message points at --help: {msg}");
             }
-            other => panic!("expected Error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn duplicate_attach_is_rejected() {
-        match parse(&["prog", "--attach", "--attach", "http://x"]) {
-            ParseOutcome::Error(msg) => assert!(msg.contains("duplicate"), "got {msg}"),
             other => panic!("expected Error, got {other:?}"),
         }
     }

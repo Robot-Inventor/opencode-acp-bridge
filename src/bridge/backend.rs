@@ -126,8 +126,9 @@ fn configured_argument_commands(entries: &[serde_json::Value]) -> HashMap<String
                 let Some(root) = entry.get("path").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
-                for (name, template) in markdown_command_templates(Path::new(root)) {
-                    commands.insert(name, takes_arguments(&template));
+                for dir in ["command", "commands"] {
+                    let base = Path::new(root).join(dir);
+                    collect_markdown(&base, &base, &mut commands);
                 }
             }
             _ => {}
@@ -136,19 +137,7 @@ fn configured_argument_commands(entries: &[serde_json::Value]) -> HashMap<String
     commands
 }
 
-/// `(name, template)` pairs from `{command,commands}/**/*.md` under `root`,
-/// mirroring the server's discovery: the `command(s)/` prefix and the `.md`
-/// suffix are stripped from the relative path.
-fn markdown_command_templates(root: &Path) -> Vec<(String, String)> {
-    let mut templates = Vec::new();
-    for base in ["command", "commands"] {
-        let base = root.join(base);
-        collect_markdown(&base, &base, &mut templates);
-    }
-    templates
-}
-
-fn collect_markdown(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+fn collect_markdown(base: &Path, dir: &Path, out: &mut HashMap<String, bool>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -159,30 +148,13 @@ fn collect_markdown(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
         } else if path.extension().is_some_and(|extension| extension == "md")
             && let Ok(content) = std::fs::read_to_string(&path)
         {
-            out.push((
-                command_name(base, &path),
-                template_body(&content).to_string(),
-            ));
+            let name = path.strip_prefix(base).unwrap().with_extension("");
+            let name = name
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            out.insert(name, takes_arguments(template_body(&content)));
         }
     }
-}
-
-fn command_name(base: &Path, path: &Path) -> String {
-    let relative = path
-        .strip_prefix(base)
-        .expect("walked paths live under the scanned base");
-    let file = relative
-        .file_stem()
-        .expect(".md files have a file stem")
-        .to_string_lossy()
-        .into_owned();
-    let parent = relative.parent().expect(".md files have a parent");
-    let mut segments: Vec<String> = parent
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    segments.push(file);
-    segments.join("/")
 }
 
 fn template_body(markdown: &str) -> &str {
@@ -199,17 +171,9 @@ fn template_body(markdown: &str) -> &str {
 }
 
 fn takes_arguments(template: &str) -> bool {
-    let bytes = template.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'$'
-            && let rest = &bytes[index + 1..]
-            && (rest.starts_with(b"ARGUMENTS")
-                || matches!(rest.first(), Some(digit) if (b'1'..=b'9').contains(digit)))
-        {
-            return true;
-        }
-    }
-    false
+    template.split('$').skip(1).any(|rest| {
+        rest.starts_with("ARGUMENTS") || matches!(rest.as_bytes().first(), Some(b'1'..=b'9'))
+    })
 }
 
 impl OpenCodeBackend for HttpBackend {
@@ -390,11 +354,8 @@ impl OpenCodeBackend for HttpBackend {
     ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
         let session_id = session_id.to_string();
         let form_id = form_id.to_string();
-        let answer = req.answer.clone();
+        let req = req.clone();
         Box::pin(self.call(async move |client| {
-            let req = crate::dto::FormReplyRequest {
-                answer: answer.clone(),
-            };
             client.form_reply(&session_id, &form_id, &req).await?;
             Ok(())
         }))
@@ -474,22 +435,17 @@ impl OpenCodeBackend for HttpBackend {
                 let _ = client.cancel_inbox(&session_id, local).await;
             }
             loop {
-                let items = match client.session_inbox(&session_id).await {
-                    Ok(items) => items,
-                    Err(_) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        continue;
+                if let Ok(items) = client.session_inbox(&session_id).await {
+                    let ids: std::collections::HashSet<_> = items
+                        .iter()
+                        .filter_map(|item| item.get("id")?.as_str())
+                        .collect();
+                    if ids.is_empty() {
+                        return Ok(());
                     }
-                };
-                let inbox_ids: std::collections::HashSet<String> = items
-                    .into_iter()
-                    .filter_map(|item| item.get("id")?.as_str().map(str::to_string))
-                    .collect();
-                if inbox_ids.is_empty() {
-                    return Ok(());
-                }
-                for inbox_id in inbox_ids {
-                    let _ = client.cancel_inbox(&session_id, &inbox_id).await;
+                    for id in ids {
+                        let _ = client.cancel_inbox(&session_id, id).await;
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -552,7 +508,7 @@ impl OpenCodeBackend for HttpBackend {
             let env = client
                 .list_sessions(directory.as_deref(), cursor.as_ref())
                 .await?;
-            let next = env.cursor.as_ref().and_then(|c| c.next.clone());
+            let next = env.cursor.and_then(|c| c.next);
             Ok((env.data, next))
         }))
     }
@@ -778,8 +734,8 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(commands.len(), 2, "{commands:?}");
-        assert_eq!(commands["review"], false, "project override wins");
-        assert_eq!(commands["team/lint"], false);
+        assert!(!commands["review"], "project override wins");
+        assert!(!commands["team/lint"]);
     }
 
     fn flaky_op(

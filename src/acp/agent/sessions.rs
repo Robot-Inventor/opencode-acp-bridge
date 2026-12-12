@@ -52,7 +52,7 @@ impl AgentService {
                 model_defaults,
                 kind: SessionKind::Root,
                 cursors: self.new_cursor_timeline(),
-                ..SessionEntry::new(cwd.clone())
+                ..SessionEntry::new(cwd)
             }),
         );
         tracing::info!(%session_id, modes = %modes.len(), current_mode = ?current, "ACP newSession -> opencode session");
@@ -129,7 +129,8 @@ impl AgentService {
                 Vec::new()
             }
         };
-        let agents = self.fetch_agents(&req.cwd.to_string_lossy()).await;
+        let cwd = req.cwd.to_string_lossy().into_owned();
+        let agents = self.fetch_agents(&cwd).await;
         let session_info = match self.backend.get_session(&req.session_id.0).await {
             Ok(info) => Some(info),
             Err(e) => {
@@ -137,29 +138,16 @@ impl AgentService {
                 None
             }
         };
-        let (current, current_model) = restored_selection(session_info.as_ref(), &records, &agents);
-        let (model_defaults, options) = self
-            .initial_config_options(
-                &req.cwd.to_string_lossy(),
-                &agents,
-                current.as_deref(),
-                current_model.clone(),
-            )
+        let (mut entry, modes, options) = self
+            .restored_session(cwd, &agents, session_info.as_ref(), &records)
             .await;
-        let modes = to_session_modes(&agents);
-        self.sessions.lock().expect("sessions lock").insert(
-            req.session_id.clone(),
-            Arc::new(SessionEntry {
-                mode: Mutex::new(current.clone()),
-                model: Mutex::new(current_model),
-                model_defaults,
-                kind: SessionKind::from_info(session_info.as_ref()),
-                cursors: self.new_cursor_timeline(),
-                ..SessionEntry::new(req.cwd.to_string_lossy().into_owned())
-            }),
-        );
+        entry.cursors = self.new_cursor_timeline();
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(req.session_id.clone(), Arc::new(entry));
         let response = acp::ResumeSessionResponse::new()
-            .modes(restored_modes(current.as_deref(), modes))
+            .modes(modes)
             .config_options(options);
         tracing::info!(session = %req.session_id, "ACP session/resume (no replay)");
         responder.respond(response)?;
@@ -189,14 +177,6 @@ impl AgentService {
         }
     }
 
-    /// Release 0.4.0 `session/close`: the client is done with the session.
-    /// Per the ACP contract, ongoing work is cancelled (the exact
-    /// `session/cancel` semantics: flag the turn loop + best-effort
-    /// interrupt) and the session's resources are freed. opencode has NO
-    /// close concept (OpenAPI probe: no close endpoint exists; sessions
-    /// live in the server store until deleted), so this is a bridge-local
-    /// cleanup: the tracked entry is dropped and the opencode session is
-    /// left intact. Unknown sessions are a no-op success (nothing to free).
     pub(super) async fn close_session(
         &self,
         req: acp::CloseSessionRequest,
@@ -218,17 +198,7 @@ impl AgentService {
         responder.respond(acp::CloseSessionResponse::new())
     }
 
-    /// Release 0.4.0 `session/fork`: fork an opencode session at its LATEST
-    /// boundary (`POST /api/session/{id}/fork`, body `{"before": null}` —
-    /// the ACP request has no boundary field, so the fork copies the full
-    /// transcript up to now). The fork response's `agent`/`model` are
-    /// authoritative for the new session's mode/config-option current values
-    /// (wire-verified: a forked session inherits the parent's agent and
-    /// model). The request `cwd` is bridge-side only — opencode forks
-    /// inherit the parent's location (no fork-into-directory support), so it
-    /// is used for the catalog fetch and the tracked entry, while the
-    /// response carries the server's real values. `additional_directories`
-    /// and `mcp_servers` are not modeled on the wire and are ignored.
+    /// The fork inherits its location on the server; the requested cwd scopes the local catalog.
     pub(super) async fn fork_session(
         self: &Arc<Self>,
         req: acp::ForkSessionRequest,
@@ -261,14 +231,8 @@ impl AgentService {
                         .respond_with_error(invalid("could not resolve session cursor"));
                 }
             };
-            let registered_root = {
-                let sessions = self.sessions.lock().expect("sessions lock");
-                sessions
-                    .get(&req.session_id)
-                    .map(|entry| entry.kind == SessionKind::Root)
-            };
-            let known_root = match registered_root {
-                Some(known_root) => known_root,
+            let known_root = match self.session_entry(&req.session_id) {
+                Some(entry) => entry.kind == SessionKind::Root,
                 None => match self.backend.get_session(&req.session_id.0).await {
                     Ok(info) => info.parentID.is_none(),
                     Err(error) if is_not_found(&error) => {
@@ -388,17 +352,17 @@ impl AgentService {
             None
         };
         let mut timeline = cursor_records.is_some().then(cursors::Timeline::default);
-        let records = match if let Some(records) = cursor_records {
-            Ok(records)
-        } else {
-            self.backend.messages(&req.session_id.0).await
-        } {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = %e, session = %req.session_id, "load: messages fetch failed");
-                return responder
-                    .respond_with_internal_error(format!("failed to load session messages: {e}"));
-            }
+        let records = match cursor_records {
+            Some(records) => records,
+            None => match self.backend.messages(&req.session_id.0).await {
+                Ok(records) => records,
+                Err(e) => {
+                    tracing::error!(error = %e, session = %req.session_id, "load: messages fetch failed");
+                    return responder.respond_with_internal_error(format!(
+                        "failed to load session messages: {e}"
+                    ));
+                }
+            },
         };
         let session_info = self.backend.get_session(&req.session_id.0).await
             .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed"))
@@ -426,44 +390,61 @@ impl AgentService {
         };
         self.stream_stored_history(&req.session_id, updates, &children, Some(cwd.as_ref()), &cx)?;
         let agents = self.fetch_agents(&cwd).await;
-        let (current, current_model) = restored_selection(session_info.as_ref(), &records, &agents);
-        let (model_defaults, options) = self
-            .initial_config_options(&cwd, &agents, current.as_deref(), current_model.clone())
+        let (mut entry, modes, options) = self
+            .restored_session(cwd.into_owned(), &agents, session_info.as_ref(), &records)
             .await;
-        let modes = to_session_modes(&agents);
         let child_histories = children
             .iter()
             .filter(|_| self.subagent_supported.load(Ordering::SeqCst));
-        let recovery_floors = std::iter::once((req.session_id.0.as_ref(), records.as_slice()))
+        entry.recovery_floors = std::iter::once((req.session_id.0.as_ref(), records.as_slice()))
             .chain(
                 child_histories.map(|child| (child.session_id.as_str(), child.records.as_slice())),
             )
             .filter_map(|(id, records)| Some((id.to_owned(), Arc::new(records.first()?.clone()))))
             .collect();
-        self.sessions.lock().expect("sessions lock").insert(
-            req.session_id.clone(),
-            Arc::new(SessionEntry {
-                recovery_floors,
-                mode: Mutex::new(current.clone()),
-                model: Mutex::new(current_model),
-                model_defaults,
-                subagents: Mutex::new(updates::SubagentTracker::with_replayed_links(
-                    child_metas
-                        .into_iter()
-                        .filter(|child| child.include_session_reference)
-                        .map(|child| (child.call_id, child.session_id)),
-                )),
-                kind: SessionKind::from_info(session_info.as_ref()),
-                cursors: timeline.map(Mutex::new),
-                ..SessionEntry::new(cwd.into_owned())
-            }),
-        );
+        entry.subagents = Mutex::new(updates::SubagentTracker::with_replayed_links(
+            child_metas
+                .into_iter()
+                .filter(|child| child.include_session_reference)
+                .map(|child| (child.call_id, child.session_id)),
+        ));
+        entry.cursors = timeline.map(Mutex::new);
+        self.sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(req.session_id.clone(), Arc::new(entry));
         let response = acp::LoadSessionResponse::new()
-            .modes(restored_modes(current.as_deref(), modes))
+            .modes(modes)
             .config_options(options);
         responder.respond(response)?;
         self.spawn_commands_push(&req.session_id, &cx, true);
         Ok(())
+    }
+
+    async fn restored_session(
+        &self,
+        cwd: String,
+        agents: &[dto::AgentInfo],
+        info: Option<&dto::SessionInfo>,
+        records: &[dto::MessageRecord],
+    ) -> (
+        SessionEntry,
+        Option<acp::SessionModeState>,
+        Option<Vec<acp::SessionConfigOption>>,
+    ) {
+        let (current, model) = restored_selection(info, records, agents);
+        let (model_defaults, options) = self
+            .initial_config_options(&cwd, agents, current.as_deref(), model.clone())
+            .await;
+        let modes = restored_modes(current.as_deref(), to_session_modes(agents));
+        let entry = SessionEntry {
+            mode: Mutex::new(current),
+            model: Mutex::new(model),
+            model_defaults,
+            kind: SessionKind::from_info(info),
+            ..SessionEntry::new(cwd)
+        };
+        (entry, modes, options)
     }
 
     async fn initial_config_options(
@@ -573,8 +554,6 @@ impl AgentService {
             ));
         }
         let open = self.session_open(&req.session_id);
-        // `insert` returns false when the id is already claimed — a single
-        // locked step that rejects a second concurrent read of the session.
         if open
             || !self
                 .reads
@@ -723,17 +702,17 @@ impl AgentService {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
         });
-        let by_id: HashMap<String, usize> = children
+        let by_id: HashMap<_, _> = children
             .iter()
             .enumerate()
-            .map(|(index, child)| (child.id.clone(), index))
+            .map(|(index, child)| (child.id.as_str(), index))
             .collect();
-        let mut pairs = Vec::new();
+        let mut calls_by_child = vec![Vec::new(); children.len()];
         let mut fresh_calls = Vec::new();
         for (call_id, continuation) in calls {
             match continuation {
-                Some(id) => match by_id.get(&id).copied() {
-                    Some(index) => pairs.push((call_id, index)),
+                Some(id) => match by_id.get(id.as_str()).copied() {
+                    Some(index) => calls_by_child[index].push(call_id),
                     None => tracing::warn!(
                         parent = %parent_id,
                         call = %call_id,
@@ -745,11 +724,13 @@ impl AgentService {
             }
         }
         let dropped = children.len().saturating_sub(fresh_calls.len());
-        let proven_drop = pairs.iter().any(|(_, index)| *index < dropped);
-        let first_fresh = if fresh_calls.len() == children.len() {
-            0
-        } else if proven_drop && fresh_calls.len() < children.len() {
-            dropped
+        let proven_drop = calls_by_child[..dropped]
+            .iter()
+            .any(|calls| !calls.is_empty());
+        if fresh_calls.len() == children.len() || proven_drop {
+            for (calls, call) in calls_by_child[dropped..].iter_mut().zip(fresh_calls) {
+                calls.push(call);
+            }
         } else {
             tracing::warn!(
                 parent = %parent_id,
@@ -757,16 +738,10 @@ impl AgentService {
                 children = children.len(),
                 "replay: ambiguous child pairing for non-continuation calls — no meta attached to them"
             );
-            children.len()
-        };
-        pairs.extend(fresh_calls.into_iter().zip(first_fresh..children.len()));
-        let mut calls_by_child: Vec<Vec<String>> = vec![Vec::new(); children.len()];
-        for (call_id, index) in pairs {
-            calls_by_child[index].push(call_id);
         }
         let mut discovered = Vec::new();
-        for (index, child) in children.into_iter().enumerate() {
-            if calls_by_child[index].is_empty() {
+        for (child, calls) in children.into_iter().zip(calls_by_child) {
+            if calls.is_empty() {
                 continue;
             }
             let records = match self.backend.messages(&child.id).await {
@@ -783,13 +758,12 @@ impl AgentService {
             let entries = updates::count_entry_records(&records);
             let title = child
                 .title
-                .clone()
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Subagent".to_string());
-            let metas = calls_by_child[index]
-                .iter()
+            let metas = calls
+                .into_iter()
                 .map(|call_id| replay::ReplayChildMeta {
-                    call_id: call_id.clone(),
+                    call_id,
                     session_id: child.id.clone(),
                     entries,
                     include_session_reference: self.subagent_supported.load(Ordering::SeqCst),

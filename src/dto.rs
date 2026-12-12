@@ -11,9 +11,7 @@ pub struct Location {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Envelope<T> {
     pub data: T,
-    #[serde(default)]
     pub location: Option<Location>,
-    #[serde(default)]
     pub cursor: Option<Cursor>,
 }
 
@@ -68,35 +66,28 @@ where
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionCreateRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRef>,
     pub location: Location,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
-    #[serde(default)]
     pub fork: Option<SessionFork>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub parentID: Option<String>,
-    #[serde(default)]
     pub location: Option<Location>,
-    #[serde(default)]
     pub agent: Option<String>,
-    #[serde(default)]
     pub model: Option<ModelRef>,
-    #[serde(default)]
     pub time: Option<Value>,
 }
 
@@ -120,12 +111,9 @@ pub struct ForkBoundaryChanged;
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
-    #[serde(default)]
     pub modelID: Option<String>,
     pub providerID: String,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub limit: Option<ModelLimit>,
     #[serde(default)]
     pub variants: Vec<ModelVariant>,
@@ -138,44 +126,31 @@ pub struct ModelVariant {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelLimit {
-    #[serde(default)]
     pub context: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PromptRequest {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<PromptFile>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<bool>,
 }
 
-/// A `POST /api/session/{id}/prompt` `files[]` entry — the official 2.0.21
-/// adapter's shape `{type: "file", url, filename, mime}`. `url` is the ACP
-/// block's URI verbatim (`file://` is resolved by the opencode server
-/// locally, `data:` URIs are passed through); `mime` falls back to
-/// `text/plain` for resource links (the server ignores it for `file://`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PromptFile {
     #[serde(rename = "type")]
     pub kind: &'static str,
-    /// REQUIRED wire key (server-validated, live-probed: 400 "Missing key
-    /// files[0][uri]" otherwise; `uri` accepted for file:// and data:
-    /// schemes, both HTTP 200).
     pub uri: String,
     pub filename: String,
-    /// The display name under the openapi `PromptInput.FileAttachment` key
-    /// (`name` — the schema key; `filename` is adapter parity and is ignored
-    /// by the server). The server echoes it into the inbox payload and the
-    /// persisted record; WITHOUT it the echo of an inline `data:` entry
-    /// carries no `name` at all (2.4.6 live-probed 2026-12-10).
+    /// The server echoes `name`, not `filename`, for inline attachments.
     pub name: String,
     pub mime: String,
 }
@@ -212,9 +187,7 @@ pub struct InboxPayload {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboxEnqueued {
     pub inboxID: String,
-    #[serde(default)]
     pub sessionID: Option<String>,
-    #[serde(default)]
     pub item: Option<InboxEventItem>,
 }
 
@@ -228,7 +201,6 @@ pub struct InboxDelivered {
 pub struct InboxEventItem {
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
-    #[serde(default)]
     pub payload: Option<InboxPayload>,
 }
 
@@ -236,7 +208,6 @@ pub struct InboxEventItem {
 pub struct FormOption {
     pub value: String,
     pub label: String,
-    #[serde(default)]
     pub description: Option<String>,
 }
 
@@ -259,21 +230,14 @@ pub enum FormField {
     External(FormExternalField),
 }
 
-/// Fields shared by every form-field variant (`key` stays required — a
-/// field without one must fail the decode, as before).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormFieldBase {
     pub key: String,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub required: Option<bool>,
-    #[serde(default)]
     pub hidden: Option<bool>,
-    #[serde(default)]
     pub when: Option<Vec<FormWhen>>,
 }
 
@@ -282,19 +246,12 @@ pub struct FormFieldBase {
 pub struct FormStringField {
     #[serde(flatten)]
     pub base: FormFieldBase,
-    #[serde(default)]
     pub format: Option<String>,
-    #[serde(default)]
     pub min_length: Option<u64>,
-    #[serde(default)]
     pub max_length: Option<u64>,
-    #[serde(default)]
     pub pattern: Option<String>,
-    #[serde(default)]
     pub default: Option<String>,
-    #[serde(default)]
     pub options: Option<Vec<FormOption>>,
-    #[serde(default)]
     pub custom: Option<bool>,
 }
 
@@ -303,11 +260,8 @@ pub struct FormStringField {
 pub struct FormNumberField {
     #[serde(flatten)]
     pub base: FormFieldBase,
-    #[serde(default)]
     pub minimum: Option<f64>,
-    #[serde(default)]
     pub maximum: Option<f64>,
-    #[serde(default)]
     pub default: Option<f64>,
 }
 
@@ -316,11 +270,8 @@ pub struct FormNumberField {
 pub struct FormIntegerField {
     #[serde(flatten)]
     pub base: FormFieldBase,
-    #[serde(default)]
     pub minimum: Option<i64>,
-    #[serde(default)]
     pub maximum: Option<i64>,
-    #[serde(default)]
     pub default: Option<i64>,
 }
 
@@ -329,7 +280,6 @@ pub struct FormIntegerField {
 pub struct FormBooleanField {
     #[serde(flatten)]
     pub base: FormFieldBase,
-    #[serde(default)]
     pub default: Option<bool>,
 }
 
@@ -339,13 +289,9 @@ pub struct FormMultiselectField {
     #[serde(flatten)]
     pub base: FormFieldBase,
     pub options: Vec<FormOption>,
-    #[serde(default)]
     pub min_items: Option<u64>,
-    #[serde(default)]
     pub max_items: Option<u64>,
-    #[serde(default)]
     pub custom: Option<bool>,
-    #[serde(default)]
     pub default: Option<Vec<String>>,
 }
 
@@ -367,7 +313,6 @@ pub struct FormInfo {
     pub id: String,
     pub sessionID: String,
     pub title: String,
-    #[serde(default)]
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
     pub fields: Vec<FormField>,
 }
@@ -400,7 +345,7 @@ pub enum PermissionReply {
 #[derive(Debug, Clone, Serialize)]
 pub struct PermissionReplyRequest {
     pub decision: PermissionReply,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
@@ -409,47 +354,24 @@ pub struct MessageRecord {
     #[serde(rename = "type")]
     pub kind: String,
     pub id: String,
-    /// User-message attachments (`files[]` — a.k.a. the @-mention / chip
-    /// entries). Same wire shape as `InboxPayload.files`: `{data(base64),
-    /// mime, source:{type,uri}, name?}` — `name` is optional on the wire and
-    /// absent for inline `data:` entries (2.4.6 live-probed 2026-12-10).
-    /// Only the LINK fields are decoded — `data` is deliberately
-    /// NOT declared so serde skips the base64 payload (the transient bytes
-    /// stay inside the JSON parse only, never in a decoded struct).
-    /// Release 0.7.2: replayed user records restore the attachments.
-    #[serde(default)]
+    /// Omit base64 data when restoring attachment links.
     pub files: Option<Vec<AttachmentFile>>,
-    #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
     pub agent: Option<String>,
-    #[serde(default)]
     pub model: Option<ModelRef>,
-    #[serde(default)]
     pub content: Option<Vec<Part>>,
-    #[serde(default)]
     pub finish: Option<String>,
-    #[serde(default)]
     pub time: Option<Value>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
     pub error: Option<StructuredError>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AttachmentFile {
-    /// Display name (the chip label, e.g. `notes.txt`). OPTIONAL on the wire
-    /// (openapi `Prompt.FileAttachment` requires only `data`/`mime`/`source`):
-    /// the 2.4.6 server omits it for inline `data:` entries (live-probed
-    /// 2026-12-10) — a required `name` made the whole `POST …/prompt` decode
-    /// fail AFTER the turn was already enqueued (`missing field \`name``),
-    /// surfacing an internal error although the model had received the image.
+    /// Inline attachments may have no name.
     pub name: Option<String>,
     pub mime: Option<String>,
     pub source: Option<AttachmentSource>,
@@ -463,30 +385,23 @@ pub struct AttachmentSource {
     pub uri: Option<String>,
 }
 
-/// NOTE: tagged-enum variant matching is case-sensitive — `rename_all` maps
-/// `Text`→`"text"` etc.; without it a mismatch falls SILENTLY into `Unknown`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
     Text {
         text: String,
-        #[serde(default)]
         time: Option<Value>,
     },
     Reasoning {
         text: String,
-        #[serde(default)]
         state: Option<Value>,
-        #[serde(default)]
         time: Option<Value>,
     },
     Tool {
         id: String,
         name: String,
-        #[serde(default)]
         executed: Option<bool>,
         state: Box<ToolState>,
-        #[serde(default)]
         time: Option<Value>,
     },
     #[serde(other)]
@@ -501,22 +416,17 @@ pub enum ToolState {
     },
     Running {
         input: Value,
-        #[serde(default)]
         metadata: Option<Value>,
     },
     Completed {
         input: Value,
-        #[serde(default)]
         content: Option<Vec<ToolContent>>,
-        #[serde(default)]
         metadata: Option<ToolMetadata>,
     },
     Error {
         input: Value,
         error: StructuredError,
-        #[serde(default)]
         content: Option<Vec<ToolContent>>,
-        #[serde(default)]
         metadata: Option<ToolMetadata>,
     },
 }
@@ -538,10 +448,7 @@ pub enum ToolContent {
     Text {
         text: String,
     },
-    /// A file reference in tool output — produced by the aft tool-call hoist
-    /// (aft v0.58.0) for image reads: `{type: "file", uri: "data:image/png;base64,…",
-    /// mime: "image/png"}`. The uri is a data-URI; the mime drives the ACP
-    /// image mapping (only `image/*` is mapped — the only verified scenario).
+    /// Image reads may return a data URI instead of text.
     File {
         uri: String,
         #[serde(rename = "mime", default)]
@@ -568,11 +475,6 @@ pub struct StructuredError {
     pub message: Option<String>,
 }
 
-/// `session.tool.success` / persisted completed-tool `state.metadata`.
-///
-/// VERIFIED (single-file `write`): `filediff` object + `diff` string + `title`.
-/// UNVERIFIED: multi-file tools (apply_patch) — may carry a different layout;
-/// if a live probe shows one, extend with a `filediffs: Vec<FileDiff>` field.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ToolMetadata {
@@ -588,31 +490,13 @@ pub struct ToolMetadata {
     pub shellID: Option<String>,
 }
 
-/// One entry of `metadata.files[]`. Two dialects exist on the wire:
-///
-/// - **aft hoist**: `filePath` (absolute) + `relativePath` + `type`
-///   (`add`/`update`/`delete`) — live-verified from real captures.
-/// - **core** (`FileDiff.Info`, `packages/schema/src/file-diff.ts`): `file`
-///   (location-relative, absolute only for external paths) + `status`
-///   (`added`/`deleted`/`modified`) — what core `edit`/`patch` publish as
-///   `metadata: { files: [fileDiff(...)] }` (core `write` publishes NO
-///   result metadata — its `fileDiff` exists only in the permission-preview
-///   metadata).
-///
-/// Both carry `patch` (an `Index:`-style section) + `additions`/`deletions`;
-/// `movePath` exists in the dev-clone source but was NOT observed on the wire.
-///
-/// Release 0.8.8: every field is optional. The previous required `filePath`
-/// (aft only) made a single core-dialect record abort the WHOLE message-list
-/// decode, so `session/load` failed with "missing field `filePath`".
+/// Core uses `file` and `status`; aft uses `filePath` and `type`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FileEntry {
     pub file_path: Option<String>,
     pub file: Option<String>,
     pub relative_path: Option<String>,
-    /// aft dialect kind: `"add"` is wire-verified; `"delete"` is modeled
-    /// from the core source, not wire-verified.
     #[serde(rename = "type")]
     pub r#type: Option<String>,
     pub status: Option<String>,
@@ -662,16 +546,12 @@ pub struct CacheUsage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EventEnvelope {
-    #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
     pub created: Option<u64>,
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
     pub location: Option<Location>,
     pub data: Value,
-    #[serde(default)]
     pub durable: Option<Value>,
 }
 
@@ -690,7 +570,6 @@ pub struct MessageRef {
 pub struct OrdinalRef {
     pub sessionID: String,
     pub assistantMessageID: String,
-    #[serde(default)]
     pub ordinal: Option<u32>,
 }
 
@@ -712,9 +591,7 @@ pub struct ExecutionFailed {
 pub struct StepStarted {
     #[serde(flatten)]
     pub session: SessionRef,
-    #[serde(default)]
     pub agent: Option<String>,
-    #[serde(default)]
     pub model: Option<ModelRef>,
     pub assistantMessageID: String,
 }
@@ -724,30 +601,16 @@ pub struct StepEnded {
     #[serde(flatten)]
     pub session: SessionRef,
     pub assistantMessageID: String,
-    #[serde(default)]
     pub finish: Option<String>,
-    #[serde(default)]
     pub rawFinish: Option<String>,
-    #[serde(default)]
     pub cost: Option<f64>,
-    #[serde(default)]
     pub tokens: Option<Usage>,
-    #[serde(default)]
     pub snapshot: Option<Value>,
-    /// Release 0.8.0: the snapshot diff against the step's start snapshot —
-    /// worktree-TOP-relative paths (`git diff --name-only --no-renames` of
-    /// the two trees). `[]` when startSnapshot == snapshot; absent when the
-    /// snapshot capture failed or the step was interrupted (no finish /
-    /// failure — server-side boundary). Decoded defensively: anything that
-    /// is not a string array reads as `None` (one warn) rather than failing
-    /// the whole event.
+    /// Worktree-relative paths; missing if the step was interrupted.
     #[serde(default, deserialize_with = "step_ended_files")]
     pub files: Option<Vec<String>>,
 }
 
-/// Defensive decoder for [`StepEnded::files`]: a future dialect change in
-/// the lane must never break the whole step decode — non-string-array
-/// shapes degrade to `None` (missing) with a single warn.
 fn step_ended_files<'de, D>(de: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -755,21 +618,15 @@ where
     let Some(value) = Option::<serde_json::Value>::deserialize(de)? else {
         return Ok(None);
     };
-    let serde_json::Value::Array(items) = value else {
+    if !value.is_array() {
         tracing::warn!("step.ended files: unexpected shape — treating the lane as absent");
         return Ok(None);
-    };
-    if items.iter().all(|item| item.is_string()) {
-        Ok(Some(
-            items
-                .into_iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-        ))
-    } else {
-        tracing::warn!("step.ended files: non-string entry — treating the lane as absent");
-        Ok(None)
     }
+    Ok(serde_json::from_value::<Vec<String>>(value)
+        .inspect_err(|_| {
+            tracing::warn!("step.ended files: non-string entry — treating the lane as absent")
+        })
+        .ok())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -790,7 +647,6 @@ pub struct TextEnded {
 pub struct ReasoningStarted {
     #[serde(flatten)]
     pub base: OrdinalRef,
-    #[serde(default)]
     pub state: Option<Value>,
 }
 
@@ -813,7 +669,6 @@ pub struct ToolCalled {
     #[serde(flatten)]
     pub base: ToolRef,
     pub input: Value,
-    #[serde(default)]
     pub executed: Option<bool>,
 }
 
@@ -821,25 +676,16 @@ pub struct ToolCalled {
 pub struct ToolSuccess {
     #[serde(flatten)]
     pub base: ToolRef,
-    #[serde(default)]
     pub content: Option<Vec<ToolContent>>,
-    #[serde(default)]
     pub metadata: Option<ToolMetadata>,
-    #[serde(default)]
     pub executed: Option<bool>,
 }
 
-/// Payload of `session.tool.progress` (wire-verified, native-subagent
-/// capture): the PARENT's subagent-spawner call carries `metadata:
-/// {"sessionID": "<child>", "status": "running"}` — the direct child
-/// linkage used to pair the parent's task tool call with its child session
-/// (the linkage is also echoed on the spawner's `tool.success` metadata as
-/// `status: "completed"`). All other tools carry `metadata: {}`.
+/// Spawner progress links the parent tool call to the child session.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolProgress {
     #[serde(flatten)]
     pub base: ToolRef,
-    #[serde(default)]
     pub metadata: Option<ToolProgressMeta>,
 }
 
@@ -856,66 +702,43 @@ pub struct ToolRefError {
     #[serde(flatten)]
     pub base: ToolRef,
     pub error: StructuredError,
-    #[serde(default)]
     pub content: Option<Vec<ToolContent>>,
-    #[serde(default)]
     pub metadata: Option<ToolMetadata>,
 }
 
-/// Payload of a `session.step.failed` event (2.0.21 event processors carry
-/// `{assistantMessageID, error, finish?}`). The official ACP adapter does not
-/// consume this — step failures surface via `session.execution.failed` — but
-/// the kind must decode so the bridge can log the step-level error taxonomy.
 #[derive(Debug, Clone, Deserialize)]
 pub struct StepFailed {
     #[serde(flatten)]
     pub session: SessionRef,
     pub assistantMessageID: String,
     pub error: StructuredError,
-    #[serde(default)]
     pub finish: Option<String>,
-    /// Release 0.8.6: per-step token usage (the official per-step record —
-    /// `usage.updated` carries CUMULATIVE totals). Optional on the wire;
-    /// serde-default tolerates its absence on 2.0.21.
-    #[serde(default)]
+    /// Per-step totals, unlike cumulative `usage.updated`.
     pub tokens: Option<Usage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RetryScheduled {
     pub sessionID: String,
-    #[serde(default)]
     pub attempt: Option<u32>,
-    #[serde(default)]
     pub nextRetryAt: Option<Value>,
-    #[serde(default)]
     pub error: Option<StructuredError>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionStarted {
     pub sessionID: String,
-    #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
     pub recent: Option<String>,
-    #[serde(default)]
     pub inputID: Option<String>,
 }
 
-/// Payload of a `session.compaction.ended` event. Wire shape per the
-/// 2.0.21/2.4.6 server schemas: `{sessionID, reason, model?, text, recent?,
-/// cost?, tokens?}` — `text` is the retained, user-displayable summary (empty
-/// for native provider compaction). Only `text` is decoded; the rest is
-/// tolerated and ignored.
+/// Native provider compaction may omit the summary.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionEnded {
     pub sessionID: String,
-    #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
     pub inputID: Option<String>,
-    #[serde(default)]
     pub text: Option<String>,
 }
 
@@ -929,11 +752,8 @@ pub struct CompactionDelta {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionFailed {
     pub sessionID: String,
-    #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
     pub inputID: Option<String>,
-    #[serde(default)]
     pub error: Option<StructuredError>,
 }
 
@@ -946,7 +766,6 @@ pub struct ModelOrProviderUpdated {}
 #[derive(Debug, Clone, Deserialize)]
 pub struct CatalogUpdated {
     pub kind: String,
-    #[serde(default)]
     pub location: Option<Location>,
 }
 
@@ -954,9 +773,7 @@ pub struct CatalogUpdated {
 pub struct UsageUpdated {
     #[serde(flatten)]
     pub session: SessionRef,
-    #[serde(default)]
     pub cost: Option<f64>,
-    #[serde(default)]
     pub tokens: Option<Usage>,
 }
 
@@ -979,7 +796,6 @@ pub struct SessionCreated {
 pub struct PermissionSource {
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub messageID: Option<String>,
     pub id: String,
 }
@@ -990,11 +806,8 @@ pub struct PermissionAsked {
     pub sessionID: String,
     pub action: String,
     pub resources: Vec<String>,
-    #[serde(default)]
     pub save: Option<Vec<String>>,
-    #[serde(default)]
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default)]
     pub source: Option<PermissionSource>,
 }
 
@@ -1002,25 +815,17 @@ pub struct PermissionAsked {
 pub struct PermissionReplied {
     pub sessionID: String,
     pub requestID: String,
-    #[serde(default)]
     pub reply: Option<String>,
 }
 
-/// One entry of the agent catalog (`GET /api/agent` → Agent.Info,
-/// wire-verified on 2.0.21): the ACP mode-list source. `mode` is
-/// `subagent | primary | all`; `hidden` marks internal agents
-/// (compaction/title/dreamer-*) that must not surface as modes.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentInfo {
     pub id: String,
     pub name: String,
-    #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
     pub hidden: bool,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub model: Option<ModelRef>,
 }
 
@@ -1068,9 +873,6 @@ pub enum SessionEvent {
     ToolProgress(ToolProgress),
     ToolSuccess(ToolSuccess),
     ToolFailed(ToolRefError),
-    /// `session.step.failed` — per-step error path (wire-verified to exist in
-    /// the 2.0.21 event processors; NOT consumed by the official ACP adapter,
-    /// which surfaces step errors via `session.execution.failed`).
     StepFailed(StepFailed),
     RetryScheduled(RetryScheduled),
     CompactionStarted(CompactionStarted),
@@ -1079,10 +881,7 @@ pub enum SessionEvent {
     CompactionFailed(CompactionFailed),
     ModelUpdated(ModelOrProviderUpdated),
     ProviderUpdated(ModelOrProviderUpdated),
-    /// `skill.updated` / `command.updated` — a command/skill catalog source
-    /// changed (official adapter reloads its catalog on both). The payload
-    /// is empty; the scoping directory rides on the event envelope, so the
-    /// frame decoder builds this variant directly (see `sse::decode_frame`).
+    /// Catalog events take their directory from the envelope.
     CatalogUpdated(CatalogUpdated),
     UsageUpdated(UsageUpdated),
     Renamed(SessionRenamed),
@@ -1107,16 +906,11 @@ pub struct JobInfo {
     pub id: String,
     pub sessionID: String,
     pub status: String,
-    #[serde(default)]
     pub childSessionID: Option<String>,
 }
 
-/// Parse a known kind's payload. A failure here means dialect drift in an
-/// event the bridge believes it understands — warn instead of dropping
-/// silently (Release 0.8.8: the silent path hid the core `metadata.files[]`
-/// shape drift that broke tool cards and session/load).
 fn parse<T: serde::de::DeserializeOwned>(kind: &str, x: &Value) -> Option<T> {
-    match serde_json::from_value(x.clone()) {
+    match T::deserialize(x) {
         Ok(v) => Some(v),
         Err(e) => {
             tracing::warn!(kind, error = %e, "known event payload failed to decode — dropping the event");
