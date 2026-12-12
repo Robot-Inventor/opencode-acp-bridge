@@ -749,11 +749,7 @@ fn error_value(err: &dto::StructuredError) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
-/// Outcome of a finished execution — the ACP stop signal.
-///
-/// ACP v1 has NO `stop` session-update variant: the end of a turn is delivered
-/// as the `session/prompt` RESPONSE (`PromptResponse{stop_reason}`). This
-/// helper therefore decides *what* to deliver for a turn-completion event.
+/// ACP v1 delivers the stop reason in the prompt response.
 #[derive(Debug)]
 pub enum TurnEnd {
     EndTurn,
@@ -881,8 +877,6 @@ pub(crate) fn terminal_output_update(
 
 #[derive(Debug, Clone)]
 pub struct TerminalAttach {
-    /// The display-only terminal entity id (`term_<call id>`, stable per
-    /// call — Zed does no uniqueness check).
     pub terminal_id: String,
     pub cwd: String,
 }
@@ -935,9 +929,6 @@ pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<T
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "bash" | "shell" => {
-            // Explicit workdir/cwd wins; relative joins the session cwd;
-            // absent → the session cwd itself (shellWorkdir semantics);
-            // empty cwd → nowhere to point (the official falsy skip).
             let workdir = str_field(input, "workdir").or_else(|| str_field(input, "cwd"));
             let resolved = match workdir {
                 Some(w) if Path::new(&w).is_absolute() => w,
@@ -967,12 +958,6 @@ pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<T
     }
 }
 
-/// The aft hoist File part → ACP content block.
-///
-/// Only `image/*` mimes are mapped — the only verified aft scenario (image
-/// reads). Non-image file parts are skipped. The uri must be a data-URI
-/// (`data:<mime>;base64,<payload>`); anything else is unverified wire and is
-/// skipped rather than guessed. `--no-aft` disables the whole mapping.
 fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCallContent> {
     if no_aft {
         return None;
@@ -1058,6 +1043,13 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn declaration(updates: &[SessionUpdate]) -> &acp::ToolCall {
+        let SessionUpdate::ToolCall(call) = &updates[0] else {
+            panic!("expected tool call declaration, got {:?}", updates[0])
+        };
+        call
+    }
+
     fn chunk_text(c: &ContentChunk) -> &str {
         match &c.content {
             ContentBlock::Text(t) => t.text.as_str(),
@@ -1065,26 +1057,23 @@ mod tests {
         }
     }
 
-    fn decode_fixture() -> Vec<dto::SessionEvent> {
-        let raw = include_str!("../../tests/fixtures/sse-tool-turn.sse");
-        let mut events = Vec::new();
-        for line in raw.lines() {
-            let line = line.trim();
-            if !line.starts_with("data: ") || line == "data: " {
-                continue;
-            }
-            let env: dto::EventEnvelope =
-                serde_json::from_str(&line[6..]).expect("envelope parses");
-            if let Some(ev) = dto::decode_event(&env.kind, &env.data) {
-                events.push(ev);
-            }
-        }
-        events
+    const TOOL_TURN: &str = include_str!("../../tests/fixtures/sse-tool-turn.sse");
+    const NATIVE_TURN: &str = include_str!("../../tests/fixtures/subagent-native.sse.jsonl");
+
+    fn decode_fixture(raw: &str) -> Vec<dto::SessionEvent> {
+        raw.lines()
+            .filter_map(|line| line.trim().strip_prefix("data: "))
+            .filter_map(|payload| {
+                let env: dto::EventEnvelope =
+                    serde_json::from_str(payload).expect("envelope parses");
+                dto::decode_event(&env.kind, &env.data)
+            })
+            .collect()
     }
 
     #[test]
     fn full_tool_turn_maps_to_acp_updates() {
-        let events = decode_fixture();
+        let events = decode_fixture(TOOL_TURN);
         let mut state = MappingState::new()
             .with_context_limit(Some(168_000))
             .with_cwd("/tmp/opencode/acp-fixture-project");
@@ -1098,10 +1087,10 @@ mod tests {
             other => panic!("first update should be the rename, got {other:?}"),
         }
 
-        let expected_title = dto_session_title();
+        let expected_title = "Current directory listing with ls -la";
         assert!(updates
             .iter()
-            .any(|u| matches!(u, SessionUpdate::SessionInfoUpdate(s) if s.title.value().map(|t| t.as_str()) == Some(expected_title.as_str()))));
+            .any(|u| matches!(u, SessionUpdate::SessionInfoUpdate(s) if s.title.value().map(|t| t.as_str()) == Some(expected_title))));
 
         let thought: Vec<&str> = updates
             .iter()
@@ -1110,7 +1099,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!thought.is_empty());
         assert_eq!(thought[0], "The");
         let thought_ids: Vec<String> = updates
             .iter()
@@ -1133,7 +1121,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tool.len(), 4, "started/ended/called/success = 4 updates");
         let statuses: Vec<Option<ToolCallStatus>> = tool.iter().map(|t| t.fields.status).collect();
         assert_eq!(
             statuses,
@@ -1204,11 +1191,6 @@ mod tests {
             .collect();
         assert_eq!(texts, vec!["done"]);
 
-        let usage_count = updates
-            .iter()
-            .filter(|u| matches!(u, SessionUpdate::UsageUpdate(_)))
-            .count();
-        assert_eq!(usage_count, 2);
         let usage_values: Vec<(u64, u64)> = updates
             .iter()
             .filter_map(|u| match u {
@@ -1222,18 +1204,7 @@ mod tests {
     #[test]
     fn core_v2_dialect_shapes_map_through_the_live_chain() {
         let raw = include_str!("../../tests/fixtures/core-v2-tool-turn.sse");
-        let mut events = Vec::new();
-        for line in raw.lines() {
-            let line = line.trim();
-            if !line.starts_with("data: ") || line == "data: " {
-                continue;
-            }
-            let env: dto::EventEnvelope =
-                serde_json::from_str(&line[6..]).expect("envelope parses");
-            if let Some(ev) = dto::decode_event(&env.kind, &env.data) {
-                events.push(ev);
-            }
-        }
+        let events = decode_fixture(raw);
         let mut state = MappingState::new().with_cwd("/home/dev/proj");
         let updates: Vec<SessionUpdate> = events
             .iter()
@@ -1435,7 +1406,7 @@ mod tests {
 
     #[test]
     fn execution_succeeded_maps_to_end_turn() {
-        let events = decode_fixture();
+        let events = decode_fixture(TOOL_TURN);
         let end = events
             .iter()
             .find_map(stop_update)
@@ -1596,27 +1567,14 @@ mod tests {
         }
     }
 
-    fn dto_session_title() -> String {
-        "Current directory listing with ls -la".to_string()
-    }
-
     use agent_client_protocol::v1::schema as acp;
 
-    fn tool_ref(session: &str, msg: &str, id: &str) -> dto::ToolRef {
-        dto::ToolRef {
-            sessionID: session.into(),
-            assistantMessageID: msg.into(),
-            id: id.into(),
-        }
-    }
+    use crate::dto::test_events::{tool_ref, tool_started};
 
     #[test]
     fn tool_failed_closes_the_call_and_maps_failed_status() {
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_x"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_x"), "bash");
         let _ = to_updates(&started, &mut state);
         let failed = dto::SessionEvent::ToolFailed(dto::ToolRefError {
             base: tool_ref("ses_x", "msg_x", "call_x"),
@@ -1668,14 +1626,9 @@ mod tests {
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_shell"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_shell"), "bash");
         let updates = to_updates(&started, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("declaration expected")
-        };
+        let c = declaration(&updates);
         let meta = c.meta.as_ref().expect("terminal_info meta");
         let info = meta.get("terminal_info").expect("terminal_info key");
         assert_eq!(
@@ -1692,23 +1645,15 @@ mod tests {
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_read"),
-            name: "read".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_read"), "read");
         let updates = to_updates(&started, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("declaration expected")
-        };
+        let c = declaration(&updates);
         assert!(c.meta.is_none(), "no terminal meta on non-shell calls");
         assert!(c.content.is_empty());
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_late"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_late"), "bash");
         let _ = to_updates(&started, &mut state);
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: tool_ref("ses_x", "msg_x", "call_late"),
@@ -1725,9 +1670,7 @@ mod tests {
             executed: None,
         });
         let updates = to_updates(&called, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("degenerate declaration expected")
-        };
+        let c = declaration(&updates);
         assert!(
             c.meta.is_none(),
             "a nameless degenerate introduction cannot mount a terminal"
@@ -1737,14 +1680,9 @@ mod tests {
     #[test]
     fn shell_declaration_stays_plain_without_the_flag() {
         let mut state = MappingState::new().with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_shell"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_shell"), "bash");
         let updates = to_updates(&started, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("declaration expected")
-        };
+        let c = declaration(&updates);
         assert!(c.meta.is_none(), "no terminal_info without the flag");
         assert!(
             c.content.is_empty(),
@@ -1757,10 +1695,7 @@ mod tests {
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_s"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_s"), "bash");
         let _ = to_updates(&started, &mut state);
         let input = serde_json::json!({"command": "ls -la", "cwd": "/tmp"});
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
@@ -1811,10 +1746,7 @@ mod tests {
         let mut state = MappingState::new()
             .with_shell_terminal(true)
             .with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_s"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_s"), "bash");
         let _ = to_updates(&started, &mut state);
         state.terminal_stream("call_s", "term_call_s".into());
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
@@ -1864,10 +1796,7 @@ mod tests {
         assert_eq!(exit.get("exit_code"), Some(&serde_json::json!(0)));
 
         let mut state = MappingState::new().with_cwd("/home/u/proj");
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_r"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_r"), "bash");
         let _ = to_updates(&started, &mut state);
         let stream = state.terminal_stream("call_r", "term_call_r".into());
         stream.streamed.store(true, Ordering::SeqCst);
@@ -1899,10 +1828,7 @@ mod tests {
     #[test]
     fn failed_update_maps_payload_diffs_and_metadata_raw_output() {
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_e"),
-            name: "edit".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_e"), "edit");
         let _ = to_updates(&started, &mut state);
         let failed = dto::SessionEvent::ToolFailed(dto::ToolRefError {
             base: tool_ref("ses_x", "msg_x", "call_e"),
@@ -1954,10 +1880,7 @@ mod tests {
     fn abandon_open_tools_fails_only_still_open_calls() {
         let mut state = MappingState::new();
         for id in ["call_a", "call_b", "call_c"] {
-            let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: tool_ref("ses_x", "msg_x", id),
-                name: "bash".into(),
-            });
+            let started = tool_started(tool_ref("ses_x", "msg_x", id), "bash");
             let _ = to_updates(&started, &mut state);
         }
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
@@ -2020,7 +1943,7 @@ mod tests {
 
     #[test]
     fn live_turn_introduces_every_call_before_its_first_update() {
-        let events = decode_fixture();
+        let events = decode_fixture(TOOL_TURN);
         let mut state = MappingState::new();
         let mut introduced: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut declarations = 0usize;
@@ -2076,9 +1999,7 @@ mod tests {
         });
         let updates = to_updates(&called, &mut state);
         assert_eq!(updates.len(), 2, "declaration + update");
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("first emission must be the initial tool_call")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.tool_call_id.0.as_ref(), "call_x");
         assert_eq!(c.status, acp::ToolCallStatus::InProgress);
         assert_eq!(c.raw_input, Some(serde_json::json!({ "command": "ls" })));
@@ -2103,9 +2024,7 @@ mod tests {
         });
         let updates = to_updates(&success, &mut state);
         assert_eq!(updates.len(), 2);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("success-first must declare the call")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.tool_call_id.0.as_ref(), "call_ok");
         assert_eq!(
             c.status,
@@ -2126,9 +2045,7 @@ mod tests {
         });
         let updates = to_updates(&failed, &mut state);
         assert_eq!(updates.len(), 2);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("failure-first must declare the call")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.status, acp::ToolCallStatus::Failed);
         let SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
             panic!("expected the tool_call update")
@@ -2156,14 +2073,9 @@ mod tests {
             ("read", acp::ToolKind::Read),
             ("weird_custom_tool", acp::ToolKind::Other),
         ] {
-            let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: tool_ref("ses_x", "msg_x", &format!("call_{name}")),
-                name: name.into(),
-            });
+            let started = tool_started(tool_ref("ses_x", "msg_x", &format!("call_{name}")), name);
             let updates = to_updates(&started, &mut state);
-            let SessionUpdate::ToolCall(c) = &updates[0] else {
-                panic!("expected the initial tool_call")
-            };
+            let c = declaration(&updates);
             assert_eq!(c.kind, kind, "kind for {name}");
         }
         assert_eq!(tool_kind("task"), acp::ToolKind::Think);
@@ -2173,10 +2085,7 @@ mod tests {
     #[test]
     fn spawner_name_check_is_case_insensitive() {
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_x", "msg_x", "call_tsk"),
-            name: "TASK".into(),
-        });
+        let started = tool_started(tool_ref("ses_x", "msg_x", "call_tsk"), "TASK");
         assert!(
             to_updates(&started, &mut state).is_empty(),
             "spawner input.started emits nothing"
@@ -2186,9 +2095,7 @@ mod tests {
             text: "{\"agent\":\"explorer\"}".into(),
         });
         let updates = to_updates(&ended, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("upper-case task must declare at input.ended")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.kind, acp::ToolKind::Think, "declared with Think");
     }
 
@@ -2196,10 +2103,7 @@ mod tests {
     fn called_update_derives_kind_and_locations() {
         fn called(name: &str, input: serde_json::Value) -> ToolCallUpdate {
             let mut state = MappingState::new().with_cwd("/home/u/proj");
-            let ev = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: tool_ref("ses_x", "msg_x", "call_x"),
-                name: name.into(),
-            });
+            let ev = tool_started(tool_ref("ses_x", "msg_x", "call_x"), name);
             let _ = to_updates(&ev, &mut state);
             let updates = to_updates(
                 &dto::SessionEvent::ToolCalled(dto::ToolCalled {
@@ -2370,35 +2274,19 @@ mod tests {
         assert_eq!(u.used, 10, "7+3 from the FAILED step");
     }
 
-    fn aft_successes(path: &str) -> Vec<dto::ToolSuccess> {
-        let raw = aft_fixture(path);
-        let mut out = Vec::new();
-        for line in raw.lines() {
-            let line = line.trim();
-            if !line.starts_with("data: ") || line == "data: " {
-                continue;
-            }
-            let env: dto::EventEnvelope =
-                serde_json::from_str(&line[6..]).expect("envelope parses");
-            if let Some(dto::SessionEvent::ToolSuccess(t)) = dto::decode_event(&env.kind, &env.data)
-            {
-                out.push(t);
-            }
-        }
-        out
-    }
-
-    fn aft_fixture(name: &str) -> &'static str {
-        match name {
-            "aft-tool-turn" => include_str!("../../tests/fixtures/aft-tool-turn.sse"),
-            "aft-image-read" => include_str!("../../tests/fixtures/aft-image-read.sse"),
-            other => panic!("unknown aft fixture {other}"),
-        }
+    fn aft_successes(raw: &str) -> Vec<dto::ToolSuccess> {
+        decode_fixture(raw)
+            .into_iter()
+            .filter_map(|event| match event {
+                dto::SessionEvent::ToolSuccess(tool) => Some(tool),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
     fn aft_image_content_maps_to_image_block_and_no_aft_drops_it() {
-        let successes = aft_successes("aft-image-read");
+        let successes = aft_successes(include_str!("../../tests/fixtures/aft-image-read.sse"));
         assert_eq!(successes.len(), 1);
 
         let mut state = MappingState::new();
@@ -2407,9 +2295,7 @@ mod tests {
             &mut state,
         );
         assert_eq!(updates.len(), 2);
-        let acp::SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("expected the initial tool_call declaration")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.tool_call_id.0.as_ref(), "call_45f029f2a7754b23a4c05df2");
         assert_eq!(c.status, acp::ToolCallStatus::Completed);
         let acp::SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
@@ -2457,7 +2343,7 @@ mod tests {
 
     #[test]
     fn aft_diff_primary_and_fallback_blocks() {
-        let successes = aft_successes("aft-tool-turn");
+        let successes = aft_successes(include_str!("../../tests/fixtures/aft-tool-turn.sse"));
         assert_eq!(successes.len(), 3);
 
         let mut state = MappingState::new();
@@ -2799,15 +2685,10 @@ mod tests {
         let mut state = MappingState::new();
         let mut track = child_track("ses_child_1", "Explore the repo");
 
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_child_1", "msg_c1", "call_c1"),
-            name: "grep".into(),
-        });
+        let started = tool_started(tool_ref("ses_child_1", "msg_c1", "call_c1"), "grep");
         let (updates, card) = to_child_updates(&started, &mut state, &mut track);
         assert_eq!(updates.len(), 2, "declaration + update");
-        let acp::SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("expected the initial tool_call declaration")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.tool_call_id.0.as_ref(), "call_c1");
         assert_eq!(c.title, "grep");
         assert_eq!(
@@ -2847,10 +2728,7 @@ mod tests {
         assert_eq!(t.text, "Explore the repo: grep **/*.rs");
         assert_eq!(track.entries, 1, "same call id counts once");
 
-        let started2 = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_child_1", "msg_c2", "call_c2"),
-            name: "read".into(),
-        });
+        let started2 = tool_started(tool_ref("ses_child_1", "msg_c2", "call_c2"), "read");
         let _ = to_child_updates(&started2, &mut state, &mut track);
         assert_eq!(track.entries, 2);
         assert_eq!(
@@ -2860,10 +2738,10 @@ mod tests {
         );
 
         for i in 0..8 {
-            let ev = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: tool_ref("ses_child_1", "msg_c2", &format!("call_more_{i}")),
-                name: "bash".into(),
-            });
+            let ev = tool_started(
+                tool_ref("ses_child_1", "msg_c2", &format!("call_more_{i}")),
+                "bash",
+            );
             let _ = to_child_updates(&ev, &mut state, &mut track);
         }
         assert_eq!(track.card_content().len(), MAX_CARD_LINES);
@@ -2975,16 +2853,10 @@ mod tests {
     #[test]
     fn tracker_pairs_created_child_with_oldest_spawner_call() {
         let mut tracker = SubagentTracker::default();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_task_1"), "subagent");
         let out = track_event(&mut tracker, &started, "ses_parent");
         assert!(out.announce.is_none() && out.complete.is_none());
-        let started2 = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_parent", "msg_p", "call_task_2"),
-            name: "task".into(),
-        });
+        let started2 = tool_started(tool_ref("ses_parent", "msg_p", "call_task_2"), "task");
         let _ = track_event(&mut tracker, &started2, "ses_parent");
 
         let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
@@ -3025,10 +2897,7 @@ mod tests {
     #[test]
     fn tracker_pairs_continuation_via_input_session_id() {
         let mut tracker = SubagentTracker::default();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_task_1"), "subagent");
         let _ = track_event(&mut tracker, &started, "ses_parent");
         let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
             sessionID: Some("ses_child".into()),
@@ -3141,10 +3010,7 @@ mod tests {
     #[test]
     fn tracker_retires_unpaired_calls_on_terminal() {
         let mut tracker = SubagentTracker::default();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_parent", "msg_p", "call_dead"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_dead"), "subagent");
         let _ = track_event(&mut tracker, &started, "ses_parent");
         let failed = dto::SessionEvent::ToolFailed(dto::ToolRefError {
             base: tool_ref("ses_parent", "msg_p", "call_dead"),
@@ -3173,26 +3039,9 @@ mod tests {
         assert!(tracker.call_child("call_dead").is_none());
     }
 
-    fn decode_native_fixture() -> Vec<dto::SessionEvent> {
-        let raw = include_str!("../../tests/fixtures/subagent-native.sse.jsonl");
-        let mut events = Vec::new();
-        for line in raw.lines() {
-            let line = line.trim();
-            if !line.starts_with("data: ") || line == "data: " {
-                continue;
-            }
-            let env: dto::EventEnvelope =
-                serde_json::from_str(&line[6..]).expect("envelope parses");
-            if let Some(ev) = dto::decode_event(&env.kind, &env.data) {
-                events.push(ev);
-            }
-        }
-        events
-    }
-
     #[test]
     fn native_fixture_drives_pairing_announce_and_completion() {
-        let events = decode_native_fixture();
+        let events = decode_fixture(NATIVE_TURN);
         let mut tracker = SubagentTracker::default();
         let parent = "ses_efe9caf88ffeMl8ZrxaWo8sgoR";
         let child = "ses_efe9c6aceffeAbuU5CkcIR1kH0";
@@ -3276,10 +3125,7 @@ mod tests {
     #[test]
     fn job_terminal_settles_a_card_held_by_a_dispatch_time_terminal() {
         let mut tracker = SubagentTracker::default();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_task_1"), "subagent");
         let _ = track_event(&mut tracker, &started, "ses_parent");
         let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
             sessionID: Some("ses_child".into()),
@@ -3324,10 +3170,7 @@ mod tests {
     #[test]
     fn progress_metadata_naming_the_parent_itself_never_pairs() {
         let mut tracker = SubagentTracker::default();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_parent", "msg_p", "call_shell"),
-            name: "bash".into(),
-        });
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_shell"), "bash");
         let _ = track_event(&mut tracker, &started, "ses_parent");
         let progress = dto::SessionEvent::ToolProgress(dto::ToolProgress {
             base: tool_ref("ses_parent", "msg_p", "call_shell"),
@@ -3349,7 +3192,7 @@ mod tests {
     #[test]
     fn native_fixture_spawner_cards_declare_description_title() {
         let mut state = MappingState::new();
-        let declares: Vec<(String, String)> = decode_native_fixture()
+        let declares: Vec<(String, String)> = decode_fixture(NATIVE_TURN)
             .iter()
             .flat_map(|ev| to_updates(ev, &mut state))
             .filter_map(|u| match u {
@@ -3377,10 +3220,7 @@ mod tests {
     #[test]
     fn spawner_declares_description_at_input_ended() {
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_p", "msg_p", "call_spawn"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_p", "msg_p", "call_spawn"), "subagent");
         assert_eq!(to_updates(&started, &mut state).len(), 0);
 
         let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
@@ -3390,9 +3230,7 @@ mod tests {
         });
         let updates = to_updates(&ended, &mut state);
         assert_eq!(updates.len(), 2, "declaration + raw_input update");
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("first emission must be the declaration")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.tool_call_id.0.as_ref(), "call_spawn");
         assert_eq!(c.status, acp::ToolCallStatus::Pending);
         assert_eq!(c.title, "Read and report README.md");
@@ -3417,37 +3255,27 @@ mod tests {
     fn spawner_task_alias_truncates_long_description_char_boundary_safe() {
         let mut state = MappingState::new();
         let long_desc = "x".repeat(100);
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_p", "msg_p", "call_task_1"),
-            name: "task".into(),
-        });
+        let started = tool_started(tool_ref("ses_p", "msg_p", "call_task_1"), "task");
         let _ = to_updates(&started, &mut state);
         let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
             base: tool_ref("ses_p", "msg_p", "call_task_1"),
             text: format!("{{\"description\":\"{long_desc}\"}}"),
         });
         let updates = to_updates(&ended, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("declaration expected")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.title.chars().count(), 81, "80 chars + the ellipsis");
         assert!(c.title.ends_with('…'));
 
         let mut state = MappingState::new();
         let chinese = "描述".repeat(60);
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_p", "msg_p", "call_task_2"),
-            name: "task".into(),
-        });
+        let started = tool_started(tool_ref("ses_p", "msg_p", "call_task_2"), "task");
         let _ = to_updates(&started, &mut state);
         let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
             base: tool_ref("ses_p", "msg_p", "call_task_2"),
             text: format!("{{\"description\":\"{chinese}\"}}"),
         });
         let updates = to_updates(&ended, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("declaration expected")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.title.chars().count(), 81, "80 chars + the ellipsis");
         assert!(c.title.is_char_boundary(c.title.len()), "no mid-char split");
     }
@@ -3472,19 +3300,14 @@ mod tests {
             ),
         ] {
             let mut state = MappingState::new();
-            let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: tool_ref("ses_p", "msg_p", "call_z"),
-                name: name.into(),
-            });
+            let started = tool_started(tool_ref("ses_p", "msg_p", "call_z"), name);
             let _ = to_updates(&started, &mut state);
             let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
                 base: tool_ref("ses_p", "msg_p", "call_z"),
                 text: text.to_string(),
             });
             let updates = to_updates(&ended, &mut state);
-            let SessionUpdate::ToolCall(c) = &updates[0] else {
-                panic!("declaration expected for {text}")
-            };
+            let c = declaration(&updates);
             assert_eq!(c.title, expected, "fallback for {text}");
         }
     }
@@ -3492,10 +3315,7 @@ mod tests {
     #[test]
     fn spawner_called_introduces_description_when_ended_missed() {
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_p", "msg_p", "call_spawn"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_p", "msg_p", "call_spawn"), "subagent");
         let _ = to_updates(&started, &mut state);
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: tool_ref("ses_p", "msg_p", "call_spawn"),
@@ -3503,9 +3323,7 @@ mod tests {
             executed: None,
         });
         let updates = to_updates(&called, &mut state);
-        let SessionUpdate::ToolCall(c) = &updates[0] else {
-            panic!("called-first must declare the spawner card")
-        };
+        let c = declaration(&updates);
         assert_eq!(c.title, "List the repo");
         assert_eq!(c.status, acp::ToolCallStatus::InProgress);
     }
@@ -3513,10 +3331,7 @@ mod tests {
     #[test]
     fn spawner_terminal_title_syncs_to_description_when_metadata_title_present() {
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_p", "msg_p", "call_spawn"),
-            name: "subagent".into(),
-        });
+        let started = tool_started(tool_ref("ses_p", "msg_p", "call_spawn"), "subagent");
         let _ = to_updates(&started, &mut state);
         let ended = dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
             base: tool_ref("ses_p", "msg_p", "call_spawn"),
@@ -3539,10 +3354,7 @@ mod tests {
         assert_eq!(u.fields.title.as_deref(), Some("Read the repo"));
 
         let mut state = MappingState::new();
-        let started = dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: tool_ref("ses_p", "msg_p", "call_edit"),
-            name: "edit".into(),
-        });
+        let started = tool_started(tool_ref("ses_p", "msg_p", "call_edit"), "edit");
         let _ = to_updates(&started, &mut state);
         let success = dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
             base: tool_ref("ses_p", "msg_p", "call_edit"),

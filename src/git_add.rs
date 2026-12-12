@@ -1,47 +1,9 @@
-//! Turn-scoped staging (`--zed-git-add`, Release 0.8.0) — the bridge-native
-//! port of the `opencode-git-add` plugin's v2 lane semantics.
-//!
-//! Mechanism: the opencode server's NATIVE snapshot diff — each
-//! `session.step.ended` carries `files`: a `git diff --name-only
-//! --no-renames` of the step's start/end trees, as worktree-TOP-relative
-//! paths (session-dir scope, untracked ≤2 MiB included, ignored files and
-//! paths outside the session dir excluded). The bridge collects those
-//! paths per ROOT session (a subagent's steps count as its ROOT session's
-//! agent changes), then at the next USER-initiated prompt on the ROOT
-//! session runs `git add -- <paths>` for exactly those paths and clears
-//! the set. Zed's unstaged-changes view then always shows only the CURRENT
-//! turn's changes, and unrelated working-tree edits (the user's own) are
-//! never touched. Turn with no diff → nothing staged — deliberately NOT
-//! `git add .`.
-//!
-//! Accepted premises (user-decided, documented in docs/opencode-api.md):
-//! - the snapshot has NO tool attribution — anything an agent turn changes
-//!   on disk within the session dir lands in `files` (bash included;
-//!   concurrent manual/other-session edits within the turn window too —
-//!   assumed: one session edits the same directory at a time);
-//! - interrupted steps carry no `files` (no finish/failure) — not chased;
-//! - ignored files / out-of-session-dir paths / non-git projects are not
-//!   covered by the server, hence not staged.
-//!
-//! Deviations/policies:
-//! - the pending set is keyed by ROOT SESSION and stores RAW
-//!   worktree-relative strings (no early resolution — the bridge and the
-//!   server may run on different machines; the snapshot paths are
-//!   SERVER-side);
-//! - paths resolve at STAGING time via `git -C <cwd> rev-parse
-//!   --show-toplevel` (the LOCAL worktree top), then the existing topology
-//!   guards apply (containment inside cwd, local existence, cwd inside a
-//!   git work tree) — any failed guard retains the whole set, never stages
-//!   partially;
-//! - `git add` failures retry `STAGING_ATTEMPTS` times (`STAGING_RETRY_DELAY`
-//!   apart) and retain the set on final failure (staged at the next prompt).
+//! Stage the previous turn's snapshot paths on the next root prompt.
+//! Resolve server paths against the local worktree only at staging time.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Retry budget for a failing `git add` (git failures — most commonly a
-/// concurrent process holding `.git/index.lock`, which exits 128 — must
-/// never kill the user's message; matches the plugin's budget).
 pub const STAGING_ATTEMPTS: usize = 3;
 pub const STAGING_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -176,10 +138,10 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn scaffold(repo: bool) -> (tempdir_guard::TempDir, PathBuf) {
+    pub(crate) fn scaffold(repo: bool) -> (tempdir_guard::TempDir, PathBuf) {
         let dir = tempdir_guard::TempDir::new("zed-git-add-test");
         if repo {
             let out = std::process::Command::new("git")
@@ -223,7 +185,7 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "hello").unwrap();
         let mut state = GitAddState::default();
         state.add("sub/a.txt");
-        let outcome = stage_paths(&sub, &state.pending().clone()).await;
+        let outcome = stage_paths(&sub, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["sub/a.txt"]);
     }
@@ -235,7 +197,7 @@ mod tests {
         std::fs::write(repo.join("unrelated.txt"), "user manual edit").unwrap();
         let mut state = GitAddState::default();
         state.add("notes.txt");
-        let outcome = stage_paths(&repo, &state.pending().clone()).await;
+        let outcome = stage_paths(&repo, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["notes.txt"]);
     }
@@ -245,13 +207,13 @@ mod tests {
         let (_guard_dir, nonrepo) = scaffold(false);
         let mut state = GitAddState::default();
         state.add("no-such.txt");
-        let outcome = stage_paths(&nonrepo, &state.pending().clone()).await;
+        let outcome = stage_paths(&nonrepo, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
 
         let (_guard_repo, repo) = scaffold(true);
         let mut state2 = GitAddState::default();
         state2.add("never-created.txt");
-        let outcome = stage_paths(&repo, &state2.pending().clone()).await;
+        let outcome = stage_paths(&repo, state2.pending()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
 
         let (_guard_repo2, repo2) = scaffold(true);
@@ -260,7 +222,7 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let mut state3 = GitAddState::default();
         state3.add("sibling.txt");
-        let outcome = stage_paths(&sub, &state3.pending().clone()).await;
+        let outcome = stage_paths(&sub, state3.pending()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
     }
 
@@ -272,18 +234,18 @@ mod tests {
         state.add("a.txt");
         std::fs::write(repo.join(".git/index.lock"), "held by another process").unwrap();
         let started = std::time::Instant::now();
-        let outcome = stage_paths(&repo, &state.pending().clone()).await;
+        let outcome = stage_paths(&repo, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::Failed);
         assert!(
             started.elapsed() >= STAGING_RETRY_DELAY * (STAGING_ATTEMPTS as u32 - 1),
             "retried with the configured delay"
         );
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
-        let outcome = stage_paths(&repo, &state.pending().clone()).await;
+        let outcome = stage_paths(&repo, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
     }
 
-    fn staged_files(repo: &Path) -> Vec<String> {
+    pub(crate) fn staged_files(repo: &Path) -> Vec<String> {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(repo)

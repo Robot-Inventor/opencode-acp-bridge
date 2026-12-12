@@ -30,6 +30,59 @@ const PROMPT_TEXT: &str =
 const MODEL_ID: &str = "GLM-5.3-astra";
 const MODEL_PROVIDER: &str = "astra";
 
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
+}
+
+async fn scratch_client() -> OpencodeClient {
+    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
+    client.config().await.unwrap_or_else(|e| {
+        panic!(
+            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
+        )
+    });
+    client
+}
+
+type Updates = Arc<Mutex<Vec<SessionNotification>>>;
+type TestClient<H> = agent_client_protocol::v1::Builder<Client, H>;
+
+fn recording_client(
+    name: &'static str,
+    updates: Updates,
+) -> TestClient<impl agent_client_protocol::HandleDispatchFrom<Agent>> {
+    Client.v1().name(name).on_receive_notification(
+        async move |notif: SessionNotification, _cx| {
+            updates.lock().expect("updates lock").push(notif);
+            Ok(())
+        },
+        on_receive_notification!(),
+    )
+}
+
+fn permission_client(
+    name: &'static str,
+    updates: Updates,
+) -> TestClient<impl agent_client_protocol::HandleDispatchFrom<Agent>> {
+    recording_client(name, updates).on_receive_request(
+        async move |_req: acp::RequestPermissionRequest,
+                    responder: Responder<acp::RequestPermissionResponse>,
+                    _cx: ConnectionTo<Agent>| {
+            responder.respond(acp::RequestPermissionResponse::new(
+                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+                    "once",
+                )),
+            ))
+        },
+        on_receive_request!(),
+    )
+}
+
 fn service(client: &OpencodeClient) -> Arc<AgentService> {
     Arc::new(AgentService::new(Arc::new(HttpBackend::new(
         client.clone(),
@@ -66,7 +119,11 @@ async fn set_test_model(client: &OpencodeClient, sid: &acp::SessionId) {
 }
 
 fn it_enabled() -> bool {
-    std::env::var("BRIDGE_IT").as_deref() == Ok("1")
+    let enabled = std::env::var("BRIDGE_IT").as_deref() == Ok("1");
+    if !enabled {
+        eprintln!("skipped: BRIDGE_IT=1 not set");
+    }
+    enabled
 }
 
 fn artifact_content(dir: &str) -> String {
@@ -90,78 +147,61 @@ fn remove_artifacts(dir: &str) {
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
 async fn lane_c_duplex_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
     std::fs::create_dir_all(SESSION_DIR).expect("mkdir it-laneC");
     remove_artifacts(SESSION_DIR);
 
-    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client.config().await.unwrap_or_else(|e| {
-        panic!(
-            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
-        )
-    });
+    let client = scratch_client().await;
 
     let (client_side, agent_task) = spawn_agent(service(&client));
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
 
-    let outcome: Result<usize, AcpError> = Client
-        .v1()
-        .name("bridge-it-lane-c")
-        .on_receive_notification(
-            {
+    let outcome: Result<usize, AcpError> =
+        recording_client("bridge-it-lane-c", all_updates.clone())
+            .connect_with(client_side, {
+                let client = client.clone();
                 let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
+                async move |cx| {
+                    let init = request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                    assert!(init.agent_capabilities.load_session);
+
+                    let ns = request(&cx, NewSessionRequest::new(SESSION_DIR)).await?;
+                    let sid = ns.session_id.clone();
+                    assert!(
+                        sid.0.starts_with("ses_"),
+                        "opencode session id passthrough, got {}",
+                        sid.0
+                    );
+
+                    set_test_model(&client, &sid).await;
+
+                    let prompt = cx.send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new(PROMPT_TEXT))],
+                    ));
+                    let resp = tokio::time::timeout(Duration::from_secs(120), prompt.block_task())
+                        .await
+                        .expect("live turn did not finish within 120s")?;
+                    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+
+                    let replayed_before = all_updates.lock().expect("updates lock").len();
+                    let load =
+                        request(&cx, LoadSessionRequest::new(sid.0.clone(), SESSION_DIR)).await?;
+                    let modes = load.modes.expect("modes present since wave 6b");
+                    assert!(!modes.available_modes.is_empty());
+
+                    client
+                        .delete_session(sid.0.as_ref())
+                        .await
+                        .expect("delete_session cleanup");
+
+                    Ok(replayed_before)
                 }
-            },
-            on_receive_notification!(),
-        )
-        .connect_with(client_side, {
-            let client = client.clone();
-            let all_updates = Arc::clone(&all_updates);
-            async move |cx| {
-                let init = request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
-                assert!(init.agent_capabilities.load_session);
-
-                let ns = request(&cx, NewSessionRequest::new(SESSION_DIR)).await?;
-                let sid = ns.session_id.clone();
-                assert!(
-                    sid.0.starts_with("ses_"),
-                    "opencode session id passthrough, got {}",
-                    sid.0
-                );
-
-                set_test_model(&client, &sid).await;
-
-                let prompt = cx.send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new(PROMPT_TEXT))],
-                ));
-                let resp = tokio::time::timeout(Duration::from_secs(120), prompt.block_task())
-                    .await
-                    .expect("live turn did not finish within 120s")?;
-                assert_eq!(resp.stop_reason, StopReason::EndTurn);
-
-                let replayed_before = all_updates.lock().expect("updates lock").len();
-                let load =
-                    request(&cx, LoadSessionRequest::new(sid.0.clone(), SESSION_DIR)).await?;
-                let modes = load.modes.expect("modes present since wave 6b");
-                assert!(!modes.available_modes.is_empty());
-
-                client
-                    .delete_session(sid.0.as_ref())
-                    .await
-                    .expect("delete_session cleanup");
-
-                Ok(replayed_before)
-            }
-        })
-        .await;
+            })
+            .await;
 
     agent_task.abort();
     let replayed_before = outcome.expect("lane C client run ok");
@@ -235,36 +275,18 @@ async fn lane_c_duplex_e2e() {
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
 async fn wave6a_session_management_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
     std::fs::create_dir_all(SESSION_DIR).expect("mkdir it-laneC");
 
-    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client.config().await.unwrap_or_else(|e| {
-        panic!(
-            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
-        )
-    });
+    let client = scratch_client().await;
 
     let (client_side, agent_task) = spawn_agent(service(&client));
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
 
-    let outcome: Result<(), AcpError> = Client
-        .v1()
-        .name("bridge-it-wave6a")
-        .on_receive_notification(
-            {
-                let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
-                }
-            },
-            on_receive_notification!(),
-        )
+    let outcome: Result<(), AcpError> = recording_client("bridge-it-wave6a", all_updates.clone())
         .connect_with(client_side, {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
@@ -402,35 +424,18 @@ async fn wave6a_session_management_e2e() {
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
 async fn wave6b_modes_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
     std::fs::create_dir_all(SESSION_DIR).expect("mkdir it-laneC");
 
-    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client.config().await.unwrap_or_else(|e| {
-        panic!(
-            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
-        )
-    });
+    let client = scratch_client().await;
 
     let (client_side, agent_task) = spawn_agent(service(&client));
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
 
-    let outcome: Result<(), AcpError> = Client.v1()
-        .name("bridge-it-wave6b")
-        .on_receive_notification(
-            {
-                let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
-                }
-            },
-            on_receive_notification!(),
-        )
+    let outcome: Result<(), AcpError> = recording_client("bridge-it-wave6b", all_updates.clone())
         .connect_with(client_side, {
             let client = client.clone();
             let all_updates = Arc::clone(&all_updates);
@@ -530,7 +535,6 @@ async fn wave6b_modes_e2e() {
 #[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
 async fn binary_stdio_smoke() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
@@ -589,33 +593,20 @@ const PERM_PROMPT: &str = "Use the bash tool now to run: echo perm-e2e-ok";
 #[ignore = "requires BRIDGE_IT=1, the scratch server, and the fixture project's ask rule"]
 async fn wave3_permission_loop_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
+    init_tracing();
 
-    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client.config().await.unwrap_or_else(|e| {
-        panic!(
-            "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
-        )
-    });
+    let client = scratch_client().await;
 
     let (client_side, agent_task) = spawn_agent(service(&client));
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
     let seen_asks = Arc::new(Mutex::new(Vec::new()));
     let sid_seen = Arc::new(Mutex::new(String::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .v1()
-        .name("bridge-it-wave3")
+    let outcome: Result<(), AcpError> = recording_client("bridge-it-wave3", all_updates.clone())
         .on_receive_request(
             {
                 let seen_asks = Arc::clone(&seen_asks);
@@ -631,16 +622,6 @@ async fn wave3_permission_loop_e2e() {
                 }
             },
             on_receive_request!(),
-        )
-        .on_receive_notification(
-            {
-                let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
-                }
-            },
-            on_receive_notification!(),
         )
         .connect_with(client_side, {
             let client = client.clone();
@@ -753,16 +734,10 @@ const SUBAGENT_PROMPT: &str = "Use the subagent tool with agent \"explorer\" and
 #[ignore = "requires BRIDGE_IT=1, the scratch server, and the subagent tool (OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS)"]
 async fn wave4_child_projection_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
+    init_tracing();
 
     std::fs::write(
         format!("{FIXTURE_DIR}/notes-a.md"),
@@ -775,43 +750,14 @@ async fn wave4_child_projection_e2e() {
     )
     .expect("write notes-b.md");
 
-    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client
-        .config()
-        .await
-        .unwrap_or_else(|e| panic!("scratch server {SCRATCH} unreachable: {e}"));
+    let client = scratch_client().await;
 
     let (client_side, agent_task) = spawn_agent(service(&client));
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
     let sid_seen = Arc::new(Mutex::new(String::new()));
 
-    let outcome: Result<(), AcpError> = Client
-        .v1()
-        .name("bridge-it-wave4")
-        .on_receive_request(
-            async move |req: acp::RequestPermissionRequest,
-                        responder: Responder<acp::RequestPermissionResponse>,
-                        _cx: ConnectionTo<Agent>| {
-                let _ = req;
-                responder.respond(acp::RequestPermissionResponse::new(
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        "once",
-                    )),
-                ))
-            },
-            on_receive_request!(),
-        )
-        .on_receive_notification(
-            {
-                let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
-                }
-            },
-            on_receive_notification!(),
-        )
+    let outcome: Result<(), AcpError> = permission_client("bridge-it-wave4", all_updates.clone())
         .connect_with(client_side, {
             let client = client.clone();
             let sid_seen = Arc::clone(&sid_seen);
@@ -1005,7 +951,7 @@ async fn run_image_read_turn(
 ) -> (Vec<SessionNotification>, TurnOutcome) {
     let (client_side, agent_task) = spawn_agent(svc);
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
     let outcome_seen: Arc<Mutex<Option<TurnOutcome>>> = Arc::new(Mutex::new(None));
 
     let prompt_text = format!(
@@ -1013,32 +959,7 @@ async fn run_image_read_turn(
          Then reply DONE with a one-sentence description of the image."
     );
 
-    let outcome: Result<(), AcpError> = Client
-        .v1()
-        .name("bridge-it-wave5")
-        .on_receive_request(
-            async move |req: acp::RequestPermissionRequest,
-                        responder: Responder<acp::RequestPermissionResponse>,
-                        _cx: ConnectionTo<Agent>| {
-                let _ = req;
-                responder.respond(acp::RequestPermissionResponse::new(
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        "once",
-                    )),
-                ))
-            },
-            on_receive_request!(),
-        )
-        .on_receive_notification(
-            {
-                let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
-                }
-            },
-            on_receive_notification!(),
-        )
+    let outcome: Result<(), AcpError> = permission_client("bridge-it-wave5", all_updates.clone())
         .connect_with(client_side, {
             let client = client.clone();
             let prompt_text = prompt_text.clone();
@@ -1091,7 +1012,6 @@ async fn run_image_read_turn(
 #[ignore = "requires BRIDGE_IT=1 plus AFT_SERVER_URL/AFT_SERVER_PASSWORD/AFT_SERVER_DIR (aft-active opencode)"]
 async fn wave5_aft_image_passthrough_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
     let Some((url, password, dir)) = aft_server_env() else {
@@ -1099,12 +1019,7 @@ async fn wave5_aft_image_passthrough_e2e() {
         return;
     };
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
+    init_tracing();
 
     let png_dir = format!("{dir}/.aft-e2e");
     std::fs::create_dir_all(&png_dir).expect("create .aft-e2e");
@@ -1213,53 +1128,18 @@ async fn wave5_aft_image_passthrough_e2e() {
 #[ignore = "requires BRIDGE_IT=1 (scratch opencode)"]
 async fn wave5_5_apply_patch_files_diff_e2e() {
     if !it_enabled() {
-        eprintln!("skipped: BRIDGE_IT=1 not set");
         return;
     }
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
+    init_tracing();
 
-    let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client
-        .config()
-        .await
-        .unwrap_or_else(|e| panic!("scratch {SCRATCH} unreachable: {e}"));
+    let client = scratch_client().await;
 
     let (client_side, agent_task) = spawn_agent(service(&client));
 
-    let all_updates = Arc::new(Mutex::new(Vec::<SessionNotification>::new()));
+    let all_updates = Updates::default();
 
-    let outcome: Result<(), AcpError> = Client
-        .v1()
-        .name("bridge-it-wave5_5")
-        .on_receive_request(
-            async move |req: acp::RequestPermissionRequest,
-                        responder: Responder<acp::RequestPermissionResponse>,
-                        _cx: ConnectionTo<Agent>| {
-                let _ = req;
-                responder.respond(acp::RequestPermissionResponse::new(
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        "once",
-                    )),
-                ))
-            },
-            on_receive_request!(),
-        )
-        .on_receive_notification(
-            {
-                let all_updates = Arc::clone(&all_updates);
-                async move |notif: SessionNotification, _cx| {
-                    all_updates.lock().expect("updates lock").push(notif);
-                    Ok(())
-                }
-            },
-            on_receive_notification!(),
-        )
+    let outcome: Result<(), AcpError> = permission_client("bridge-it-wave5_5", all_updates.clone())
         .connect_with(client_side, {
             let client = client.clone();
             async move |cx| {

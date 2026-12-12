@@ -1055,6 +1055,7 @@ dependencies = [
  "anyhow",
  "eventsource-stream",
  "futures-util",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

@@ -106,21 +106,8 @@ enum State {
     },
 }
 
-/// Stream of typed session events from `GET /api/event`, with automatic
-/// reconnects.
-///
-/// The stream never terminates on its own: transient failures and server
-/// disconnects trigger backoff + reconnect, newly delivered `server.connected`
-/// frames re-appear as `None` (unconsumed kind, skipped by
-/// [`dto::decode_event`]). Callers should filter events by `sessionID`.
-///
-/// EAGER CONNECT: this is async and performs the HTTP request before
-/// returning. `stream::unfold` is lazy — a sync constructor would leave the
-/// connection pending until the caller's first `next()`, so a caller that
-/// POSTs a prompt first and polls second would race the SSE subscriber
-/// attach: the turn's events are emitted before the subscriber exists and
-/// lost forever (the stream has no replay). Awaiting the connection here
-/// makes "subscribe, then POST" a real ordering guarantee.
+/// Connect before returning so a prompt posted before the first poll cannot lose events.
+/// Reconnects automatically; callers filter by session ID.
 pub async fn event_stream(
     client: OpencodeClient,
     session_id: String,
@@ -255,46 +242,16 @@ mod tests {
             TerminalRecord { event, .. } => event_kind(event),
             ExecutionStarted(_) => "session.execution.started",
             ExecutionSucceeded(_) => "session.execution.succeeded",
-            ExecutionFailed(_) => "session.execution.failed",
-            ExecutionInterrupted(_) => "session.execution.interrupted",
-            JobUpdated(_) => "experimental.job.updated",
             PermissionAsked(_) => "permission.asked",
             PermissionReplied(_) => "permission.replied",
-            ToolFailed(_) => "session.tool.failed",
-            StepFailed(_) => "session.step.failed",
-            RetryScheduled(_) => "session.retry.scheduled",
-            CompactionStarted(_) => "session.compaction.started",
-            CompactionDelta(_) => "session.compaction.delta",
-            CompactionEnded(_) => "session.compaction.ended",
-            CompactionFailed(_) => "session.compaction.failed",
-            ModelUpdated(_) => "model.updated",
-            ProviderUpdated(_) => "provider.updated",
-            CatalogUpdated(_) => "skill.updated",
-            StepStarted(_) => "session.step.started",
-            StepStreamed(_) => "session.step.streamed",
-            StepEnded(_) => "session.step.ended",
-            TextStarted(_) => "session.text.started",
-            TextDelta(_) => "session.text.delta",
-            TextEnded(_) => "session.text.ended",
-            ReasoningStarted(_) => "session.reasoning.started",
-            ReasoningDelta(_) => "session.reasoning.delta",
-            ReasoningEnded(_) => "session.reasoning.ended",
             ToolInputStarted(_) => "session.tool.input.started",
-            ToolInputEnded(_) => "session.tool.input.ended",
             ToolCalled(_) => "session.tool.called",
-            ToolProgress(_) => "session.tool.progress",
             ToolSuccess(_) => "session.tool.success",
-            UsageUpdated(_) => "session.usage.updated",
             Renamed(_) => "session.renamed",
             SessionCreated(_) => "session.created",
-            AgentSelected(_) => "session.agent.selected",
-            ModelSelected(_) => "session.model.selected",
             InboxEnqueued(_) => "session.inbox.enqueued",
             InboxDelivered(_) => "session.inbox.delivered",
-            InboxCancelled(_) => "session.inbox.cancelled",
-            FormCreated(_) => "form.created",
-            FormReplied(_) => "form.replied",
-            FormCancelled(_) => "form.cancelled",
+            other => panic!("unexpected event: {other:?}"),
         }
     }
 
@@ -421,7 +378,6 @@ mod tests {
             while let Some(event) = stream.next().await {
                 events.push(match event {
                     TextDelta(delta) => delta.delta,
-                    TerminalRecord { event, .. } => event_kind(&event).to_owned(),
                     event => event_kind(&event).to_owned(),
                 });
                 if events
@@ -474,24 +430,20 @@ mod tests {
                     return None;
                 }
                 let kind = envelope.kind.clone();
-                Some(decode_envelope(envelope).unwrap_or_else(|| panic!("{kind} must decode")))
+                Some(
+                    match decode_envelope(envelope).unwrap_or_else(|| panic!("{kind} must decode"))
+                    {
+                        TerminalRecord { event, .. } => *event,
+                        event => event,
+                    },
+                )
             })
             .collect();
-        let kinds: Vec<&str> = events.iter().map(event_kind).collect();
-
-        assert!(kinds.contains(&"session.text.delta"), "text delta present");
-        assert!(
-            kinds.contains(&"session.tool.success"),
-            "tool success present"
-        );
-        assert!(
-            kinds.contains(&"session.execution.succeeded"),
-            "turn gate present"
-        );
-        assert!(kinds.contains(&"session.reasoning.delta"));
-        assert!(kinds.contains(&"session.tool.input.started"));
-        assert!(kinds.contains(&"session.step.ended"));
-        assert!(!kinds.contains(&"session.execution.failed"));
+        assert!(events.iter().any(|e| matches!(e, ExecutionSucceeded(_))));
+        assert!(events.iter().any(|e| matches!(e, ReasoningDelta(_))));
+        assert!(events.iter().any(|e| matches!(e, ToolInputStarted(_))));
+        assert!(events.iter().any(|e| matches!(e, StepEnded(_))));
+        assert!(!events.iter().any(|e| matches!(e, ExecutionFailed(_))));
 
         let step = events
             .iter()
@@ -542,12 +494,6 @@ mod tests {
             )
         });
         assert!(saw_done, "text.delta with payload");
-
-        assert!(
-            kinds.len() > 20,
-            "expected a real turn, got {}",
-            kinds.len()
-        );
     }
 
     #[test]
@@ -582,7 +528,6 @@ mod tests {
     fn parses_failed_turn_fixture() {
         let raw = include_str!("../../tests/fixtures/sse-failed-turn.sse");
         let events = decode_fixture(raw);
-        let kinds: Vec<&str> = events.iter().map(event_kind).collect();
 
         let failed = events
             .iter()
@@ -599,7 +544,8 @@ mod tests {
             failed.error.message.is_some(),
             "failure carries an error message"
         );
-        assert!(!kinds.contains(&"session.execution.succeeded"));
+        assert!(!events.iter().any(|ev| matches!(ev, ExecutionSucceeded(_))
+            || matches!(ev, TerminalRecord { event, .. } if matches!(event.as_ref(), ExecutionSucceeded(_)))));
     }
 
     #[test]

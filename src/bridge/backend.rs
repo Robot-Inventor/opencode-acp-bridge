@@ -1,21 +1,16 @@
-//! [`HttpBackend`] — the `acp::agent::OpenCodeBackend` implementation over
-//! the opencode HTTP API. Every call routes through the connection
-//! [`Supervisor`](super::supervisor::Supervisor): a connect-level failure
-//! triggers re-probe (+ auto-start when allowed) and ONE retry, gated on
-//! `reqwest::Error::is_connect` — the request never reached the server, so
-//! nothing (notably a prompt) can be double-delivered.
-//!
-//! Retries of turn submissions are handled at the ACP boundary so the
-//! replacement event stream is ready before the prompt is posted.
+//! Retry connect failures only: the request never reached the server.
+//! The ACP layer resubscribes before retrying a turn submission.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::acp::agent::{AttachedSessions, BoxFuture, EventStream, OpenCodeBackend, SessionList};
+use crate::acp::agent::{
+    AttachedSessions, BackendFuture, BoxFuture, EventStream, OpenCodeBackend, SessionList,
+};
 use crate::bridge::args::ConnectMode;
 use crate::bridge::supervisor::Supervisor;
-use crate::dto::{Location, SessionCreateRequest};
+use crate::dto::{self, Location, SessionCreateRequest};
 use crate::opencode::api::{ApiError, OpencodeClient};
 
 pub struct HttpBackend {
@@ -89,7 +84,7 @@ impl HttpBackend {
 }
 
 /// The enqueued inbox id, when the server reported a non-empty one.
-fn inbox_id(inbox: crate::dto::InboxUserMessage) -> Option<String> {
+fn inbox_id(inbox: dto::InboxUserMessage) -> Option<String> {
     (!inbox.id.is_empty()).then_some(inbox.id)
 }
 
@@ -181,7 +176,7 @@ impl OpenCodeBackend for HttpBackend {
         Some(Arc::new(Self::new(self.client()?)))
     }
 
-    fn recover_turn(&self, error: &anyhow::Error) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+    fn recover_turn(&self, error: &anyhow::Error) -> BackendFuture<'_, bool> {
         let reconnect = is_connect_failure(error);
         Box::pin(async move {
             if reconnect {
@@ -190,12 +185,11 @@ impl OpenCodeBackend for HttpBackend {
             Ok(reconnect)
         })
     }
-    fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move { conn.ensure_ready().await.map_err(anyhow::Error::from) })
+    fn ensure_ready(&self) -> BackendFuture<'_, ()> {
+        Box::pin(async { Ok(self.conn.ensure_ready().await?) })
     }
 
-    fn create_session(&self, cwd: &str) -> BoxFuture<'_, Result<String, anyhow::Error>> {
+    fn create_session(&self, cwd: &str) -> BackendFuture<'_, String> {
         let cwd = cwd.to_string();
         Box::pin(self.call(async move |client| {
             let req = SessionCreateRequest {
@@ -212,20 +206,18 @@ impl OpenCodeBackend for HttpBackend {
         &self,
         session_id: &str,
         text: &str,
-        files: &[crate::dto::PromptFile],
+        files: &[dto::PromptFile],
         skills: &[String],
         resume: Option<bool>,
-    ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
+    ) -> BackendFuture<'_, Option<String>> {
         let session_id = session_id.to_string();
         let text = text.to_string();
         let files = files.to_vec();
         let skills = skills.to_vec();
         Box::pin(self.call_once(async move |client| {
-            let req = crate::dto::PromptRequest {
+            let req = dto::PromptRequest {
                 text,
                 files: (!files.is_empty()).then_some(files),
-                // Skill attachment = `{id}` (the wire's only REQUIRED key —
-                // `name`/`text`/`mention` are optional echo metadata).
                 skills: (!skills.is_empty()).then(|| {
                     skills
                         .iter()
@@ -240,7 +232,7 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn interrupt(&self, session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn interrupt(&self, session_id: &str) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         Box::pin(self.call(async move |client| {
             client.interrupt(&session_id).await?;
@@ -253,8 +245,8 @@ impl OpenCodeBackend for HttpBackend {
         session_id: &str,
         name: &str,
         text: &str,
-        files: &[crate::dto::PromptFile],
-    ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
+        files: &[dto::PromptFile],
+    ) -> BackendFuture<'_, Option<String>> {
         let session_id = session_id.to_string();
         let name = name.to_string();
         let text = text.to_string();
@@ -273,7 +265,7 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn compact(&self, session_id: &str) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
+    fn compact(&self, session_id: &str) -> BackendFuture<'_, Option<String>> {
         let session_id = session_id.to_string();
         Box::pin(self.call_once(async move |client| {
             let inbox = client.compact(&session_id).await?;
@@ -281,10 +273,7 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn messages(
-        &self,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<crate::dto::MessageRecord>, anyhow::Error>> {
+    fn messages(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
         let session_id = session_id.to_string();
         Box::pin(self.call(async move |client| Ok(client.messages(&session_id, None).await?.data)))
     }
@@ -293,24 +282,21 @@ impl OpenCodeBackend for HttpBackend {
         &self,
         session_id: &str,
         full_history: bool,
-    ) -> BoxFuture<'_, Result<Vec<crate::dto::MessageRecord>, anyhow::Error>> {
+    ) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
         let session_id = session_id.to_string();
         Box::pin(
             self.call(async move |client| client.cursor_messages(&session_id, full_history).await),
         )
     }
 
-    fn event_stream(&self, session_id: &str) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+    fn event_stream(&self, session_id: &str) -> BackendFuture<'_, EventStream> {
         let session_id = session_id.to_owned();
         Box::pin(self.call_once(move |client| async move {
             Ok(crate::opencode::sse::event_stream(client, session_id).await?)
         }))
     }
 
-    fn event_stream_global(
-        &self,
-        attached: AttachedSessions,
-    ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+    fn event_stream_global(&self, attached: AttachedSessions) -> BackendFuture<'_, EventStream> {
         let conn = Arc::clone(&self.conn);
         Box::pin(async move {
             let client = conn
@@ -330,12 +316,12 @@ impl OpenCodeBackend for HttpBackend {
         &self,
         session_id: &str,
         request_id: &str,
-        decision: crate::dto::PermissionReply,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        decision: dto::PermissionReply,
+    ) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let request_id = request_id.to_string();
         Box::pin(self.call(async move |client| {
-            let req = crate::dto::PermissionReplyRequest {
+            let req = dto::PermissionReplyRequest {
                 decision,
                 message: None,
             };
@@ -350,15 +336,16 @@ impl OpenCodeBackend for HttpBackend {
         &self,
         session_id: &str,
         form_id: &str,
-        req: &crate::dto::FormReplyRequest,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        req: &dto::FormReplyRequest,
+    ) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let form_id = form_id.to_string();
         let req = req.clone();
-        Box::pin(self.call(async move |client| {
-            client.form_reply(&session_id, &form_id, &req).await?;
-            Ok(())
-        }))
+        Box::pin(
+            self.call(async move |client| {
+                Ok(client.form_reply(&session_id, &form_id, &req).await?)
+            }),
+        )
     }
 
     fn form_cancel(
@@ -366,7 +353,7 @@ impl OpenCodeBackend for HttpBackend {
         session_id: &str,
         form_id: &str,
         message: Option<&str>,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    ) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let form_id = form_id.to_string();
         let message = message.map(str::to_string);
@@ -378,24 +365,16 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn pending_jobs(
-        &self,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<crate::dto::JobInfo>, anyhow::Error>> {
+    fn pending_jobs(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::JobInfo>> {
         let session_id = session_id.to_string();
         Box::pin(self.call(async move |client| Ok(client.pending_jobs(&session_id).await?)))
     }
 
-    fn active_sessions(
-        &self,
-    ) -> BoxFuture<'_, Result<std::collections::HashSet<String>, anyhow::Error>> {
+    fn active_sessions(&self) -> BackendFuture<'_, std::collections::HashSet<String>> {
         Box::pin(self.call(async |client| Ok(client.active_sessions().await?)))
     }
 
-    fn has_pending_permissions(
-        &self,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+    fn has_pending_permissions(&self, session_id: &str) -> BackendFuture<'_, bool> {
         let session_id = session_id.to_string();
         Box::pin(
             self.call(async move |client| {
@@ -404,18 +383,14 @@ impl OpenCodeBackend for HttpBackend {
         )
     }
 
-    fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+    fn inbox_empty(&self, session_id: &str) -> BackendFuture<'_, bool> {
         let session_id = session_id.to_string();
         Box::pin(
             self.call(async move |client| Ok(client.session_inbox(&session_id).await?.is_empty())),
         )
     }
 
-    fn cancel_inbox_item(
-        &self,
-        session_id: &str,
-        inbox_id: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let inbox_id = inbox_id.to_string();
         Box::pin(
@@ -427,7 +402,7 @@ impl OpenCodeBackend for HttpBackend {
         &self,
         session_id: &str,
         local_inbox_id: Option<&str>,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    ) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let local_inbox_id = local_inbox_id.map(str::to_string);
         Box::pin(self.call(async move |client| {
@@ -452,12 +427,9 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn cancel_job(&self, job_id: &str) -> BackendFuture<'_, ()> {
         let job_id = job_id.to_string();
-        Box::pin(self.call(async move |client| {
-            client.cancel_job(&job_id).await?;
-            Ok(())
-        }))
+        Box::pin(self.call(async move |client| Ok(client.cancel_job(&job_id).await?)))
     }
 
     fn shell_output(
@@ -466,7 +438,7 @@ impl OpenCodeBackend for HttpBackend {
         cwd: &str,
         cursor: Option<u64>,
         limit: Option<u64>,
-    ) -> BoxFuture<'_, Result<crate::opencode::api::ShellOutput, anyhow::Error>> {
+    ) -> BackendFuture<'_, crate::opencode::api::ShellOutput> {
         let shell_id = shell_id.to_string();
         let cwd = cwd.to_string();
         Box::pin(self.call(async move |client| {
@@ -498,9 +470,9 @@ impl OpenCodeBackend for HttpBackend {
         &self,
         directory: Option<&str>,
         cursor: Option<&str>,
-    ) -> BoxFuture<'_, Result<SessionList, anyhow::Error>> {
+    ) -> BackendFuture<'_, SessionList> {
         let directory = directory.map(str::to_string);
-        let cursor = cursor.map(|c| crate::dto::Cursor {
+        let cursor = cursor.map(|c| dto::Cursor {
             previous: None,
             next: Some(c.to_string()),
         });
@@ -513,19 +485,12 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn delete_session(&self, session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn delete_session(&self, session_id: &str) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| {
-            client.delete_session(&session_id).await?;
-            Ok(())
-        }))
+        Box::pin(self.call(async move |client| Ok(client.delete_session(&session_id).await?)))
     }
 
-    fn set_session_title(
-        &self,
-        session_id: &str,
-        title: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn set_session_title(&self, session_id: &str, title: &str) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let title = title.to_string();
         Box::pin(
@@ -538,9 +503,9 @@ impl OpenCodeBackend for HttpBackend {
     fn fork_session(
         &self,
         session_id: &str,
-        boundary: Option<crate::dto::ForkBoundary>,
-    ) -> BoxFuture<'_, Result<crate::dto::SessionInfo, anyhow::Error>> {
-        use crate::dto::ForkBoundary;
+        boundary: Option<dto::ForkBoundary>,
+    ) -> BackendFuture<'_, dto::SessionInfo> {
+        use dto::ForkBoundary;
 
         let session_id = session_id.to_string();
         Box::pin(self.call(async move |client| {
@@ -550,7 +515,7 @@ impl OpenCodeBackend for HttpBackend {
             };
             let fork = match client.fork(&session_id, before).await {
                 Err(ApiError::Http { status: 404, .. }) if boundary.is_some() => {
-                    return Err(crate::dto::ForkBoundaryChanged.into());
+                    return Err(dto::ForkBoundaryChanged.into());
                 }
                 result => result?,
             };
@@ -567,16 +532,13 @@ impl OpenCodeBackend for HttpBackend {
                         fork.id
                     );
                 }
-                return Err(crate::dto::ForkBoundaryChanged.into());
+                return Err(dto::ForkBoundaryChanged.into());
             }
             Ok(fork)
         }))
     }
 
-    fn agents(
-        &self,
-        directory: &str,
-    ) -> BoxFuture<'_, Result<Vec<crate::dto::AgentInfo>, anyhow::Error>> {
+    fn agents(&self, directory: &str) -> BackendFuture<'_, Vec<dto::AgentInfo>> {
         let directory = directory.to_string();
         Box::pin(self.call(async move |client| {
             let agents = client.agents(&directory).await?;
@@ -598,31 +560,28 @@ impl OpenCodeBackend for HttpBackend {
         }))
     }
 
-    fn set_agent(&self, session_id: &str, agent: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn set_agent(&self, session_id: &str, agent: &str) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let agent = agent.to_string();
-        Box::pin(self.call(async move |client| {
-            client.set_session_agent(&session_id, &agent).await?;
-            Ok(())
-        }))
+        Box::pin(
+            self.call(async move |client| {
+                Ok(client.set_session_agent(&session_id, &agent).await?)
+            }),
+        )
     }
 
-    fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<crate::dto::ModelInfo>>> {
+    fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
         let directory = directory.to_owned();
         self.best_effort(async move |c| c.models(&directory).await)
     }
 
-    fn default_model(&self, directory: &str) -> BoxFuture<'_, Option<crate::dto::ModelInfo>> {
+    fn default_model(&self, directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
         let client = self.client();
         let directory = directory.to_owned();
         Box::pin(async move { client?.default_model(&directory).await.ok().flatten() })
     }
 
-    fn view_terminal(
-        &self,
-        session_id: &str,
-        message_id: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn view_terminal(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let message_id = message_id.to_string();
         Box::pin(
@@ -632,33 +591,20 @@ impl OpenCodeBackend for HttpBackend {
         )
     }
 
-    fn get_session(
-        &self,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<crate::dto::SessionInfo, anyhow::Error>> {
+    fn get_session(&self, session_id: &str) -> BackendFuture<'_, dto::SessionInfo> {
         let session_id = session_id.to_string();
         Box::pin(self.call(async move |client| Ok(client.get_session(&session_id).await?)))
     }
 
-    fn list_children(
-        &self,
-        parent_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<crate::dto::SessionInfo>, anyhow::Error>> {
+    fn list_children(&self, parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>> {
         let parent_id = parent_id.to_string();
         Box::pin(self.call(async move |client| Ok(client.list_children(&parent_id).await?)))
     }
 
-    fn set_model(
-        &self,
-        session_id: &str,
-        model: &crate::dto::ModelRef,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn set_model(&self, session_id: &str, model: &dto::ModelRef) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
         let model = model.clone();
-        Box::pin(self.call(async move |client| {
-            client.set_model(&session_id, &model).await?;
-            Ok(())
-        }))
+        Box::pin(self.call(async move |client| Ok(client.set_model(&session_id, &model).await?)))
     }
 }
 
@@ -765,50 +711,21 @@ mod tests {
 
     #[tokio::test]
     async fn cursor_fork_checks_server_lineage_and_removes_a_raced_copy() {
-        use crate::dto::ForkBoundary;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use crate::opencode::api::tests::mock_server;
+        use dto::ForkBoundary;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
-        let server = tokio::spawn(async move {
-            for (request, payload, response) in [
-                (
-                    "POST /api/session/ses_parent/fork HTTP/1.1",
-                    r#"{"before":"msg_next"}"#,
-                    r#"{"data":{"id":"ses_exact","fork":{"sessionID":"ses_parent","boundary":{"type":"before","messageID":"msg_next"}}}}"#,
-                ),
-                (
-                    "POST /api/session/ses_parent/fork HTTP/1.1",
-                    "{}",
-                    r#"{"data":{"id":"ses_raced","fork":{"sessionID":"ses_parent","boundary":{"type":"through","messageID":"msg_later"}}}}"#,
-                ),
-                ("DELETE /api/session/ses_raced HTTP/1.1", "", ""),
-            ] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut lines = (&mut socket).lines();
-                assert_eq!(lines.next_line().await.unwrap().unwrap(), request);
-                let mut length = 0;
-                while let Some(line) = lines.next_line().await.unwrap() {
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ")
-                    {
-                        length = value.parse().unwrap();
-                    }
-                }
-                let mut bytes = vec![0; length];
-                socket.read_exact(&mut bytes).await.unwrap();
-                assert_eq!(bytes, payload.as_bytes());
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                    response.len(),
-                );
-                socket.write_all(reply.as_bytes()).await.unwrap();
-            }
-        });
+        let fork = "POST /api/session/ses_parent/fork HTTP/1.1";
+        let (client, server) = mock_server(vec![
+            (
+                fork.into(),
+                Some(r#"{"data":{"id":"ses_exact","fork":{"sessionID":"ses_parent","boundary":{"type":"before","messageID":"msg_next"}}}}"#.into()),
+            ),
+            (
+                fork.into(),
+                Some(r#"{"data":{"id":"ses_raced","fork":{"sessionID":"ses_parent","boundary":{"type":"through","messageID":"msg_later"}}}}"#.into()),
+            ),
+            ("DELETE /api/session/ses_raced HTTP/1.1".into(), Some(String::new())),
+        ]).await;
         let backend = HttpBackend::new(client);
         assert_eq!(
             backend
@@ -822,8 +739,11 @@ mod tests {
             .fork_session("ses_parent", Some(ForkBoundary::Through("msg_end".into())))
             .await
             .unwrap_err();
-        assert!(error.is::<crate::dto::ForkBoundaryChanged>());
-        server.await.unwrap();
+        assert!(error.is::<dto::ForkBoundaryChanged>());
+        assert_eq!(
+            server.await.unwrap(),
+            [br#"{"before":"msg_next"}"#.as_slice(), b"{}", b""]
+        );
     }
 
     #[tokio::test]

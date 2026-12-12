@@ -7,7 +7,6 @@ mod turn;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,15 +16,17 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
     Agent, Client, ConnectTo, Error as AcpError, on_receive_notification, on_receive_request,
 };
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 
 use crate::dto;
 
 use super::{cursors, replay, updates};
 use configuration::{SessionModelDefaults, build_config_options, default_mode_id};
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-pub type EventStream = Pin<Box<dyn Stream<Item = dto::SessionEvent> + Send>>;
+pub use futures_util::future::BoxFuture;
+pub type EventStream = futures_util::stream::BoxStream<'static, dto::SessionEvent>;
+pub(crate) type BackendFuture<'a, T> = BoxFuture<'a, anyhow::Result<T>>;
+
 #[derive(Clone)]
 pub enum RecoveryFloor {
     Loaded(Arc<dto::MessageRecord>),
@@ -138,7 +139,7 @@ impl PromptResponder {
 pub type SessionList = (Vec<dto::SessionInfo>, Option<String>);
 
 pub trait OpenCodeBackend: Send + Sync + 'static {
-    fn create_session(&self, cwd: &str) -> BoxFuture<'_, Result<String, anyhow::Error>>;
+    fn create_session(&self, cwd: &str) -> BackendFuture<'_, String>;
 
     /// Returns the inbox id used to suppress echoes of the local prompt.
     fn prompt(
@@ -148,9 +149,9 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         files: &[dto::PromptFile],
         skills: &[String],
         resume: Option<bool>,
-    ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>>;
+    ) -> BackendFuture<'_, Option<String>>;
 
-    fn interrupt(&self, session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn interrupt(&self, session_id: &str) -> BackendFuture<'_, ()>;
 
     fn command(
         &self,
@@ -158,25 +159,19 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         name: &str,
         text: &str,
         files: &[dto::PromptFile],
-    ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>>;
+    ) -> BackendFuture<'_, Option<String>>;
 
-    fn compact(&self, session_id: &str) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>>;
+    fn compact(&self, session_id: &str) -> BackendFuture<'_, Option<String>>;
 
-    fn messages(
-        &self,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<dto::MessageRecord>, anyhow::Error>>;
+    fn messages(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::MessageRecord>>;
 
-    fn event_stream(&self, session_id: &str) -> BoxFuture<'_, Result<EventStream, anyhow::Error>>;
+    fn event_stream(&self, session_id: &str) -> BackendFuture<'_, EventStream>;
 
-    fn event_stream_global(
-        &self,
-        _attached: AttachedSessions,
-    ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>>;
+    fn event_stream_global(&self, _attached: AttachedSessions) -> BackendFuture<'_, EventStream>;
 
-    fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn ensure_ready(&self) -> BackendFuture<'_, ()>;
 
-    fn recover_turn(&self, _error: &anyhow::Error) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+    fn recover_turn(&self, _error: &anyhow::Error) -> BackendFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
 
@@ -189,21 +184,21 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         session_id: &str,
         request_id: &str,
         decision: dto::PermissionReply,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    ) -> BackendFuture<'_, ()>;
 
     fn form_reply(
         &self,
         session_id: &str,
         form_id: &str,
         req: &dto::FormReplyRequest,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    ) -> BackendFuture<'_, ()>;
 
     fn form_cancel(
         &self,
         session_id: &str,
         form_id: &str,
         message: Option<&str>,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    ) -> BackendFuture<'_, ()>;
 
     fn shell_output(
         &self,
@@ -211,37 +206,27 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         cwd: &str,
         cursor: Option<u64>,
         limit: Option<u64>,
-    ) -> BoxFuture<'_, Result<crate::opencode::api::ShellOutput, anyhow::Error>>;
+    ) -> BackendFuture<'_, crate::opencode::api::ShellOutput>;
 
-    fn pending_jobs(
-        &self,
-        session_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<dto::JobInfo>, anyhow::Error>>;
+    fn pending_jobs(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::JobInfo>>;
 
-    fn active_sessions(&self) -> BoxFuture<'_, Result<HashSet<String>, anyhow::Error>>;
+    fn active_sessions(&self) -> BackendFuture<'_, HashSet<String>>;
 
-    fn has_pending_permissions(
-        &self,
-        _session_id: &str,
-    ) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
+    fn has_pending_permissions(&self, _session_id: &str) -> BackendFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
 
-    fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>>;
+    fn inbox_empty(&self, session_id: &str) -> BackendFuture<'_, bool>;
 
     fn cancel_session_inbox(
         &self,
         session_id: &str,
         local_inbox_id: Option<&str>,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    ) -> BackendFuture<'_, ()>;
 
-    fn cancel_inbox_item(
-        &self,
-        session_id: &str,
-        inbox_id: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> BackendFuture<'_, ()>;
 
-    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn cancel_job(&self, job_id: &str) -> BackendFuture<'_, ()>;
 
     fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>>;
 
@@ -257,49 +242,33 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         &self,
         _directory: Option<&str>,
         _cursor: Option<&str>,
-    ) -> BoxFuture<'_, Result<SessionList, anyhow::Error>>;
+    ) -> BackendFuture<'_, SessionList>;
 
-    fn delete_session(&self, _session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn delete_session(&self, _session_id: &str) -> BackendFuture<'_, ()>;
 
     fn fork_session(
         &self,
         _session_id: &str,
         _boundary: Option<dto::ForkBoundary>,
-    ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>>;
+    ) -> BackendFuture<'_, dto::SessionInfo>;
 
     fn cursor_messages(
         &self,
         session_id: &str,
         _full_history: bool,
-    ) -> BoxFuture<'_, Result<Vec<dto::MessageRecord>, anyhow::Error>> {
+    ) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
         self.messages(session_id)
     }
 
-    fn agents(&self, _directory: &str)
-    -> BoxFuture<'_, Result<Vec<dto::AgentInfo>, anyhow::Error>>;
+    fn agents(&self, _directory: &str) -> BackendFuture<'_, Vec<dto::AgentInfo>>;
 
-    fn set_agent(
-        &self,
-        _session_id: &str,
-        _agent: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn set_agent(&self, _session_id: &str, _agent: &str) -> BackendFuture<'_, ()>;
 
-    fn view_terminal(
-        &self,
-        _session_id: &str,
-        _message_id: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn view_terminal(&self, _session_id: &str, _message_id: &str) -> BackendFuture<'_, ()>;
 
-    fn get_session(
-        &self,
-        _session_id: &str,
-    ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>>;
+    fn get_session(&self, _session_id: &str) -> BackendFuture<'_, dto::SessionInfo>;
 
-    fn set_session_title(
-        &self,
-        _session_id: &str,
-        _title: &str,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+    fn set_session_title(&self, _session_id: &str, _title: &str) -> BackendFuture<'_, ()> {
         Box::pin(async {
             Err(anyhow::anyhow!(
                 "set_session_title not available on this backend"
@@ -307,16 +276,9 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         })
     }
 
-    fn list_children(
-        &self,
-        _parent_id: &str,
-    ) -> BoxFuture<'_, Result<Vec<dto::SessionInfo>, anyhow::Error>>;
+    fn list_children(&self, _parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>>;
 
-    fn set_model(
-        &self,
-        _session_id: &str,
-        _model: &dto::ModelRef,
-    ) -> BoxFuture<'_, Result<(), anyhow::Error>>;
+    fn set_model(&self, _session_id: &str, _model: &dto::ModelRef) -> BackendFuture<'_, ()>;
 }
 
 pub struct AgentService {
@@ -1318,15 +1280,7 @@ impl AgentService {
         Ok(true)
     }
 
-    /// Wave 3 permission bridging: turn a `permission.asked` event into an
-    /// ACP `session/request_permission`, then route the client's decision
-    /// back to opencode via [`OpenCodeBackend::permission_reply`].
-    ///
-    /// Wire contract (verified): `data.id` is the requestID the reply must
-    /// target, `source.id` is the tool-call id, `action` is the permission
-    /// kind (`"shell"`), `resources` are human-readable descriptions.
-    ///
-    /// Reply using the originating session, including for child permissions.
+    /// Reply to the originating session using the request id, not the tool call id.
     async fn forward_permission(
         self: &Arc<Self>,
         asked: &dto::PermissionAsked,
@@ -1756,7 +1710,7 @@ impl AgentService {
     async fn cancel_job_set(
         &self,
         session_id: &str,
-        job_ids: impl IntoIterator<Item = String>,
+        job_ids: Vec<String>,
         cancelled: &mut HashSet<String>,
         deadline: std::time::Instant,
     ) -> bool {
@@ -1799,57 +1753,40 @@ impl AgentService {
             std::time::Instant::now() + std::time::Duration::from_millis(500);
         let mut cancelled = HashSet::new();
         let mut saw_job = false;
-        'cancel: loop {
+        loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(remaining, self.backend.pending_jobs(session_id)).await {
-                Ok(Ok(jobs)) if jobs.is_empty() => {
-                    if saw_job || std::time::Instant::now() >= empty_grace_deadline {
+            let result =
+                tokio::time::timeout(remaining, self.backend.pending_jobs(session_id)).await;
+            let timed_out = result.is_err();
+            let ids = match result {
+                Ok(Ok(jobs)) => {
+                    if jobs.is_empty()
+                        && (saw_job || std::time::Instant::now() >= empty_grace_deadline)
+                    {
                         retain_uncancelled(active_jobs, &cancelled);
                         break;
                     }
-                }
-                Ok(Ok(jobs)) => {
-                    saw_job = true;
-                    if self
-                        .cancel_job_set(
-                            session_id,
-                            jobs.into_iter().map(|job| job.id),
-                            &mut cancelled,
-                            deadline,
-                        )
-                        .await
-                    {
-                        break 'cancel;
-                    }
+                    saw_job |= !jobs.is_empty();
+                    jobs.into_iter().map(|job| job.id).collect()
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(
-                        error = %e,
-                        session = %session_id,
-                        "background job lookup during cancel failed"
-                    );
-                    let observed = observed_jobs(active_jobs);
-                    if self
-                        .cancel_job_set(session_id, observed, &mut cancelled, deadline)
-                        .await
-                    {
-                        break;
-                    }
+                    tracing::warn!(error = %e, session = %session_id, "background job lookup during cancel failed");
+                    observed_jobs(active_jobs)
                 }
                 Err(_) => {
-                    tracing::warn!(
-                        session = %session_id,
-                        "background job lookup timed out during cancel"
-                    );
-                    let observed = observed_jobs(active_jobs);
-                    let _ = self
-                        .cancel_job_set(session_id, observed, &mut cancelled, deadline)
-                        .await;
-                    break;
+                    tracing::warn!(session = %session_id, "background job lookup timed out during cancel");
+                    observed_jobs(active_jobs)
                 }
+            };
+            if self
+                .cancel_job_set(session_id, ids, &mut cancelled, deadline)
+                .await
+                || timed_out
+            {
+                break;
             }
             retain_uncancelled(active_jobs, &cancelled);
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1925,10 +1862,10 @@ struct TerminalStopGuard(Arc<std::sync::Mutex<Vec<Arc<updates::TerminalStream>>>
 
 impl Drop for TerminalStopGuard {
     fn drop(&mut self) {
-        let streams = match self.0.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let streams = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for stream in streams.iter() {
             stream.stop.store(true, Ordering::SeqCst);
         }
@@ -2072,7 +2009,6 @@ pub fn epoch_ms_to_iso(epoch_ms: i64) -> Option<String> {
     Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z"))
 }
 
-/// The path part of a URI: fragment and query cut off.
 fn uri_path(uri: &str) -> &str {
     uri.split(['#', '?']).next().unwrap_or(uri)
 }
@@ -2089,31 +2025,24 @@ pub(crate) fn basename_of(uri: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Release 0.3.1, extended in 0.8.7: `(pathname, line)` of a `file://` URI
-/// for the text resource folding `[path[:line]] content` — the pathname with
-/// the query stripped, the line taken from the START of the fragment's
-/// `L<digits>` (Zed emits ranges as `#L10:20` and single lines as `#L42:42`;
-/// a bare `#42` stays accepted). Only the start line is kept, matching the
-/// official adapter's `/^#L(\d+)/`. Non-`file://` uris yield `(None, None)`.
 fn path_and_line(uri: &str) -> (Option<String>, Option<String>) {
-    if !uri.starts_with("file://") {
+    let Some(uri) = uri.strip_prefix("file://") else {
         return (None, None);
-    }
-    // Fragment first: Zed's shape is `file:///abs/path?column=5#L10:20`, so
-    // stripping the query before the fragment would drop the line with it.
+    };
     let fragment = uri.split_once('#').map(|(_, f)| f);
-    let path = uri_path(uri).strip_prefix("file://");
     let line = fragment.and_then(|f| {
         let digits = f.strip_prefix('L').unwrap_or(f);
         let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
         (!digits.is_empty()).then_some(digits)
     });
-    (path.map(str::to_string), line)
+    (Some(uri_path(uri).to_owned()), line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dto::test_events::{tool_ref, tool_started};
+    use crate::git_add::tests::{scaffold, staged_files};
     use agent_client_protocol::v1::schema::{
         CancelNotification, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
         InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
@@ -2153,62 +2082,103 @@ mod tests {
 
     struct MockBackend {
         events_tx: broadcast::Sender<dto::SessionEvent>,
-        pending: Mutex<Vec<dto::SessionEvent>>,
         remote_tx: broadcast::Sender<dto::SessionEvent>,
-        messages_out: Mutex<Option<Vec<dto::MessageRecord>>>,
-        messages_called: AtomicBool,
-        interrupted: AtomicBool,
-        interrupt_seen: Mutex<Option<oneshot::Sender<()>>>,
-        permission_replies: Mutex<Vec<(String, String, dto::PermissionReply)>>,
-        permission_seen: Mutex<Option<oneshot::Sender<()>>>,
-        form_replies: Mutex<Vec<FormReplyRecord>>,
-        form_reply_seen: Mutex<Option<oneshot::Sender<()>>>,
-        form_cancels: Mutex<Vec<(String, String, Option<String>)>>,
-        models: Mutex<Option<Vec<dto::ModelInfo>>>,
-        default_model: Mutex<Option<dto::ModelInfo>>,
-        sessions_out: Mutex<Option<Vec<dto::SessionInfo>>>,
-        list_calls: Mutex<Vec<(Option<String>, Option<String>)>>,
-        deleted: Mutex<Vec<String>>,
-        commands: Mutex<Option<Vec<serde_json::Value>>>,
-        skills: Mutex<Option<Vec<serde_json::Value>>>,
-        argument_commands: Mutex<HashMap<String, bool>>,
-        listed_directories: Mutex<Vec<(String, String)>>,
-        commands_gate: Mutex<Option<oneshot::Receiver<()>>>,
-        agents_out: Mutex<Option<Vec<dto::AgentInfo>>>,
-        agents_fail: AtomicBool,
-        set_agent_calls: Mutex<Vec<(String, String)>>,
-        session_out: Mutex<Option<dto::SessionInfo>>,
-        get_session_calls: Mutex<Vec<String>>,
-        session_not_found: AtomicBool,
-        prompt_bodies: Mutex<Vec<PromptRecord>>,
-        prompt_inbox: Mutex<Option<String>>,
-        prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
-        viewed_terminals: Mutex<Vec<(String, String)>>,
-        cancelled_inboxes: Mutex<Vec<(String, String)>>,
-        command_calls: Mutex<Vec<CommandCallRecord>>,
-        compact_calls: Mutex<Vec<String>>,
-        shell_pages: Mutex<ShellPages>,
-        shell_output_calls: Mutex<Vec<String>>,
-        set_model_calls: Mutex<Vec<(String, dto::ModelRef)>>,
-        set_model_fail: AtomicBool,
-        fork_out: Mutex<Option<dto::SessionInfo>>,
-        forked: Mutex<Vec<String>>,
-        fork_boundaries: Mutex<Vec<Option<dto::ForkBoundary>>>,
-        ensure_ready_error: Mutex<Option<String>>,
-        fork_fail: AtomicBool,
-        fork_not_found: AtomicBool,
-        children_out: Mutex<Option<Vec<dto::SessionInfo>>>,
-        child_list_calls: Mutex<Vec<String>>,
-        repeat_messages: AtomicBool,
-        running_jobs: Mutex<Vec<dto::JobInfo>>,
-        running_job_sequence: Mutex<VecDeque<Vec<dto::JobInfo>>>,
-        job_failures: std::sync::atomic::AtomicUsize,
-        active_sessions: Mutex<HashSet<String>>,
-        inbox_pending: Mutex<HashSet<String>>,
-        inbox_items: Mutex<Vec<String>>,
-        session_active_failures: std::sync::atomic::AtomicUsize,
-        job_list_calls: Mutex<Vec<String>>,
-        cancelled_jobs: Mutex<Vec<String>>,
+        state: Mutex<MockState>,
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        pending: Vec<dto::SessionEvent>,
+        messages_out: Option<Vec<dto::MessageRecord>>,
+        messages_called: bool,
+        interrupted: bool,
+        interrupt_seen: Option<oneshot::Sender<()>>,
+        permission_replies: Vec<(String, String, dto::PermissionReply)>,
+        permission_seen: Option<oneshot::Sender<()>>,
+        form_replies: Vec<FormReplyRecord>,
+        form_reply_seen: Option<oneshot::Sender<()>>,
+        form_cancels: Vec<(String, String, Option<String>)>,
+        models: Option<Vec<dto::ModelInfo>>,
+        default_model: Option<dto::ModelInfo>,
+        sessions_out: Option<Vec<dto::SessionInfo>>,
+        list_calls: Vec<(Option<String>, Option<String>)>,
+        deleted: Vec<String>,
+        commands: Option<Vec<serde_json::Value>>,
+        skills: Option<Vec<serde_json::Value>>,
+        argument_commands: HashMap<String, bool>,
+        listed_directories: Vec<(String, String)>,
+        commands_gate: Option<oneshot::Receiver<()>>,
+        agents_out: Option<Vec<dto::AgentInfo>>,
+        agents_fail: bool,
+        set_agent_calls: Vec<(String, String)>,
+        session_out: Option<dto::SessionInfo>,
+        get_session_calls: Vec<String>,
+        session_not_found: bool,
+        prompt_bodies: Vec<PromptRecord>,
+        prompt_inbox: Option<String>,
+        prompt_release: Option<oneshot::Receiver<()>>,
+        viewed_terminals: Vec<(String, String)>,
+        cancelled_inboxes: Vec<(String, String)>,
+        command_calls: Vec<CommandCallRecord>,
+        compact_calls: Vec<String>,
+        shell_pages: ShellPages,
+        shell_output_calls: Vec<String>,
+        set_model_calls: Vec<(String, dto::ModelRef)>,
+        set_model_fail: bool,
+        fork_out: Option<dto::SessionInfo>,
+        forked: Vec<String>,
+        fork_boundaries: Vec<Option<dto::ForkBoundary>>,
+        ensure_ready_error: Option<String>,
+        fork_fail: bool,
+        fork_not_found: bool,
+        children_out: Option<Vec<dto::SessionInfo>>,
+        child_list_calls: Vec<String>,
+        repeat_messages: bool,
+        running_jobs: Vec<dto::JobInfo>,
+        running_job_sequence: VecDeque<Vec<dto::JobInfo>>,
+        job_failures: usize,
+        active_sessions: HashSet<String>,
+        inbox_pending: HashSet<String>,
+        inbox_items: Vec<String>,
+        job_list_calls: Vec<String>,
+        cancelled_jobs: Vec<String>,
+    }
+
+    fn execution_started(session: &str) -> dto::SessionEvent {
+        dto::SessionEvent::ExecutionStarted(dto::SessionRef {
+            sessionID: session.into(),
+        })
+    }
+
+    fn execution_succeeded(session: &str) -> dto::SessionEvent {
+        dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            sessionID: session.into(),
+        })
+    }
+
+    fn text_delta(session: &str, message: &str, delta: &str) -> dto::SessionEvent {
+        dto::SessionEvent::TextDelta(dto::TextDelta {
+            base: dto::OrdinalRef {
+                sessionID: session.into(),
+                assistantMessageID: message.into(),
+                ordinal: Some(0),
+            },
+            delta: delta.into(),
+        })
+    }
+
+    fn enqueued(session: &str, id: &str, kind: &str, text: &str) -> dto::SessionEvent {
+        dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+            inboxID: id.into(),
+            sessionID: Some(session.into()),
+            item: Some(dto::InboxEventItem {
+                kind: Some(kind.into()),
+                payload: Some(dto::InboxPayload {
+                    text: Some(text.into()),
+                    files: None,
+                }),
+            }),
+        })
     }
 
     fn live_events(rx: broadcast::Receiver<dto::SessionEvent>) -> EventStream {
@@ -2242,80 +2212,24 @@ mod tests {
             Arc::new(Self {
                 events_tx: broadcast::channel(1024).0,
                 remote_tx: broadcast::channel(1024).0,
-                pending: Mutex::new(Vec::new()),
-                messages_out: Mutex::new(None),
-                messages_called: AtomicBool::new(false),
-                interrupted: AtomicBool::new(false),
-                interrupt_seen: Mutex::new(None),
-                permission_replies: Mutex::new(Vec::new()),
-                permission_seen: Mutex::new(None),
-                form_replies: Mutex::new(Vec::new()),
-                form_reply_seen: Mutex::new(None),
-                form_cancels: Mutex::new(Vec::new()),
-                models: Mutex::new(None),
-                default_model: Mutex::new(None),
-                sessions_out: Mutex::new(None),
-                list_calls: Mutex::new(Vec::new()),
-                deleted: Mutex::new(Vec::new()),
-                commands: Mutex::new(None),
-                skills: Mutex::new(None),
-                argument_commands: Mutex::new(HashMap::new()),
-                listed_directories: Mutex::new(Vec::new()),
-                commands_gate: Mutex::new(None),
-                agents_out: Mutex::new(None),
-                agents_fail: AtomicBool::new(false),
-                set_agent_calls: Mutex::new(Vec::new()),
-                prompt_bodies: Mutex::new(Vec::new()),
-                prompt_inbox: Mutex::new(None),
-                prompt_release: Mutex::new(None),
-                viewed_terminals: Mutex::new(Vec::new()),
-                cancelled_inboxes: Mutex::new(Vec::new()),
-                command_calls: Mutex::new(Vec::new()),
-                compact_calls: Mutex::new(Vec::new()),
-                shell_pages: Mutex::new(HashMap::new()),
-                shell_output_calls: Mutex::new(Vec::new()),
-                session_out: Mutex::new(None),
-                get_session_calls: Mutex::new(Vec::new()),
-                session_not_found: AtomicBool::new(false),
-                set_model_calls: Mutex::new(Vec::new()),
-                set_model_fail: AtomicBool::new(false),
-                fork_out: Mutex::new(None),
-                forked: Mutex::new(Vec::new()),
-                fork_boundaries: Mutex::new(Vec::new()),
-                fork_fail: AtomicBool::new(false),
-                fork_not_found: AtomicBool::new(false),
-                children_out: Mutex::new(None),
-                child_list_calls: Mutex::new(Vec::new()),
-                repeat_messages: AtomicBool::new(false),
-                running_jobs: Mutex::new(Vec::new()),
-                running_job_sequence: Mutex::new(VecDeque::new()),
-                job_failures: std::sync::atomic::AtomicUsize::new(0),
-                active_sessions: Mutex::new(HashSet::new()),
-                inbox_pending: Mutex::new(HashSet::new()),
-                inbox_items: Mutex::new(Vec::new()),
-                session_active_failures: std::sync::atomic::AtomicUsize::new(0),
-                job_list_calls: Mutex::new(Vec::new()),
-                cancelled_jobs: Mutex::new(Vec::new()),
-                ensure_ready_error: Mutex::new(None),
+                state: Mutex::default(),
             })
         }
 
+        fn state(&self) -> std::sync::MutexGuard<'_, MockState> {
+            self.state.lock().unwrap()
+        }
+
         fn set_ensure_ready_error(&self, message: &str) {
-            *self.ensure_ready_error.lock().expect("ensure_ready lock") = Some(message.to_string());
+            self.state().ensure_ready_error = Some(message.to_string());
         }
 
         fn ensure_ready_error(&self) -> Option<String> {
-            self.ensure_ready_error
-                .lock()
-                .expect("ensure_ready lock")
-                .clone()
+            self.state().ensure_ready_error.clone()
         }
 
         fn push(&self, event: dto::SessionEvent) {
-            self.pending
-                .lock()
-                .expect("pending lock")
-                .push(event.clone());
+            self.state().pending.push(event.clone());
             let _ = self.events_tx.send(event);
         }
 
@@ -2335,218 +2249,113 @@ mod tests {
         }
 
         fn set_messages(&self, records: Vec<dto::MessageRecord>) {
-            *self.messages_out.lock().expect("messages lock") = Some(records);
+            self.state().messages_out = Some(records);
         }
 
         fn set_sessions(&self, sessions: Vec<dto::SessionInfo>) {
-            *self.sessions_out.lock().expect("sessions lock") = Some(sessions);
+            self.state().sessions_out = Some(sessions);
         }
 
         fn set_children(&self, children: Vec<dto::SessionInfo>) {
-            *self.children_out.lock().expect("children lock") = Some(children);
-        }
-
-        fn recorded_child_list_calls(&self) -> Vec<String> {
-            self.child_list_calls
-                .lock()
-                .expect("child list lock")
-                .clone()
-        }
-
-        fn repeat_messages_on(&self) {
-            self.repeat_messages.store(true, Ordering::SeqCst);
-        }
-
-        fn recorded_list_calls(&self) -> Vec<(Option<String>, Option<String>)> {
-            self.list_calls.lock().expect("list lock").clone()
-        }
-
-        fn recorded_deleted(&self) -> Vec<String> {
-            self.deleted.lock().expect("deleted lock").clone()
+            self.state().children_out = Some(children);
         }
 
         fn set_commands(&self, commands: Vec<serde_json::Value>) {
-            *self.commands.lock().expect("commands lock") = Some(commands);
+            self.state().commands = Some(commands);
         }
 
         fn set_skills(&self, skills: Vec<serde_json::Value>) {
-            *self.skills.lock().expect("skills lock") = Some(skills);
+            self.state().skills = Some(skills);
         }
 
         fn set_argument_commands(&self, commands: &[(&str, bool)]) {
-            *self.argument_commands.lock().expect("argument lock") = commands
+            self.state().argument_commands = commands
                 .iter()
                 .map(|(name, takes)| ((*name).to_string(), *takes))
                 .collect();
         }
 
         fn set_agents(&self, agents: Vec<dto::AgentInfo>) {
-            *self.agents_out.lock().expect("agents lock") = Some(agents);
-        }
-
-        fn fail_agents(&self) {
-            self.agents_fail.store(true, Ordering::SeqCst);
-        }
-
-        fn recorded_set_agent_calls(&self) -> Vec<(String, String)> {
-            self.set_agent_calls.lock().expect("set_agent lock").clone()
-        }
-
-        fn recorded_prompt_bodies(&self) -> Vec<PromptRecord> {
-            self.prompt_bodies.lock().expect("prompt lock").clone()
+            self.state().agents_out = Some(agents);
         }
 
         fn recorded_prompt_skills(&self) -> Vec<Vec<String>> {
-            self.prompt_bodies
-                .lock()
-                .expect("prompt lock")
-                .clone()
-                .into_iter()
-                .map(|record| record.3)
+            self.state()
+                .prompt_bodies
+                .iter()
+                .map(|record| record.3.clone())
                 .collect()
         }
 
         fn set_prompt_inbox(&self, inbox_id: &str) {
-            *self.prompt_inbox.lock().expect("inbox lock") = Some(inbox_id.to_string());
+            self.state().prompt_inbox = Some(inbox_id.to_string());
         }
 
         fn set_inbox_items(&self, items: Vec<&str>) {
-            *self.inbox_items.lock().expect("inbox lock") =
-                items.into_iter().map(str::to_string).collect();
-        }
-
-        fn recorded_cancelled_inboxes(&self) -> Vec<(String, String)> {
-            self.cancelled_inboxes.lock().expect("inbox lock").clone()
-        }
-
-        fn recorded_command_calls(&self) -> Vec<CommandCallRecord> {
-            self.command_calls.lock().expect("command lock").clone()
-        }
-
-        fn recorded_compact_calls(&self) -> Vec<String> {
-            self.compact_calls.lock().expect("compact lock").clone()
+            self.state().inbox_items = items.into_iter().map(str::to_string).collect();
         }
 
         fn set_shell_output(&self, shell_id: &str, pages: Vec<(String, u64, u64)>) {
-            self.shell_pages
-                .lock()
-                .expect("shell lock")
-                .insert(shell_id.to_string(), pages);
-        }
-
-        fn recorded_shell_outputs(&self) -> Vec<String> {
-            self.shell_output_calls.lock().expect("shell lock").clone()
-        }
-
-        fn recorded_listed_directories(&self) -> Vec<(String, String)> {
-            self.listed_directories.lock().expect("listed lock").clone()
+            self.state().shell_pages.insert(shell_id.to_string(), pages);
         }
 
         fn gate_commands(&self) -> oneshot::Sender<()> {
             let (tx, rx) = oneshot::channel();
-            *self.commands_gate.lock().expect("gate lock") = Some(rx);
+            self.state().commands_gate = Some(rx);
             tx
         }
 
         fn install_interrupt_seen(&self) -> oneshot::Receiver<()> {
             let (tx, rx) = oneshot::channel();
-            *self.interrupt_seen.lock().expect("interrupt lock") = Some(tx);
+            self.state().interrupt_seen = Some(tx);
             rx
         }
 
         fn install_permission_seen(&self) -> oneshot::Receiver<()> {
             let (tx, rx) = oneshot::channel();
-            *self.permission_seen.lock().expect("permission lock") = Some(tx);
+            self.state().permission_seen = Some(tx);
             rx
-        }
-
-        fn recorded_replies(&self) -> Vec<(String, String, dto::PermissionReply)> {
-            self.permission_replies
-                .lock()
-                .expect("permission lock")
-                .clone()
         }
 
         fn install_form_reply_seen(&self) -> oneshot::Receiver<()> {
             let (tx, rx) = oneshot::channel();
-            *self.form_reply_seen.lock().expect("form lock") = Some(tx);
+            self.state().form_reply_seen = Some(tx);
             rx
         }
 
-        fn recorded_form_replies(&self) -> Vec<FormReplyRecord> {
-            self.form_replies.lock().expect("form lock").clone()
-        }
-
-        fn recorded_form_cancels(&self) -> Vec<(String, String, Option<String>)> {
-            self.form_cancels.lock().expect("form lock").clone()
-        }
-
         fn set_models(&self, models: Vec<dto::ModelInfo>) {
-            *self.models.lock().expect("models lock") = Some(models);
+            self.state().models = Some(models);
         }
 
         fn set_session(&self, info: dto::SessionInfo) {
-            *self.session_out.lock().expect("session lock") = Some(info);
-        }
-
-        fn set_session_not_found(&self) {
-            self.session_not_found.store(true, Ordering::SeqCst);
-        }
-
-        fn recorded_get_session_calls(&self) -> Vec<String> {
-            self.get_session_calls
-                .lock()
-                .expect("get_session lock")
-                .clone()
-        }
-
-        fn recorded_set_model_calls(&self) -> Vec<(String, dto::ModelRef)> {
-            self.set_model_calls.lock().expect("set_model lock").clone()
-        }
-
-        fn fail_set_model(&self) {
-            self.set_model_fail.store(true, Ordering::SeqCst);
+            self.state().session_out = Some(info);
         }
 
         fn set_fork(&self, info: dto::SessionInfo) {
-            *self.fork_out.lock().expect("fork lock") = Some(info);
-        }
-
-        fn recorded_forked(&self) -> Vec<String> {
-            self.forked.lock().expect("fork lock").clone()
-        }
-
-        fn fail_fork(&self) {
-            self.fork_fail.store(true, Ordering::SeqCst);
-        }
-
-        fn fork_not_found(&self) {
-            self.fork_not_found.store(true, Ordering::SeqCst);
+            self.state().fork_out = Some(info);
         }
 
         fn set_running_jobs(&self, jobs: Vec<dto::JobInfo>) {
-            *self.running_jobs.lock().expect("jobs lock") = jobs;
+            self.state().running_jobs = jobs;
         }
 
         fn set_running_job_sequence(&self, jobs: Vec<Vec<dto::JobInfo>>) {
-            *self.running_job_sequence.lock().expect("jobs lock") = jobs.into();
+            self.state().running_job_sequence = jobs.into();
         }
 
-        fn fail_jobs(&self, count: usize) {
-            self.job_failures.store(count, Ordering::SeqCst);
-        }
-
-        fn recorded_job_list_calls(&self) -> Vec<String> {
-            self.job_list_calls.lock().expect("jobs lock").clone()
-        }
-
-        fn recorded_cancelled_jobs(&self) -> Vec<String> {
-            self.cancelled_jobs.lock().expect("jobs lock").clone()
+        async fn wait_until(&self, ready: impl Fn(&MockState) -> bool) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !ready(&self.state()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("mock backend did not reach expected state");
         }
     }
 
     impl OpenCodeBackend for MockBackend {
-        fn ensure_ready(&self) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        fn ensure_ready(&self) -> BackendFuture<'_, ()> {
             let error = self.ensure_ready_error();
             Box::pin(async move {
                 match error {
@@ -2556,7 +2365,7 @@ mod tests {
             })
         }
 
-        fn create_session(&self, _cwd: &str) -> BoxFuture<'_, Result<String, anyhow::Error>> {
+        fn create_session(&self, _cwd: &str) -> BackendFuture<'_, String> {
             Box::pin(async { Ok("ses_mock_1".to_string()) })
         }
 
@@ -2567,19 +2376,15 @@ mod tests {
             files: &[dto::PromptFile],
             skills: &[String],
             _resume: Option<bool>,
-        ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
-            self.prompt_bodies.lock().expect("prompt lock").push((
+        ) -> BackendFuture<'_, Option<String>> {
+            self.state().prompt_bodies.push((
                 session_id.to_string(),
                 text.to_string(),
                 files.to_vec(),
                 skills.to_vec(),
             ));
-            let inbox = self.prompt_inbox.lock().expect("inbox lock").clone();
-            let release = self
-                .prompt_release
-                .lock()
-                .expect("prompt release lock")
-                .take();
+            let inbox = self.state().prompt_inbox.clone();
+            let release = self.state().prompt_release.take();
             Box::pin(async move {
                 if let Some(release) = release {
                     release.await?;
@@ -2594,8 +2399,8 @@ mod tests {
             name: &str,
             text: &str,
             files: &[dto::PromptFile],
-        ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
-            self.command_calls.lock().expect("command lock").push((
+        ) -> BackendFuture<'_, Option<String>> {
+            self.state().command_calls.push((
                 session_id.to_string(),
                 name.to_string(),
                 text.to_string(),
@@ -2604,67 +2409,36 @@ mod tests {
             Box::pin(async { Ok(None) })
         }
 
-        fn compact(
-            &self,
-            session_id: &str,
-        ) -> BoxFuture<'_, Result<Option<String>, anyhow::Error>> {
-            self.compact_calls
-                .lock()
-                .expect("compact lock")
-                .push(session_id.to_string());
+        fn compact(&self, session_id: &str) -> BackendFuture<'_, Option<String>> {
+            self.state().compact_calls.push(session_id.to_string());
             Box::pin(async { Ok(None) })
         }
 
-        fn pending_jobs(
-            &self,
-            session_id: &str,
-        ) -> BoxFuture<'_, Result<Vec<dto::JobInfo>, anyhow::Error>> {
-            self.job_list_calls
-                .lock()
-                .expect("jobs lock")
-                .push(session_id.to_string());
-            if self
-                .job_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+        fn pending_jobs(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::JobInfo>> {
+            let mut state = self.state();
+            state.job_list_calls.push(session_id.into());
+            if state.job_failures > 0 {
+                state.job_failures -= 1;
                 return Box::pin(async { Err(anyhow::anyhow!("job lookup failed")) });
             }
-            let jobs = self
+            let jobs = state
                 .running_job_sequence
-                .lock()
-                .expect("jobs lock")
                 .pop_front()
-                .unwrap_or_else(|| self.running_jobs.lock().expect("jobs lock").clone());
+                .unwrap_or_else(|| state.running_jobs.clone());
             Box::pin(async move { Ok(jobs) })
         }
 
-        fn active_sessions(&self) -> BoxFuture<'_, Result<HashSet<String>, anyhow::Error>> {
-            if self
-                .session_active_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Box::pin(async { Err(anyhow::anyhow!("session active lookup failed")) });
-            }
-            let active = self.active_sessions.lock().expect("active lock").clone();
+        fn active_sessions(&self) -> BackendFuture<'_, HashSet<String>> {
+            let active = self.state().active_sessions.clone();
             Box::pin(async move { Ok(active) })
         }
 
-        fn inbox_empty(&self, session_id: &str) -> BoxFuture<'_, Result<bool, anyhow::Error>> {
-            let pending = self
-                .inbox_pending
-                .lock()
-                .expect("inbox lock")
-                .contains(session_id);
+        fn inbox_empty(&self, session_id: &str) -> BackendFuture<'_, bool> {
+            let pending = self.state().inbox_pending.contains(session_id);
             Box::pin(async move { Ok(!pending) })
         }
 
-        fn cancel_inbox_item(
-            &self,
-            session_id: &str,
-            inbox_id: &str,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
+        fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> BackendFuture<'_, ()> {
             let event = dto::SessionEvent::InboxCancelled(dto::InboxDelivered {
                 sessionID: session_id.into(),
                 inboxID: inbox_id.into(),
@@ -2677,23 +2451,19 @@ mod tests {
             &self,
             session_id: &str,
             local_inbox_id: Option<&str>,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            let mut items = self.inbox_items.lock().expect("inbox lock").clone();
+        ) -> BackendFuture<'_, ()> {
+            let mut items = self.state().inbox_items.clone();
             if let Some(local) = local_inbox_id {
                 items.push(local.to_string());
             }
-            let mut cancelled = self.cancelled_inboxes.lock().expect("inbox lock");
-            for inbox_id in items {
-                cancelled.push((session_id.to_string(), inbox_id));
-            }
+            self.state()
+                .cancelled_inboxes
+                .extend(items.into_iter().map(|id| (session_id.to_owned(), id)));
             Box::pin(async { Ok(()) })
         }
 
-        fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.cancelled_jobs
-                .lock()
-                .expect("jobs lock")
-                .push(job_id.to_string());
+        fn cancel_job(&self, job_id: &str) -> BackendFuture<'_, ()> {
+            self.state().cancelled_jobs.push(job_id.to_string());
             Box::pin(async { Ok(()) })
         }
 
@@ -2703,33 +2473,23 @@ mod tests {
             _cwd: &str,
             cursor: Option<u64>,
             _limit: Option<u64>,
-        ) -> BoxFuture<'_, Result<crate::opencode::api::ShellOutput, anyhow::Error>> {
+        ) -> BackendFuture<'_, crate::opencode::api::ShellOutput> {
             let shell_id = shell_id.to_string();
-            let pages = self.shell_pages.lock().expect("shell lock").clone();
-            self.shell_output_calls
-                .lock()
-                .expect("shell lock")
-                .push(shell_id.clone());
+            let pages = self.state().shell_pages.get(&shell_id).cloned();
+            self.state().shell_output_calls.push(shell_id.clone());
             Box::pin(async move {
-                let pages = pages
-                    .get(&shell_id)
-                    .ok_or_else(|| anyhow::anyhow!("unknown shell {shell_id}"))?;
-                let idx = match cursor {
-                    Some(c) => pages
-                        .iter()
-                        .position(|(_, end, _)| *end > c)
-                        .unwrap_or(pages.len().saturating_sub(1)),
-                    None => 0,
-                };
-                if pages.iter().all(|(_, end, _)| Some(*end) <= cursor) {
-                    return Ok(crate::opencode::api::ShellOutput {
-                        output: String::new(),
-                        cursor: cursor.unwrap_or(0),
-                        size: pages.last().map(|(_, _, s)| *s).unwrap_or(0),
-                        truncated: false,
+                let pages = pages.ok_or_else(|| anyhow::anyhow!("unknown shell {shell_id}"))?;
+                let (data, end, size) = pages
+                    .iter()
+                    .find(|(_, end, _)| Some(*end) > cursor)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        (
+                            String::new(),
+                            cursor.unwrap_or_default(),
+                            pages.last().map_or(0, |p| p.2),
+                        )
                     });
-                }
-                let (data, end, size) = pages[idx].clone();
                 Ok(crate::opencode::api::ShellOutput {
                     output: data,
                     cursor: end,
@@ -2738,9 +2498,9 @@ mod tests {
                 })
             })
         }
-        fn interrupt(&self, _session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            let seen = self.interrupt_seen.lock().expect("interrupt lock").take();
-            self.interrupted.store(true, Ordering::SeqCst);
+        fn interrupt(&self, _session_id: &str) -> BackendFuture<'_, ()> {
+            let seen = self.state().interrupt_seen.take();
+            self.state().interrupted = true;
             Box::pin(async move {
                 if let Some(tx) = seen {
                     let _ = tx.send(());
@@ -2749,12 +2509,9 @@ mod tests {
             })
         }
 
-        fn messages(
-            &self,
-            session_id: &str,
-        ) -> BoxFuture<'_, Result<Vec<dto::MessageRecord>, anyhow::Error>> {
-            self.messages_called.store(true, Ordering::SeqCst);
-            if self.session_not_found.load(Ordering::SeqCst) {
+        fn messages(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
+            self.state().messages_called = true;
+            if self.state().session_not_found {
                 let path = format!("/session/{session_id}/message");
                 return Box::pin(async move {
                     Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
@@ -2765,27 +2522,18 @@ mod tests {
                     }))
                 });
             }
-            let out = if self.repeat_messages.load(Ordering::SeqCst) {
-                self.messages_out
-                    .lock()
-                    .expect("messages lock")
-                    .clone()
-                    .unwrap_or_default()
+            let mut state = self.state();
+            let out = if state.repeat_messages {
+                state.messages_out.clone()
             } else {
-                self.messages_out
-                    .lock()
-                    .expect("messages lock")
-                    .take()
-                    .unwrap_or_default()
-            };
+                state.messages_out.take()
+            }
+            .unwrap_or_default();
             Box::pin(async move { Ok(out) })
         }
 
-        fn event_stream(
-            &self,
-            _session_id: &str,
-        ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
-            let ledger = std::mem::take(&mut *self.pending.lock().expect("pending lock"));
+        fn event_stream(&self, _session_id: &str) -> BackendFuture<'_, EventStream> {
+            let ledger = std::mem::take(&mut self.state().pending);
             Box::pin(async move {
                 let live = live_events(self.events_tx.subscribe());
                 Ok(Box::pin(futures_util::stream::iter(ledger).chain(live)) as EventStream)
@@ -2795,7 +2543,7 @@ mod tests {
         fn event_stream_global(
             &self,
             _attached: AttachedSessions,
-        ) -> BoxFuture<'_, Result<EventStream, anyhow::Error>> {
+        ) -> BackendFuture<'_, EventStream> {
             Box::pin(async move { Ok(live_events(self.remote_tx.subscribe())) })
         }
 
@@ -2804,12 +2552,13 @@ mod tests {
             session_id: &str,
             request_id: &str,
             decision: dto::PermissionReply,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.permission_replies
-                .lock()
-                .expect("permission lock")
-                .push((session_id.to_string(), request_id.to_string(), decision));
-            let seen = self.permission_seen.lock().expect("permission lock").take();
+        ) -> BackendFuture<'_, ()> {
+            self.state().permission_replies.push((
+                session_id.to_string(),
+                request_id.to_string(),
+                decision,
+            ));
+            let seen = self.state().permission_seen.take();
             Box::pin(async move {
                 if let Some(tx) = seen {
                     let _ = tx.send(());
@@ -2823,13 +2572,13 @@ mod tests {
             session_id: &str,
             form_id: &str,
             req: &dto::FormReplyRequest,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.form_replies.lock().expect("form lock").push((
+        ) -> BackendFuture<'_, ()> {
+            self.state().form_replies.push((
                 session_id.to_string(),
                 form_id.to_string(),
                 req.answer.clone(),
             ));
-            let seen = self.form_reply_seen.lock().expect("form lock").take();
+            let seen = self.state().form_reply_seen.take();
             Box::pin(async move {
                 if let Some(tx) = seen {
                     let _ = tx.send(());
@@ -2843,8 +2592,8 @@ mod tests {
             session_id: &str,
             form_id: &str,
             message: Option<&str>,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.form_cancels.lock().expect("form lock").push((
+        ) -> BackendFuture<'_, ()> {
+            self.state().form_cancels.push((
                 session_id.to_string(),
                 form_id.to_string(),
                 message.map(str::to_string),
@@ -2853,26 +2602,21 @@ mod tests {
         }
 
         fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
-            let models = self.models.lock().expect("models lock").clone();
+            let models = self.state().models.clone();
             Box::pin(async move { models })
         }
 
         fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
-            let model = self
-                .default_model
-                .lock()
-                .expect("default model lock")
-                .clone();
+            let model = self.state().default_model.clone();
             Box::pin(async move { model })
         }
 
         fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-            let commands = self.commands.lock().expect("commands lock").clone();
-            self.listed_directories
-                .lock()
-                .expect("listed lock")
+            let commands = self.state().commands.clone();
+            self.state()
+                .listed_directories
                 .push(("command".to_string(), directory.to_string()));
-            let gate = self.commands_gate.lock().expect("gate lock").take();
+            let gate = self.state().commands_gate.take();
             Box::pin(async move {
                 if let Some(rx) = gate {
                     let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
@@ -2882,19 +2626,14 @@ mod tests {
         }
 
         fn argument_commands(&self, _directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
-            let commands = self
-                .argument_commands
-                .lock()
-                .expect("argument lock")
-                .clone();
+            let commands = self.state().argument_commands.clone();
             Box::pin(async move { commands })
         }
 
         fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-            let skills = self.skills.lock().expect("skills lock").clone();
-            self.listed_directories
-                .lock()
-                .expect("listed lock")
+            let skills = self.state().skills.clone();
+            self.state()
+                .listed_directories
                 .push(("skill".to_string(), directory.to_string()));
             Box::pin(async move { skills })
         }
@@ -2903,35 +2642,25 @@ mod tests {
             &self,
             directory: Option<&str>,
             cursor: Option<&str>,
-        ) -> BoxFuture<'_, Result<(Vec<dto::SessionInfo>, Option<String>), anyhow::Error>> {
-            self.list_calls
-                .lock()
-                .expect("list lock")
+        ) -> BackendFuture<'_, SessionList> {
+            self.state()
+                .list_calls
                 .push((directory.map(str::to_string), cursor.map(str::to_string)));
-            let out = self.sessions_out.lock().expect("sessions lock").clone();
+            let out = self.state().sessions_out.clone();
             let next = cursor
                 .map(str::to_string)
                 .or_else(|| Some("next-page-token".into()));
             Box::pin(async move { Ok((out.unwrap_or_default(), next)) })
         }
 
-        fn delete_session(&self, session_id: &str) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.deleted
-                .lock()
-                .expect("deleted lock")
-                .push(session_id.to_string());
+        fn delete_session(&self, session_id: &str) -> BackendFuture<'_, ()> {
+            self.state().deleted.push(session_id.to_string());
             Box::pin(async { Ok(()) })
         }
 
-        fn list_children(
-            &self,
-            parent_id: &str,
-        ) -> BoxFuture<'_, Result<Vec<dto::SessionInfo>, anyhow::Error>> {
-            self.child_list_calls
-                .lock()
-                .expect("child list lock")
-                .push(parent_id.to_string());
-            let out = self.children_out.lock().expect("children lock").clone();
+        fn list_children(&self, parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>> {
+            self.state().child_list_calls.push(parent_id.to_string());
+            let out = self.state().children_out.clone();
             Box::pin(async move { Ok(out.unwrap_or_default()) })
         }
 
@@ -2939,18 +2668,12 @@ mod tests {
             &self,
             session_id: &str,
             boundary: Option<dto::ForkBoundary>,
-        ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>> {
-            self.fork_boundaries
-                .lock()
-                .expect("fork boundaries lock")
-                .push(boundary);
-            self.forked
-                .lock()
-                .expect("fork lock")
-                .push(session_id.to_string());
-            let out = self.fork_out.lock().expect("fork lock").clone();
-            let fail = self.fork_fail.load(Ordering::SeqCst);
-            if self.fork_not_found.load(Ordering::SeqCst) {
+        ) -> BackendFuture<'_, dto::SessionInfo> {
+            self.state().fork_boundaries.push(boundary);
+            self.state().forked.push(session_id.to_string());
+            let out = self.state().fork_out.clone();
+            let fail = self.state().fork_fail;
+            if self.state().fork_not_found {
                 let path = format!("/session/{session_id}/fork");
                 return Box::pin(async move {
                     Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
@@ -2970,12 +2693,9 @@ mod tests {
             })
         }
 
-        fn agents(
-            &self,
-            _directory: &str,
-        ) -> BoxFuture<'_, Result<Vec<dto::AgentInfo>, anyhow::Error>> {
-            let fail = self.agents_fail.load(Ordering::SeqCst);
-            let out = self.agents_out.lock().expect("agents lock").clone();
+        fn agents(&self, _directory: &str) -> BackendFuture<'_, Vec<dto::AgentInfo>> {
+            let fail = self.state().agents_fail;
+            let out = self.state().agents_out.clone();
             Box::pin(async move {
                 if fail {
                     Err(anyhow::anyhow!("mock agents fetch failure"))
@@ -2985,39 +2705,23 @@ mod tests {
             })
         }
 
-        fn set_agent(
-            &self,
-            session_id: &str,
-            agent: &str,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.set_agent_calls
-                .lock()
-                .expect("set_agent lock")
+        fn set_agent(&self, session_id: &str, agent: &str) -> BackendFuture<'_, ()> {
+            self.state()
+                .set_agent_calls
                 .push((session_id.to_string(), agent.to_string()));
             Box::pin(async { Ok(()) })
         }
 
-        fn view_terminal(
-            &self,
-            session_id: &str,
-            message_id: &str,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.viewed_terminals
-                .lock()
-                .expect("viewed terminals lock")
+        fn view_terminal(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
+            self.state()
+                .viewed_terminals
                 .push((session_id.to_owned(), message_id.to_owned()));
             Box::pin(async { Ok(()) })
         }
 
-        fn get_session(
-            &self,
-            session_id: &str,
-        ) -> BoxFuture<'_, Result<dto::SessionInfo, anyhow::Error>> {
-            self.get_session_calls
-                .lock()
-                .expect("get_session lock")
-                .push(session_id.to_string());
-            if self.session_not_found.load(Ordering::SeqCst) {
+        fn get_session(&self, session_id: &str) -> BackendFuture<'_, dto::SessionInfo> {
+            self.state().get_session_calls.push(session_id.to_string());
+            if self.state().session_not_found {
                 let path = format!("/session/{session_id}");
                 return Box::pin(async move {
                     Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
@@ -3028,22 +2732,17 @@ mod tests {
                     }))
                 });
             }
-            let out = self.session_out.lock().expect("session lock").clone();
+            let out = self.state().session_out.clone();
             Box::pin(async move {
                 out.ok_or_else(|| anyhow::anyhow!("mock get_session not configured"))
             })
         }
 
-        fn set_model(
-            &self,
-            session_id: &str,
-            model: &dto::ModelRef,
-        ) -> BoxFuture<'_, Result<(), anyhow::Error>> {
-            self.set_model_calls
-                .lock()
-                .expect("set_model lock")
+        fn set_model(&self, session_id: &str, model: &dto::ModelRef) -> BackendFuture<'_, ()> {
+            self.state()
+                .set_model_calls
                 .push((session_id.to_string(), model.clone()));
-            let fail = self.set_model_fail.load(Ordering::SeqCst);
+            let fail = self.state().set_model_fail;
             Box::pin(async move {
                 if fail {
                     Err(anyhow::anyhow!("mock set_model failure"))
@@ -3077,15 +2776,8 @@ mod tests {
                 assistantMessageID: "msg_mock_1".into(),
                 ordinal: Some(0),
             }));
-            backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: SID.into(),
-                    assistantMessageID: "msg_mock_1".into(),
-                    ordinal: Some(0),
-                },
-                delta: "hello from the bridge".into(),
-            }));
-            push_turn_end(&backend, SID);
+            backend.push(text_delta(SID, "msg_mock_1", "hello from the bridge"));
+            backend.push(execution_succeeded(SID));
 
             let prompt_req = request(&cx, text_prompt(sid.clone(), "write a file")).await?;
 
@@ -3122,19 +2814,13 @@ mod tests {
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
 
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
 
             let pending = cx.send_request(text_prompt(sid.clone(), "review this"));
             let mut response = tokio::spawn(pending.block_task());
 
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(!backend.recorded_job_list_calls().is_empty());
+            backend.wait_until(|s| !s.job_list_calls.is_empty()).await;
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), &mut response)
                     .await
@@ -3146,10 +2832,8 @@ mod tests {
             backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
                 info: job("ses_child", "job_review", "completed"),
             }));
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
 
             let response = tokio::time::timeout(Duration::from_secs(3), &mut response)
                 .await
@@ -3157,7 +2841,7 @@ mod tests {
                 .expect("prompt task panicked")
                 .expect("prompt failed");
             assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
-            assert!(backend.recorded_job_list_calls().len() >= 2);
+            assert!(backend.state().job_list_calls.len() >= 2);
             Ok(())
         })
         .await;
@@ -3170,32 +2854,19 @@ mod tests {
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
 
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
 
             let pending = cx.send_request(text_prompt(sid, "review this"));
             let mut response = tokio::spawn(pending.block_task());
 
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(!backend.recorded_job_list_calls().is_empty());
+            backend.wait_until(|s| !s.job_list_calls.is_empty()).await;
 
             backend.set_running_jobs(Vec::new());
             backend.push(dto::SessionEvent::JobUpdated(dto::JobUpdated {
                 info: job("ses_mock_1", "job_review", "completed"),
             }));
-            backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_tail".into(),
-                    ordinal: Some(0),
-                },
-                delta: "tail".into(),
-            }));
+            backend.push(text_delta("ses_mock_1", "msg_tail", "tail"));
 
             let response = tokio::time::timeout(Duration::from_secs(3), &mut response)
                 .await
@@ -3211,29 +2882,16 @@ mod tests {
     #[tokio::test]
     async fn active_root_and_pending_inbox_block_completion() {
         let backend = MockBackend::new();
-        backend
-            .active_sessions
-            .lock()
-            .expect("active lock")
-            .insert("ses_mock_1".into());
-        backend
-            .inbox_pending
-            .lock()
-            .expect("inbox lock")
-            .insert("ses_mock_1".into());
+        backend.state().active_sessions.insert("ses_mock_1".into());
+        backend.state().inbox_pending.insert("ses_mock_1".into());
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
             let pending = cx.send_request(text_prompt(sid, "quiescence"));
             let mut response = tokio::spawn(pending.block_task());
 
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            backend.wait_until(|s| !s.job_list_calls.is_empty()).await;
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), &mut response)
                     .await
@@ -3241,13 +2899,9 @@ mod tests {
                 "active root must block completion"
             );
 
-            backend
-                .active_sessions
-                .lock()
-                .expect("active lock")
-                .remove("ses_mock_1");
+            backend.state().active_sessions.remove("ses_mock_1");
             let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_job_list_calls().len() < 2 && Instant::now() < deadline {
+            while backend.state().job_list_calls.len() < 2 && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(
@@ -3257,11 +2911,7 @@ mod tests {
                 "pending inbox must block completion"
             );
 
-            backend
-                .inbox_pending
-                .lock()
-                .expect("inbox lock")
-                .remove("ses_mock_1");
+            backend.state().inbox_pending.remove("ses_mock_1");
             let response = tokio::time::timeout(Duration::from_secs(3), &mut response)
                 .await
                 .expect("quiescent turn did not finish")
@@ -3278,22 +2928,13 @@ mod tests {
         let backend = MockBackend::new();
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
             let feeder = tokio::spawn({
                 let backend = Arc::clone(&backend);
                 async move {
                     for _ in 0..30 {
-                        backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                            base: dto::OrdinalRef {
-                                sessionID: "ses_other".into(),
-                                assistantMessageID: "msg_other".into(),
-                                ordinal: Some(0),
-                            },
-                            delta: "foreign".into(),
-                        }));
+                        backend.push(text_delta("ses_other", "msg_other", "foreign"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
@@ -3315,17 +2956,15 @@ mod tests {
     #[tokio::test]
     async fn transient_job_lookup_failure_keeps_turn_open() {
         let backend = MockBackend::new();
-        backend.fail_jobs(4);
+        backend.state().job_failures = 4;
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
 
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
             let response = request(&cx, text_prompt(sid, "retry jobs")).await?;
             assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
-            assert!(backend.recorded_job_list_calls().len() >= 3);
+            assert!(backend.state().job_list_calls.len() >= 3);
             Ok(())
         })
         .await;
@@ -3559,7 +3198,7 @@ mod tests {
     #[tokio::test]
     async fn session_read_unknown_session_reports_not_found() {
         let backend = MockBackend::new();
-        backend.set_session_not_found();
+        backend.state().session_not_found = true;
 
         run_client(&backend, async move |_, _, cx| {
             initialize(&cx).await?;
@@ -3612,18 +3251,11 @@ mod tests {
                 .await
                 .expect("cancel handler must trigger backend.interrupt");
             assert!(
-                backend.interrupted.load(Ordering::SeqCst),
+                backend.state().interrupted,
                 "backend interrupt must have been called"
             );
 
-            backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_mock_1".into(),
-                    ordinal: Some(0),
-                },
-                delta: "never rendered".into(),
-            }));
+            backend.push(text_delta("ses_mock_1", "msg_mock_1", "never rendered"));
             backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
@@ -3637,13 +3269,6 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_latch_does_not_poison_the_next_turn() {
-        async fn wait_for_prompts(backend: &MockBackend, n: usize) {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().len() < n && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-
         let backend = MockBackend::new();
         let svc = Arc::new(
             AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(50)),
@@ -3665,15 +3290,15 @@ mod tests {
                     let sid = new_session(&cx, test_cwd()).await?;
 
                     let p1 = cx.send_request(text_prompt(sid.clone(), "turn one"));
-                    wait_for_prompts(&backend, 1).await;
+                    backend.wait_until(|s| !s.prompt_bodies.is_empty()).await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
                     let _ = tokio::time::timeout(Duration::from_secs(5), interrupt_seen).await;
                     backend.push(step_ended("ses_mock_1", "msg_cancel", None));
                     let r1 = p1.block_task().await?;
 
                     let p2 = cx.send_request(text_prompt(sid.clone(), "turn two"));
-                    wait_for_prompts(&backend, 2).await;
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.wait_until(|s| s.prompt_bodies.len() >= 2).await;
+                    backend.push(execution_succeeded("ses_mock_1"));
                     let r2 = p2.block_task().await?;
 
                     stops
@@ -3681,7 +3306,7 @@ mod tests {
                         .expect("stops lock")
                         .extend([r1.stop_reason, r2.stop_reason]);
                     prompts.store(
-                        backend.recorded_prompt_bodies().len(),
+                        backend.state().prompt_bodies.len(),
                         std::sync::atomic::Ordering::SeqCst,
                     );
                     Ok(())
@@ -3718,22 +3343,15 @@ mod tests {
             let sid = new_session(&cx, test_cwd()).await?;
 
             let pending = cx.send_request(text_prompt(sid.clone(), "cancel this"));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(!backend.recorded_prompt_bodies().is_empty());
+            backend.wait_until(|s| !s.prompt_bodies.is_empty()).await;
 
             cx.send_notification(CancelNotification::new(sid))?;
             tokio::time::timeout(Duration::from_secs(3), interrupt_seen)
                 .await
                 .expect("interrupt was not called")
                 .expect("interrupt signal dropped");
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_cancelled_jobs().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_review"]);
+            backend.wait_until(|s| !s.cancelled_jobs.is_empty()).await;
+            assert_eq!(backend.state().cancelled_jobs, vec!["job_review"]);
 
             backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
@@ -3748,7 +3366,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_uses_observed_jobs_when_lookup_fails() {
         let backend = MockBackend::new();
-        backend.fail_jobs(100);
+        backend.state().job_failures = 100;
         let svc = Arc::new(
             AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(500)),
         );
@@ -3761,16 +3379,10 @@ mod tests {
                 info: job("ses_mock_1", "job_observed", "running"),
             }));
             let pending = cx.send_request(text_prompt(sid.clone(), "cancel observed job"));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            backend.wait_until(|s| !s.prompt_bodies.is_empty()).await;
             cx.send_notification(CancelNotification::new(sid))?;
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_cancelled_jobs().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_observed"]);
+            backend.wait_until(|s| !s.cancelled_jobs.is_empty()).await;
+            assert_eq!(backend.state().cancelled_jobs, vec!["job_observed"]);
             backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
             }));
@@ -3790,16 +3402,10 @@ mod tests {
         );
         run_service(svc, backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
             let pending = cx.send_request(text_prompt(sid.clone(), "cancel poll"));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_job_list_calls().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(!backend.recorded_job_list_calls().is_empty());
+            backend.wait_until(|s| !s.job_list_calls.is_empty()).await;
             cx.send_notification(CancelNotification::new(sid))?;
             backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                 sessionID: "ses_mock_1".into(),
@@ -3822,16 +3428,12 @@ mod tests {
         run_service(svc, backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
             let pending = cx.send_request(text_prompt(sid.clone(), "queued"));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_prompt_bodies().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            backend.wait_until(|s| !s.prompt_bodies.is_empty()).await;
             cx.send_notification(CancelNotification::new(sid))?;
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while backend.recorded_cancelled_inboxes().is_empty() && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let cancelled = backend.recorded_cancelled_inboxes();
+            backend
+                .wait_until(|s| !s.cancelled_inboxes.is_empty())
+                .await;
+            let cancelled = backend.state().cancelled_inboxes.clone();
             assert_eq!(cancelled.len(), 2);
             assert!(cancelled.contains(&("ses_mock_1".into(), "inbox_pending".into())));
             assert!(cancelled.contains(&("ses_mock_1".into(), "inbox_extra".into())));
@@ -3925,19 +3527,11 @@ mod tests {
                     let sid = new_session(&cx, fixture_cwd()).await?;
 
                     backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_mock_1".into(),
-                            id: "call_42b2e3814e6a4745a9d2aa1e".into(),
-                        },
+                        base: tool_ref("ses_mock_1", "msg_mock_1", "call_42b2e3814e6a4745a9d2aa1e"),
                         text: r#"{"command": "echo hi"}"#.into(),
                     }));
                     backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_mock_1".into(),
-                            id: "call_42b2e3814e6a4745a9d2aa1e".into(),
-                        },
+                        base: tool_ref("ses_mock_1", "msg_mock_1", "call_42b2e3814e6a4745a9d2aa1e"),
                         input: serde_json::json!({"command": "echo hi", "description": "greet"}),
                         executed: None,
                     }));
@@ -3947,11 +3541,7 @@ mod tests {
                         "echo hi",
                     ));
                     backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_mock_1".into(),
-                            id: "call_2".into(),
-                        },
+                        base: tool_ref("ses_mock_1", "msg_mock_1", "call_2"),
                         text: r#"{"command": "echo bye"}"#.into(),
                     }));
                     backend.push(dto::SessionEvent::PermissionAsked(dto::PermissionAsked {
@@ -3972,7 +3562,7 @@ mod tests {
                             id: "call_2".into(),
                         }),
                     }));
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(&cx, text_prompt(sid.clone(), "run echo")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -3985,7 +3575,7 @@ mod tests {
         outcome.expect("client run ok");
 
         assert_eq!(
-            backend.recorded_replies(),
+            backend.state().permission_replies,
             vec![
                 (
                     "ses_mock_1".to_string(),
@@ -4078,7 +3668,7 @@ mod tests {
 
                     backend.push(asked_frame("per_c1", "call_c1", "rm -rf /"));
                     backend.push(asked_frame("per_c2", "call_c2", "sudo rm -rf /"));
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(&cx, text_prompt(sid.clone(), "run commands")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -4091,7 +3681,7 @@ mod tests {
         outcome.expect("client run ok");
 
         assert_eq!(
-            backend.recorded_replies(),
+            backend.state().permission_replies,
             vec![
                 (
                     "ses_mock_1".to_string(),
@@ -4151,7 +3741,7 @@ mod tests {
                             reply: Some("once".into()),
                         },
                     ));
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(
                         &cx,
@@ -4174,7 +3764,7 @@ mod tests {
             "no client request for the echo"
         );
         assert!(
-            backend.recorded_replies().is_empty(),
+            backend.state().permission_replies.is_empty(),
             "no reply forwarded for the echo"
         );
     }
@@ -4278,14 +3868,7 @@ mod tests {
     }
 
     fn child_tool_started(id: &str) -> dto::SessionEvent {
-        dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-            base: dto::ToolRef {
-                sessionID: "ses_child_1".into(),
-                assistantMessageID: "msg_c1".into(),
-                id: id.into(),
-            },
-            name: "grep".into(),
-        })
+        tool_started(tool_ref("ses_child_1", "msg_c1", id), "grep")
     }
 
     #[tokio::test]
@@ -4306,39 +3889,20 @@ mod tests {
                     .send_request(text_prompt(ns.session_id.clone(), "use the subagent"))
                     .block_task();
 
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
-                    name: "subagent".into(),
-                }));
+                backend.push(tool_started(tool_ref(&parent, "msg_p1", "call_task_1"), "subagent"));
                 backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     text: "{\"agent\": \"explorer\", \"description\": \"List the repo\", \"prompt\": \"go\"}"
                         .to_string(),
                 }));
                 backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     input: serde_json::json!({"agent": "explorer", "description": "List the repo", "prompt": "go"}),
                     executed: Some(false),
                 }));
                 backend.push(child_created(&parent));
                 backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     metadata: Some(dto::ToolProgressMeta {
                         sessionID: Some("ses_child_1".into()),
                         status: Some("running".into()),
@@ -4346,32 +3910,18 @@ mod tests {
                     }),
                 }));
                 backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     content: Some(vec![dto::ToolContent::Text {
                         text: "dispatched".into(),
                     }]),
                     metadata: None,
                     executed: None,
                 }));
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
 
-                backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_in_child".into(),
-                    sessionID: Some("ses_child_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some("You are a subagent spawned by another session.\ngo".into()),
-                            files: None,
-                        }),
-                    }),
-                }));
+                backend.push(enqueued("ses_child_1", "msg_in_child", "user", "You are a subagent spawned by another session.\ngo"));
                 backend.push(child_tool_started("call_c1"));
-                push_turn_end(&backend, "ses_child_1");
+                backend.push(execution_succeeded("ses_child_1"));
                 wait_for(&collected, |n| {
                     n.iter().any(|x| {
                         matches!(&x.update, acp::SessionUpdate::UserMessageChunk(c)
@@ -4458,39 +4008,20 @@ mod tests {
                 let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
                 let parent = ns.session_id.0.as_ref().to_string();
 
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
-                    name: "subagent".into(),
-                }));
+                backend.push(tool_started(tool_ref(&parent, "msg_p1", "call_task_1"), "subagent"));
                 backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     text: "{\"agent\": \"explorer\", \"description\": \"List the repo\", \"prompt\": \"go\"}"
                         .to_string(),
                 }));
                 backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     input: serde_json::json!({"agent": "explorer", "description": "List the repo", "prompt": "go"}),
                     executed: Some(false),
                 }));
                 backend.push(child_created(&parent));
                 backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     metadata: Some(dto::ToolProgressMeta {
                         sessionID: Some("ses_child_1".into()),
                         status: Some("running".into()),
@@ -4498,18 +4029,14 @@ mod tests {
                     }),
                 }));
                 backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     content: Some(vec![dto::ToolContent::Text {
                         text: "dispatched".into(),
                     }]),
                     metadata: None,
                     executed: None,
                 }));
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
 
                 let resp = request(&cx, text_prompt(ns.session_id.clone(), "use the subagent")).await?;
                 assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
@@ -4524,9 +4051,7 @@ mod tests {
                 );
 
                 backend.remote_push(child_created(&parent));
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_child_1".into(),
-                }));
+                backend.remote_push(execution_succeeded("ses_child_1"));
                 wait_for(&collected, |n| {
                     n.iter().any(|x| {
                         matches!(
@@ -4578,39 +4103,6 @@ mod tests {
         );
     }
 
-    fn make_git_repo(tag: &str) -> (crate::git_add::tempdir_guard::TempDir, std::path::PathBuf) {
-        let dir = crate::git_add::tempdir_guard::TempDir::new(tag);
-        let out = std::process::Command::new("git")
-            .arg("init")
-            .arg("-q")
-            .arg(&dir.path)
-            .output()
-            .expect("git init runs in tests");
-        assert!(out.status.success(), "git init failed");
-        let path = dir.path.clone();
-        (dir, path)
-    }
-
-    fn staged_files(repo: &std::path::Path) -> Vec<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args([
-                "-c",
-                "diff.renames=false",
-                "diff",
-                "--cached",
-                "--name-only",
-            ])
-            .output()
-            .expect("git diff runs in tests");
-        assert!(out.status.success());
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-
     fn step_ended(session: &str, msg: &str, files: Option<Vec<&str>>) -> dto::SessionEvent {
         dto::SessionEvent::StepEnded(dto::StepEnded {
             session: dto::SessionRef {
@@ -4637,7 +4129,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_stages_previous_turn_write_on_next_prompt() {
-        let (_guard, repo) = make_git_repo("zed-git-add-1");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -4654,7 +4146,7 @@ mod tests {
                 backend.push(step_ended(&parent, "msg_1", Some(vec!["notes.txt"])));
                 backend.push(step_ended(&parent, "msg_2", Some(vec!["notes.txt"])));
                 std::fs::write(repo.join("notes.txt"), "hello2").unwrap();
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn one")).await?;
 
                 assert!(
@@ -4664,7 +4156,7 @@ mod tests {
 
                 std::fs::write(repo.join("unrelated.txt"), "user manual edit").unwrap();
 
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert_eq!(staged_files(&repo), vec!["notes.txt"]);
                 Ok(())
@@ -4675,7 +4167,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_interrupted_step_without_files_stages_nothing() {
-        let (_guard, repo) = make_git_repo("zed-git-add-2");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -4690,9 +4182,9 @@ mod tests {
                 let parent = sid.0.as_ref().to_string();
 
                 backend.push(step_ended(&parent, "msg_1", None));
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn one")).await?;
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert!(
                     staged_files(&repo).is_empty(),
@@ -4706,7 +4198,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_child_writes_stage_under_parent_prompt() {
-        let (_guard, repo) = make_git_repo("zed-git-add-3");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("child.txt"), "a").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -4720,47 +4212,35 @@ mod tests {
                 let sid = ns.session_id.clone();
                 let parent = sid.0.as_ref().to_string();
 
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
-                    name: "subagent".into(),
-                }));
+                backend.push(tool_started(
+                    tool_ref(&parent, "msg_p1", "call_task_1"),
+                    "subagent",
+                ));
                 backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     input: serde_json::json!({"agent": "explorer", "prompt": "go"}),
                     executed: Some(false),
                 }));
                 backend.push(child_created(&parent));
                 backend.push(step_ended("ses_child_1", "msg_c1", Some(vec!["child.txt"])));
                 std::fs::write(repo.join("child.txt"), "b").unwrap();
-                push_turn_end(&backend, "ses_child_1");
+                backend.push(execution_succeeded("ses_child_1"));
                 backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: parent.clone(),
-                        assistantMessageID: "msg_p1".into(),
-                        id: "call_task_1".into(),
-                    },
+                    base: tool_ref(&parent, "msg_p1", "call_task_1"),
                     content: Some(vec![dto::ToolContent::Text {
                         text: "done".into(),
                     }]),
                     metadata: None,
                     executed: None,
                 }));
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn one")).await?;
                 assert!(
                     staged_files(&repo).is_empty(),
                     "the first prompt stages nothing"
                 );
 
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert_eq!(
                     staged_files(&repo),
@@ -4775,7 +4255,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_flag_off_never_stages() {
-        let (_guard, repo) = make_git_repo("zed-git-add-4");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
         let svc = backend.service();
@@ -4791,9 +4271,9 @@ mod tests {
 
                 backend.push(step_ended(&parent, "msg_1", Some(vec!["notes.txt"])));
                 std::fs::write(repo.join("notes.txt"), "hello2").unwrap();
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn one")).await?;
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert!(staged_files(&repo).is_empty(), "flag off ⇒ never stage");
                 Ok(())
@@ -4804,7 +4284,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_failure_retains_then_recovers() {
-        let (_guard, repo) = make_git_repo("zed-git-add-5");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -4820,11 +4300,11 @@ mod tests {
 
                 backend.push(step_ended(&parent, "msg_1", Some(vec!["a.txt"])));
                 std::fs::write(repo.join("a.txt"), "hello2").unwrap();
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn one")).await?;
 
                 std::fs::write(repo.join(".git/index.lock"), "held").unwrap();
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn two")).await?;
                 assert!(
                     staged_files(&repo).is_empty(),
@@ -4832,7 +4312,7 @@ mod tests {
                 );
 
                 std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
-                push_turn_end(&backend, &parent);
+                backend.push(execution_succeeded(&parent));
                 request(&cx, text_prompt(sid.clone(), "turn three")).await?;
                 assert_eq!(
                     staged_files(&repo),
@@ -4847,7 +4327,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_remote_prompt_stages_previous_remote_turn() {
-        let (_guard, repo) = make_git_repo("zed-git-add-6");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("r.txt"), "hello").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -4862,23 +4342,9 @@ mod tests {
                 wait_for_listener(&backend).await;
 
                 let enqueue = |id: &str, text: &str| {
-                    backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                        inboxID: id.into(),
-                        sessionID: Some("ses_mock_1".into()),
-                        item: Some(dto::InboxEventItem {
-                            kind: Some("user".into()),
-                            payload: Some(dto::InboxPayload {
-                                text: Some(text.into()),
-                                files: None,
-                            }),
-                        }),
-                    }));
+                    backend.remote_push(enqueued("ses_mock_1", id, "user", text));
                 };
-                let start = || {
-                    backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                        sessionID: "ses_mock_1".into(),
-                    }))
-                };
+                let start = || backend.remote_push(execution_started("ses_mock_1"));
                 enqueue("msg_remote_1", "remote turn one");
                 start();
                 backend.remote_deliver("ses_mock_1", "msg_remote_1");
@@ -4898,9 +4364,7 @@ mod tests {
                     "a steer does not stage current writes"
                 );
 
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
+                backend.remote_push(execution_succeeded("ses_mock_1"));
 
                 enqueue("msg_remote_2", "remote turn two");
                 start();
@@ -4925,7 +4389,7 @@ mod tests {
 
     #[tokio::test]
     async fn synthetic_inbox_default_off_skips_rendering_and_never_stages() {
-        let (_guard, repo) = make_git_repo("zed-git-add-8");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "v1").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -4938,24 +4402,10 @@ mod tests {
 
             backend.remote_push(step_ended("ses_mock_1", "msg_s1", Some(vec!["a.txt"])));
             std::fs::write(repo.join("a.txt"), "v2").unwrap();
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
 
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_syn_1".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("synthetic".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("<shell id=\"sh_1\" state=\"completed\" command=\"sleep 2\">\ndone\n</shell>".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(enqueued("ses_mock_1", "msg_syn_1", "synthetic", "<shell id=\"sh_1\" state=\"completed\" command=\"sleep 2\">\ndone\n</shell>"));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
             std::thread::sleep(Duration::from_millis(150));
             assert!(
                 staged_files(&repo).is_empty(),
@@ -4963,20 +4413,8 @@ mod tests {
             );
 
             std::fs::remove_file(repo.join("a.txt")).unwrap();
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_user_1".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("real prompt".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(enqueued("ses_mock_1", "msg_user_1", "user", "real prompt"));
+            backend.remote_push(execution_started("ses_mock_1"));
             backend.remote_deliver("ses_mock_1", "msg_user_1");
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
@@ -5002,7 +4440,7 @@ mod tests {
 
     #[tokio::test]
     async fn synthetic_inbox_renders_with_flag_and_compaction_move_skip_always() {
-        let (_guard, repo) = make_git_repo("zed-git-add-9");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "v1").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(
@@ -5019,65 +4457,19 @@ mod tests {
 
             backend.remote_push(step_ended("ses_mock_1", "msg_s1", Some(vec!["a.txt"])));
             std::fs::write(repo.join("a.txt"), "v2").unwrap();
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
 
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_syn_2".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("synthetic".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("background bash completed".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_compact_1".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("compaction".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("compact summary".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_move_1".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("move".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("moved elsewhere".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(enqueued("ses_mock_1", "msg_syn_2", "synthetic", "background bash completed"));
+            backend.remote_push(enqueued("ses_mock_1", "msg_compact_1", "compaction", "compact summary"));
+            backend.remote_push(enqueued("ses_mock_1", "msg_move_1", "move", "moved elsewhere"));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
             std::thread::sleep(Duration::from_millis(150));
             assert!(
                 staged_files(&repo).is_empty(),
                 "neither synthetic nor compaction/move items ever stage"
             );
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: "msg_user_2".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("real prompt".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(enqueued("ses_mock_1", "msg_user_2", "user", "real prompt"));
+            backend.remote_push(execution_started("ses_mock_1"));
             backend.remote_deliver("ses_mock_1", "msg_user_2");
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
@@ -5116,7 +4508,7 @@ mod tests {
 
     #[tokio::test]
     async fn zed_git_add_registered_child_continuation_inbox_never_stages() {
-        let (_guard, repo) = make_git_repo("zed-git-add-7");
+        let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("c.txt"), "hello").unwrap();
         let backend = MockBackend::new();
         let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
@@ -5135,20 +4527,8 @@ mod tests {
             wait_for_listener(&backend).await;
 
             backend.remote_push(step_ended("ses_child_1", "msg_c1", Some(vec!["c.txt"])));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_child_1".into(),
-            }));
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_dispatch".into(),
-                sessionID: Some("ses_child_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("continue".into()),
-                        files: None,
-                    }),
-                }),
-            }));
+            backend.remote_push(execution_succeeded("ses_child_1"));
+            backend.remote_push(enqueued("ses_child_1", "msg_dispatch", "user", "continue"));
             backend.remote_deliver("ses_child_1", "msg_dispatch");
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
@@ -5176,46 +4556,23 @@ mod tests {
                             .subagents(acp::SubagentCapabilities::new()),
                     ),
                 ).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd())).await?.session_id;
 
             let parent = sid.0.as_ref().to_string();
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p1".into(),
-                    id: "call_task_1".into(),
-                },
-                name: "subagent".into(),
-            }));
+            backend.push(tool_started(tool_ref(&parent, "msg_p1", "call_task_1"), "subagent"));
             backend.push(dto::SessionEvent::ToolInputEnded(dto::ToolInputEnded {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p1".into(),
-                    id: "call_task_1".into(),
-                },
+                base: tool_ref(&parent, "msg_p1", "call_task_1"),
                 text: "{\"agent\": \"explorer\", \"description\": \"List the repo\", \"prompt\": \"go\"}"
                     .to_string(),
             }));
             backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p1".into(),
-                    id: "call_task_1".into(),
-                },
+                base: tool_ref(&parent, "msg_p1", "call_task_1"),
                 input: serde_json::json!({"agent": "explorer", "description": "List the repo", "prompt": "go"}),
                 executed: Some(false),
             }));
             backend.push(child_created(&parent));
-            let continuation = dto::ToolRef {
-                sessionID: parent.clone(),
-                assistantMessageID: "msg_p1".into(),
-                id: "call_continue".into(),
-            };
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: continuation.clone(),
-                name: "task".into(),
-            }));
+            let continuation = tool_ref(&parent, "msg_p1", "call_continue");
+            backend.push(tool_started(continuation.clone(), "task"));
             backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
                 base: continuation.clone(),
                 input: serde_json::json!({"sessionID": "ses_child_1", "prompt": "continue"}),
@@ -5227,49 +4584,27 @@ mod tests {
                 metadata: None,
                 executed: None,
             }));
-            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_in_child".into(),
-                sessionID: Some("ses_child_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("You are a subagent spawned by another session.\ngo".into()),
-                        files: None,
-                    }),
-                }),
-            }));
+            backend.push(enqueued("ses_child_1", "msg_in_child", "user", "You are a subagent spawned by another session.\ngo"));
             backend.push(child_tool_started("call_c1"));
             backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    id: "call_c1".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c1", "call_c1"),
                 input: serde_json::json!({ "pattern": "**/*.rs" }),
                 executed: Some(false),
             }));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    id: "call_c1".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c1", "call_c1"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            push_turn_end(&backend, "ses_child_1");
+            backend.push(execution_succeeded("ses_child_1"));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p1".into(),
-                    id: "call_task_1".into(),
-                },
+                base: tool_ref(&parent, "msg_p1", "call_task_1"),
                 content: Some(vec![dto::ToolContent::Text { text: "found it".into() }]),
                 metadata: None,
                 executed: None,
             }));
-            push_turn_end(&backend, &parent);
+            backend.push(execution_succeeded(&parent));
 
             let prompt_req = request(&cx, text_prompt(sid.clone(), "use the subagent")).await?;
             assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -5509,65 +4844,40 @@ mod tests {
             let sid = new_session(&cx, test_cwd()).await?;
             let parent = sid.0.as_ref().to_string();
 
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p1".into(),
-                    id: "call_task_1".into(),
-                },
-                name: "task".into(),
-            }));
+            backend.push(tool_started(
+                tool_ref(&parent, "msg_p1", "call_task_1"),
+                "task",
+            ));
             backend.push(child_created(&parent));
-            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_in_child".into(),
-                sessionID: Some("ses_child_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("first task".into()),
-                        files: None,
-                    }),
-                }),
-            }));
+            backend.push(enqueued(
+                "ses_child_1",
+                "msg_in_child",
+                "user",
+                "first task",
+            ));
             backend.push(child_tool_started("call_c1"));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    id: "call_c1".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c1", "call_c1"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p1".into(),
-                    id: "call_task_1".into(),
-                },
+                base: tool_ref(&parent, "msg_p1", "call_task_1"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            push_turn_end(&backend, &parent);
+            backend.push(execution_succeeded(&parent));
             let resp = request(&cx, text_prompt(sid.clone(), "turn one")).await?;
             assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
 
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p2".into(),
-                    id: "call_task_2".into(),
-                },
-                name: "subagent".into(),
-            }));
+            backend.push(tool_started(
+                tool_ref(&parent, "msg_p2", "call_task_2"),
+                "subagent",
+            ));
             backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p2".into(),
-                    id: "call_task_2".into(),
-                },
+                base: tool_ref(&parent, "msg_p2", "call_task_2"),
                 input: serde_json::json!({
                     "agent": "explorer",
                     "prompt": "continue",
@@ -5575,40 +4885,22 @@ mod tests {
                 }),
                 executed: Some(false),
             }));
-            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_in_child2".into(),
-                sessionID: Some("ses_child_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("continue".into()),
-                        files: None,
-                    }),
-                }),
-            }));
+            backend.push(enqueued("ses_child_1", "msg_in_child2", "user", "continue"));
             backend.push(child_tool_started("call_c2"));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c2".into(),
-                    id: "call_c2".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c2", "call_c2"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            push_turn_end(&backend, "ses_child_1");
+            backend.push(execution_succeeded("ses_child_1"));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: parent.clone(),
-                    assistantMessageID: "msg_p2".into(),
-                    id: "call_task_2".into(),
-                },
+                base: tool_ref(&parent, "msg_p2", "call_task_2"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            push_turn_end(&backend, &parent);
+            backend.push(execution_succeeded(&parent));
             let resp = request(&cx, text_prompt(sid.clone(), "turn two")).await?;
             assert_eq!(resp.stop_reason, acp::StopReason::EndTurn);
             Ok(())
@@ -5720,7 +5012,7 @@ mod tests {
                             id: "call_c1".into(),
                         }),
                     }));
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(&cx, text_prompt(sid.clone(), "run")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -5742,7 +5034,7 @@ mod tests {
                 Some("shell: echo hi")
             );
             assert_eq!(
-                backend.recorded_replies(),
+                backend.state().permission_replies,
                 vec![(
                     "ses_child_1".to_string(),
                     "per_c1".to_string(),
@@ -5785,7 +5077,7 @@ mod tests {
             ..Default::default()
         };
         backend.set_messages(vec![spawner_call, user_msg]);
-        backend.repeat_messages_on();
+        backend.state().repeat_messages = true;
         backend.set_children(vec![dto::SessionInfo {
             id: "ses_child_1".into(),
             title: Some("Explore".into()),
@@ -5809,7 +5101,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            backend.recorded_child_list_calls(),
+            backend.state().child_list_calls,
             vec!["ses_mock_1".to_string()],
             "children discovered via the parentID-filtered list"
         );
@@ -5998,11 +5290,7 @@ mod tests {
             request(&cx, LoadSessionRequest::new("ses_mock_1", test_cwd())).await?;
             wait_for_listener(&backend).await;
             backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_call_task_2".into(),
-                    id: "call_task_2".into(),
-                },
+                base: tool_ref("ses_mock_1", "msg_call_task_2", "call_task_2"),
                 content: Some(vec![dto::ToolContent::Text {
                     text: "continued".into(),
                 }]),
@@ -6172,25 +5460,17 @@ mod tests {
                     let prompt = cx.send_request(text_prompt(sid.clone(), "run two"));
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     for id in ["call_a", "call_b"] {
-                        backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                            base: dto::ToolRef {
-                                sessionID: "ses_mock_1".into(),
-                                assistantMessageID: "msg_mock_1".into(),
-                                id: id.into(),
-                            },
-                            name: "bash".into(),
-                        }));
+                        backend.push(tool_started(
+                            tool_ref("ses_mock_1", "msg_mock_1", id),
+                            "bash",
+                        ));
                     }
 
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_mock_1".into(),
-                            id: "call_a".into(),
-                        },
+                        base: tool_ref("ses_mock_1", "msg_mock_1", "call_a"),
                         content: None,
                         metadata: None,
                         executed: None,
@@ -6255,29 +5535,17 @@ mod tests {
 
                     let prompt = cx.send_request(text_prompt(sid.clone(), "run a shell"));
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_z".into(),
-                            id: "call_z".into(),
-                        },
-                        name: "bash".into(),
-                    }));
+                    backend.push(tool_started(
+                        tool_ref("ses_mock_1", "msg_z", "call_z"),
+                        "bash",
+                    ));
                     backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_z".into(),
-                            id: "call_z".into(),
-                        },
+                        base: tool_ref("ses_mock_1", "msg_z", "call_z"),
                         input: serde_json::json!({ "command": "sleep 30" }),
                         executed: Some(true),
                     }));
                     backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_z".into(),
-                            id: "call_z".into(),
-                        },
+                        base: tool_ref("ses_mock_1", "msg_z", "call_z"),
                         metadata: Some(dto::ToolProgressMeta {
                             sessionID: Some("ses_mock_1".into()),
                             status: Some("running".into()),
@@ -6295,9 +5563,9 @@ mod tests {
                     let resp = prompt.block_task().await?;
                     assert_eq!(resp.stop_reason, acp::StopReason::Cancelled);
 
-                    let before = backend.recorded_shell_outputs().len();
+                    let before = backend.state().shell_output_calls.len();
                     tokio::time::sleep(Duration::from_millis(2200)).await;
-                    let after = backend.recorded_shell_outputs().len();
+                    let after = backend.state().shell_output_calls.len();
                     assert!(
                         after <= before + 1,
                         "shell poller outlived the cancelled turn: {before} → {after} polls"
@@ -6316,13 +5584,14 @@ mod tests {
         let backend = MockBackend::with_catalog();
         let collected = run_client(&backend, async move |backend, _, cx| {
             request(&cx, init_with_config_options()).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
 
             backend.push(dto::SessionEvent::ModelUpdated(
                 dto::ModelOrProviderUpdated {},
             ));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
 
             let prompt_req = request(&cx, text_prompt(sid.clone(), "hi")).await?;
             assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -6496,7 +5765,7 @@ mod tests {
                 response,
                 serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
             );
-            assert!(backend.prompt_bodies.lock().unwrap().is_empty());
+            assert!(backend.state().prompt_bodies.is_empty());
 
             let review = acp::PromptRequest::new(
                 session.session_id.clone(),
@@ -6506,13 +5775,12 @@ mod tests {
             );
             let deferred_review = request(&cx, SteeringRequest(review)).await?;
             assert_eq!(deferred_review, response);
-            assert!(backend.recorded_command_calls().is_empty());
-            assert!(backend.recorded_prompt_bodies().is_empty());
+            assert!(backend.state().command_calls.is_empty());
+            assert!(backend.state().prompt_bodies.is_empty());
 
             backend
+                .state()
                 .active_sessions
-                .lock()
-                .unwrap()
                 .insert(session.session_id.0.to_string());
             backend.set_prompt_inbox("msg_steer");
             backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
@@ -6536,7 +5804,7 @@ mod tests {
             )]));
             let withdrawn = request(&cx, SteeringRequest(prompt)).await?;
             assert_eq!(withdrawn, response);
-            assert_eq!(backend.prompt_bodies.lock().unwrap().len(), 2);
+            assert_eq!(backend.state().prompt_bodies.len(), 2);
             Ok(())
         })
         .await;
@@ -6595,7 +5863,7 @@ mod tests {
                 })
             })
             .await;
-            assert_eq!(backend.recorded_prompt_bodies().len(), 1);
+            assert_eq!(backend.state().prompt_bodies.len(), 1);
             Ok(())
         })
         .await;
@@ -6735,7 +6003,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            backend.recorded_list_calls(),
+            backend.state().list_calls,
             vec![(Some(fixture_cwd()), Some("tok-7".into()))]
         );
     }
@@ -6756,7 +6024,7 @@ mod tests {
                 "empty catalog omits the modes payload"
             );
             assert!(resp.config_options.is_none());
-            push_turn_end(&backend, "ses_never_loaded");
+            backend.push(execution_succeeded("ses_never_loaded"));
             let prompt = request(
                 &cx,
                 PromptRequest::new(
@@ -6770,7 +6038,7 @@ mod tests {
         })
         .await;
         assert!(
-            backend.messages_called.load(Ordering::SeqCst),
+            backend.state().messages_called,
             "resume fetches messages for the mode metadata"
         );
         let notifications = collected.lock().expect("collected lock");
@@ -6794,7 +6062,7 @@ mod tests {
             Ok(())
         })
         .await;
-        assert_eq!(backend.recorded_deleted(), vec!["ses_mock_1".to_string()]);
+        assert_eq!(backend.state().deleted, vec!["ses_mock_1".to_string()]);
     }
 
     #[tokio::test]
@@ -6819,11 +6087,8 @@ mod tests {
             .await
             .expect("close must interrupt opencode")
             .expect("interrupt oneshot fired");
-        assert!(
-            backend.interrupted.load(Ordering::SeqCst),
-            "interrupt call observed"
-        );
-        assert_eq!(backend.recorded_cancelled_jobs(), vec!["job_close"]);
+        assert!(backend.state().interrupted, "interrupt call observed");
+        assert_eq!(backend.state().cancelled_jobs, vec!["job_close"]);
     }
 
     #[tokio::test]
@@ -6836,7 +6101,7 @@ mod tests {
         })
         .await;
         assert!(
-            !backend.interrupted.load(Ordering::SeqCst),
+            !backend.state().interrupted,
             "no interrupt without a tracked session"
         );
     }
@@ -6845,7 +6110,7 @@ mod tests {
     async fn remote_session_cursor_ids_match_replay_and_require_opt_in() {
         for opted_in in [false, true] {
             let backend = MockBackend::new();
-            backend.repeat_messages.store(true, Ordering::SeqCst);
+            backend.state().repeat_messages = true;
             backend.set_messages(
                 serde_json::from_value(serde_json::json!([
                     {"id":"msg_end_2","type":"idle"},
@@ -6930,7 +6195,7 @@ mod tests {
     async fn local_prompt_without_output_gets_an_end_cursor_only_after_replay() {
         let backend = MockBackend::new();
         backend.set_prompt_inbox("msg_own_prompt");
-        backend.repeat_messages.store(true, Ordering::SeqCst);
+        backend.state().repeat_messages = true;
         backend.set_messages(
             serde_json::from_value(serde_json::json!([
                 {"id":"msg_end_1","type":"idle"},
@@ -7007,7 +6272,7 @@ mod tests {
     #[tokio::test]
     async fn session_cursors_fork_at_replayed_boundaries_and_port_across_forks() {
         let backend = MockBackend::new();
-        backend.repeat_messages.store(true, Ordering::SeqCst);
+        backend.state().repeat_messages = true;
         backend.set_fork(wire_session("ses_fork_1", None, None, None));
         backend.set_messages(
             serde_json::from_value(serde_json::json!([
@@ -7091,7 +6356,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            *backend.fork_boundaries.lock().unwrap(),
+            backend.state().fork_boundaries,
             [
                 Some(dto::ForkBoundary::Before("msg_compaction".into())),
                 Some(dto::ForkBoundary::Before("msg_turn_2".into())),
@@ -7105,7 +6370,7 @@ mod tests {
     #[tokio::test]
     async fn child_session_compaction_boundary_stays_unforkable() {
         let backend = MockBackend::new();
-        backend.repeat_messages.store(true, Ordering::SeqCst);
+        backend.state().repeat_messages = true;
         let mut child = wire_session("ses_child", None, Some(fixture_cwd().as_str()), None);
         child.parentID = Some("ses_root".into());
         backend.set_session(child);
@@ -7169,7 +6434,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            *backend.fork_boundaries.lock().unwrap(),
+            backend.state().fork_boundaries,
             [Some(dto::ForkBoundary::Before("msg_compaction".into()))]
         );
     }
@@ -7195,7 +6460,7 @@ mod tests {
                 "empty catalog omits the modes payload"
             );
             assert!(fork.config_options.is_none());
-            push_turn_end(&backend, "ses_fork_1");
+            backend.push(execution_succeeded("ses_fork_1"));
             let prompt = request(
                 &cx,
                 PromptRequest::new(
@@ -7209,7 +6474,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            backend.recorded_forked(),
+            backend.state().forked,
             vec!["ses_mock_1".to_string()],
             "fork called on the parent session"
         );
@@ -7257,7 +6522,7 @@ mod tests {
     #[tokio::test]
     async fn fork_backend_error_surfaces_as_internal_error() {
         let backend = MockBackend::new();
-        backend.fail_fork();
+        backend.state().fork_fail = true;
         run_client(&backend, move |_backend, _c, cx| async move {
             initialize(&cx).await?;
             let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
@@ -7273,7 +6538,7 @@ mod tests {
     #[tokio::test]
     async fn fork_unknown_source_reports_not_found() {
         let backend = MockBackend::new();
-        backend.fork_not_found();
+        backend.state().fork_not_found = true;
         run_client(&backend, move |_backend, _c, cx| async move {
             initialize(&cx).await?;
             let err = request(
@@ -7294,7 +6559,7 @@ mod tests {
     #[tokio::test]
     async fn fork_unknown_source_with_cursor_reports_not_found() {
         let backend = MockBackend::new();
-        backend.set_session_not_found();
+        backend.state().session_not_found = true;
         run_client(&backend, move |_backend, _c, cx| async move {
             initialize(&cx).await?;
             let err = request(
@@ -7329,7 +6594,7 @@ mod tests {
         })
         .await;
         assert!(
-            backend.recorded_forked().is_empty(),
+            backend.state().forked.is_empty(),
             "a rejected fork must not reach the backend"
         );
     }
@@ -7486,7 +6751,7 @@ mod tests {
             "bundled review falls back to the argument builtin; nothing else is hinted"
         );
         assert_eq!(
-            backend.recorded_listed_directories(),
+            backend.state().listed_directories,
             vec![
                 ("command".to_string(), test_cwd()),
                 ("skill".to_string(), test_cwd()),
@@ -7547,7 +6812,7 @@ mod tests {
                 location: None,
             }));
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while backend.recorded_listed_directories().len() < 6 {
+            while backend.state().listed_directories.len() < 6 {
                 assert!(
                     tokio::time::Instant::now() < deadline,
                     "the unchanged-catalog reload never ran"
@@ -7816,7 +7081,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            backend.recorded_set_agent_calls(),
+            backend.state().set_agent_calls,
             vec![("ses_mock_1".to_string(), "build".to_string())],
             "exactly one wire switch, for the known session"
         );
@@ -8014,7 +7279,7 @@ mod tests {
             initialize(&cx).await?;
             let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
             assert!(ns.modes.is_none(), "empty catalog omits the modes payload");
-            b.fail_agents();
+            b.state().agents_fail = true;
             let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
             assert!(
                 ns.modes.is_none(),
@@ -8143,7 +7408,7 @@ mod tests {
             assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
             let effort = as_select(option_by_id(&options, "reasoning_effort"));
             assert_eq!(effort.current_value.0.as_ref(), "low");
-            assert!(backend.recorded_set_model_calls().is_empty());
+            assert!(backend.state().set_model_calls.is_empty());
 
             request(
                 &cx,
@@ -8180,7 +7445,7 @@ mod tests {
             Ok(())
         })
         .await;
-        let calls = backend.recorded_set_model_calls();
+        let calls = backend.state().set_model_calls.clone();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].1.effort(), Some("high"));
         assert_eq!(calls[1].1.effort(), Some("low"));
@@ -8196,7 +7461,7 @@ mod tests {
             variant: Some("high".into()),
         });
         backend.set_agents(vec![wire_agent("build", "primary", false, None), plan]);
-        *backend.default_model.lock().unwrap() = catalog_models().into_iter().next();
+        backend.state().default_model = catalog_models().into_iter().next();
         run_client(&backend, |backend, _, cx| async move {
             request(&cx, init_with_config_options()).await?;
             let session = request(&cx, NewSessionRequest::new(test_cwd())).await?;
@@ -8225,7 +7490,7 @@ mod tests {
             let effort = as_select(option_by_id(&switched.config_options, "reasoning_effort"));
             assert_eq!(effort.current_value.0.as_ref(), "__default__");
             assert_eq!(ungrouped(effort).len(), 1);
-            assert!(backend.recorded_set_model_calls().is_empty());
+            assert!(backend.state().set_model_calls.is_empty());
 
             backend.set_models(catalog_models());
             for (id, value) in [("model", "openai/gpt-6"), ("reasoning_effort", "high")] {
@@ -8247,7 +7512,7 @@ mod tests {
             Ok(())
         })
         .await;
-        assert_eq!(backend.recorded_set_model_calls().len(), 2);
+        assert_eq!(backend.state().set_model_calls.len(), 2);
     }
 
     #[tokio::test]
@@ -8269,7 +7534,7 @@ mod tests {
 
         let backend = MockBackend::new();
         backend.set_models(catalog_models());
-        backend.fail_agents();
+        backend.state().agents_fail = true;
         run_client(&backend, async move |_, _, cx| {
             request(&cx, init_with_config_options()).await?;
             let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
@@ -8299,8 +7564,9 @@ mod tests {
         let backend = MockBackend::with_catalog();
         let collected = run_client(&backend, async move |_, _, cx| {
             request(&cx, init_with_config_options()).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
             let err = request(
                 &cx,
                 acp::SetSessionConfigOptionRequest::new(
@@ -8336,7 +7602,7 @@ mod tests {
             Ok(())
         })
         .await;
-        let calls = backend.recorded_set_model_calls();
+        let calls = backend.state().set_model_calls.clone();
         assert_eq!(calls.len(), 1, "exactly one wire model switch");
         assert_eq!(calls[0].0, "ses_mock_1");
         assert_eq!(calls[0].1.id, "GLM-5.3-astra");
@@ -8353,7 +7619,7 @@ mod tests {
         let collected = run_client(&backend, async move |_, _, cx| {
             request(&cx, init_with_config_options()).await?;
             let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = ns.session_id;
             assert!(
                 ns.config_options
                     .expect("config options present")
@@ -8492,7 +7758,7 @@ mod tests {
         })
         .await;
 
-        let calls = backend.recorded_set_model_calls();
+        let calls = backend.state().set_model_calls.clone();
         assert_eq!(calls.len(), 7, "model + effort switches each hit the wire");
         assert_eq!(
             (calls[0].1.id.as_str(), calls[0].1.variant.as_deref()),
@@ -8644,8 +7910,9 @@ mod tests {
         let backend = MockBackend::with_catalog();
         let collected = run_client(&backend, async move |_, _, cx| {
             request(&cx, init_with_config_options()).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
             let resp = request(
                 &cx,
                 acp::SetSessionConfigOptionRequest::new(sid.clone(), "model", "__default__"),
@@ -8686,7 +7953,7 @@ mod tests {
         })
         .await;
         assert!(
-            backend.recorded_set_model_calls().is_empty(),
+            backend.state().set_model_calls.is_empty(),
             "__default__ is a no-op; invalid values never reach the wire"
         );
         let notifications = collected.lock().expect("collected lock");
@@ -8703,8 +7970,9 @@ mod tests {
         let backend = MockBackend::with_catalog();
         let collected = run_client(&backend, async move |_, _, cx| {
             request(&cx, init_with_config_options()).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
             let resp = request(
                 &cx,
                 acp::SetSessionConfigOptionRequest::new(sid, "agent", "build"),
@@ -8716,7 +7984,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            backend.recorded_set_agent_calls(),
+            backend.state().set_agent_calls,
             vec![("ses_mock_1".to_string(), "build".to_string())]
         );
         let notifications = collected.lock().expect("collected lock");
@@ -8733,11 +8001,12 @@ mod tests {
     #[tokio::test]
     async fn set_model_failure_rejects_and_pushes_current_state() {
         let backend = MockBackend::with_catalog();
-        backend.fail_set_model();
+        backend.state().set_model_fail = true;
         let collected = run_client(&backend, async move |_, _, cx| {
             request(&cx, init_with_config_options()).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
             let err = request(
                 &cx,
                 acp::SetSessionConfigOptionRequest::new(sid, "model", "astra/GLM-5.3-astra"),
@@ -8749,7 +8018,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            backend.recorded_set_model_calls().len(),
+            backend.state().set_model_calls.len(),
             1,
             "wire was attempted"
         );
@@ -8769,8 +8038,9 @@ mod tests {
         let backend = MockBackend::with_catalog();
         let collected = run_client(&backend, async move |backend, _, cx| {
             request(&cx, init_with_config_options()).await?;
-            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-            let sid = ns.session_id.clone();
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
             let exec_started = || {
                 dto::SessionEvent::ExecutionStarted(dto::SessionRef {
                     sessionID: sid.0.to_string(),
@@ -8878,7 +8148,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            backend.recorded_get_session_calls(),
+            backend.state().get_session_calls,
             vec!["ses_mock_1".to_string(), "ses_mock_1".to_string()],
             "load + resume each fetch the session record"
         );
@@ -8935,64 +8205,46 @@ mod tests {
         PromptRequest::new(session, vec![ContentBlock::Text(TextContent::new(text))])
     }
 
-    fn push_turn_end(backend: &Arc<MockBackend>, sid: &str) {
-        backend.push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-            sessionID: sid.into(),
-        }));
-    }
-
-    #[tokio::test]
-    async fn prompt_resource_link_becomes_files_entry() {
+    async fn submit_blocks(blocks: Vec<ContentBlock>) -> PromptRecord {
         let backend = MockBackend::new();
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
-            let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc")
-                .mime_type(Some("application/json".to_string()));
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::ResourceLink(link)]),
-            )
-            .await?;
+            backend.push(execution_succeeded(&sid.0));
+            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
+
+        let mut state = backend.state();
+        assert_eq!(state.prompt_bodies.len(), 1);
+        state.prompt_bodies.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn prompt_resource_link_becomes_files_entry() {
+        let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc")
+            .mime_type(Some("application/json".to_string()));
+        let (sid, text, files, skills) =
+            submit_blocks(vec![ContentBlock::ResourceLink(link)]).await;
+        assert_eq!(sid, "ses_mock_1");
+        assert!(text.is_empty() && skills.is_empty());
         assert_eq!(
-            backend.recorded_prompt_bodies(),
-            vec![(
-                "ses_mock_1".to_string(),
-                String::new(),
-                vec![dto::PromptFile::new(
-                    "file:///tmp/opencode.jsonc",
-                    "opencode.jsonc",
-                    "application/json",
-                )],
-                Vec::new(),
-            )],
-            "resource_link → files entry with the uri verbatim and its name"
+            files,
+            vec![dto::PromptFile::new(
+                "file:///tmp/opencode.jsonc",
+                "opencode.jsonc",
+                "application/json"
+            )]
         );
     }
 
     #[tokio::test]
     async fn prompt_resource_link_defaults_name_and_mime() {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let link = acp::ResourceLink::new("", "file:///tmp/notes.md");
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::ResourceLink(link)]),
-            )
-            .await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
+        let link = acp::ResourceLink::new("", "file:///tmp/notes.md");
+        let (_, _, files, _) = submit_blocks(vec![ContentBlock::ResourceLink(link)]).await;
         assert_eq!(
-            bodies[0].2,
+            files,
             vec![dto::PromptFile::new(
                 "file:///tmp/notes.md",
                 "notes.md",
@@ -9003,62 +8255,34 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_image_data_becomes_data_url_entry() {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let img = acp::ImageContent::new("aGVsbG8=", "image/png")
-                .uri(Some("file:///tmp/shot.png".to_string()));
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
-            )
-            .await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert_eq!(
-            bodies[0].2,
-            vec![dto::PromptFile::new(
+        for (data, uri, expected, name) in [
+            (
+                "aGVsbG8=",
+                "file:///tmp/shot.png",
                 "data:image/png;base64,aGVsbG8=",
                 "shot.png",
-                "image/png",
-            )]
-        );
-
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let img = acp::ImageContent::new("", "image/png")
-                .uri(Some("https://example.com/a/b.png".to_string()));
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
-            )
-            .await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert_eq!(
-            bodies[0].2,
-            vec![dto::PromptFile::new(
+            ),
+            (
+                "",
+                "https://example.com/a/b.png",
                 "https://example.com/a/b.png",
                 "b.png",
-                "image/png",
-            )]
-        );
+            ),
+        ] {
+            let img = acp::ImageContent::new(data, "image/png").uri(Some(uri.to_owned()));
+            let (_, _, files, _) = submit_blocks(vec![ContentBlock::Image(img)]).await;
+            assert_eq!(
+                files,
+                vec![dto::PromptFile::new(expected, name, "image/png")]
+            );
+        }
 
         let backend = MockBackend::new();
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
             let img = acp::ImageContent::new("", "image/png")
                 .uri(Some("ftp://example.com/x.png".to_string()));
-            push_turn_end(&backend, &sid.0);
+            backend.push(execution_succeeded(&sid.0));
             let err = request(
                 &cx,
                 PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
@@ -9070,34 +8294,25 @@ mod tests {
         })
         .await;
         assert!(
-            backend.recorded_prompt_bodies().is_empty(),
+            backend.state().prompt_bodies.is_empty(),
             "no wire call for a dropped-only prompt"
         );
     }
 
     #[tokio::test]
     async fn prompt_mixed_text_and_resource_link_use_both_surfaces() {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let blocks = vec![
-                acp::ContentBlock::Text(TextContent::new("look at ")),
-                acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
-                    "notes.md",
-                    "file:///tmp/notes.md",
-                )),
-            ];
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert_eq!(bodies[0].0, "ses_mock_1");
-        assert_eq!(bodies[0].1, "look at ");
+        let blocks = vec![
+            acp::ContentBlock::Text(TextContent::new("look at ")),
+            acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+                "notes.md",
+                "file:///tmp/notes.md",
+            )),
+        ];
+        let (sid, text, files, _) = submit_blocks(blocks).await;
+        assert_eq!(sid, "ses_mock_1");
+        assert_eq!(text, "look at ");
         assert_eq!(
-            bodies[0].2,
+            files,
             vec![dto::PromptFile::new(
                 "file:///tmp/notes.md",
                 "notes.md",
@@ -9112,28 +8327,23 @@ mod tests {
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
             let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc");
-            push_turn_end(&backend, &sid.0);
+            backend.push(execution_succeeded(&sid.0));
             let prompt = request(
                 &cx,
                 PromptRequest::new(sid.clone(), vec![acp::ContentBlock::ResourceLink(link)]),
             )
             .await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            let err = request(&cx, PromptRequest::new(sid.clone(), vec![]))
-                .await
-                .expect_err("empty prompt must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-            let err = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::Text(TextContent::new("   "))]),
-            )
-            .await
-            .expect_err("whitespace-only prompt must be rejected");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            for blocks in [vec![], vec![ContentBlock::Text(TextContent::new("   "))]] {
+                let err = request(&cx, PromptRequest::new(sid.clone(), blocks))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            }
             Ok(())
         })
         .await;
-        let bodies = backend.recorded_prompt_bodies();
+        let bodies = backend.state().prompt_bodies.clone();
         assert_eq!(
             bodies.len(),
             1,
@@ -9145,125 +8355,69 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_audio_is_dropped_with_warning_not_an_error() {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let blocks = vec![
-                acp::ContentBlock::Audio(acp::AudioContent::new("QUJD", "audio/wav")),
-                acp::ContentBlock::Text(TextContent::new("transcribe this")),
-            ];
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert_eq!(bodies.len(), 1);
-        assert_eq!(bodies[0].1, "transcribe this");
-        assert!(
-            bodies[0].2.is_empty(),
-            "audio must not produce a files entry"
-        );
+        let blocks = vec![
+            acp::ContentBlock::Audio(acp::AudioContent::new("QUJD", "audio/wav")),
+            acp::ContentBlock::Text(TextContent::new("transcribe this")),
+        ];
+        let (_, text, files, _) = submit_blocks(blocks).await;
+        assert_eq!(text, "transcribe this");
+        assert!(files.is_empty());
     }
 
     #[test]
     fn file_uri_fragments_carry_zed_mention_lines() {
-        let path = || Some("/tmp/notes.md".to_string());
-        assert_eq!(path_and_line("file:///tmp/notes.md"), (path(), None));
-        assert_eq!(
-            path_and_line("file:///tmp/notes.md#L42:42"),
-            (path(), Some("42".into()))
-        );
-        assert_eq!(
-            path_and_line("file:///tmp/notes.md#L10:20"),
-            (path(), Some("10".into()))
-        );
-        assert_eq!(
-            path_and_line("file:///tmp/notes.md?column=5#L10:20"),
-            (path(), Some("10".into()))
-        );
-        assert_eq!(
-            path_and_line("file:///tmp/notes.md#42"),
-            (path(), Some("42".into()))
-        );
-        assert_eq!(path_and_line("file:///tmp/notes.md#symbol"), (path(), None));
+        for (suffix, expected) in [
+            ("", None),
+            ("#L42:42", Some("42")),
+            ("#L10:20", Some("10")),
+            ("?column=5#L10:20", Some("10")),
+            ("#42", Some("42")),
+            ("#symbol", None),
+        ] {
+            let (path, line) = path_and_line(&format!("file:///tmp/notes.md{suffix}"));
+            assert_eq!(path.as_deref(), Some("/tmp/notes.md"));
+            assert_eq!(line.as_deref(), expected, "{suffix}");
+        }
         assert_eq!(path_and_line("data:text/plain,x"), (None, None));
     }
 
     #[tokio::test]
     async fn prompt_text_resource_folds_into_text_others_into_files() {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let res =
+        for (input, uri, expected) in [
+            (
+                "the file content",
+                "file:///tmp/notes.md",
+                "[/tmp/notes.md] the file content",
+            ),
+            (
+                "line 10..20",
+                "file:///tmp/notes.md?column=5#L10:20",
+                "[/tmp/notes.md:10] line 10..20",
+            ),
+        ] {
+            let resource =
                 acp::EmbeddedResource::new(acp::EmbeddedResourceResource::TextResourceContents(
-                    acp::TextResourceContents::new("the file content", "file:///tmp/notes.md"),
+                    acp::TextResourceContents::new(input, uri),
                 ));
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::Resource(res)]),
-            )
-            .await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert_eq!(bodies[0].1, "[/tmp/notes.md] the file content");
-
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let res =
-                acp::EmbeddedResource::new(acp::EmbeddedResourceResource::TextResourceContents(
-                    acp::TextResourceContents::new(
-                        "line 10..20",
-                        "file:///tmp/notes.md?column=5#L10:20",
-                    ),
-                ));
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::Resource(res)]),
-            )
-            .await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert_eq!(bodies[0].1, "[/tmp/notes.md:10] line 10..20");
-
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let blocks = vec![
-                acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                    acp::EmbeddedResourceResource::TextResourceContents(
-                        acp::TextResourceContents::new(
-                            "dGV4dA==",
-                            "data:text/plain;base64,dGV4dA==",
-                        ),
-                    ),
-                )),
-                acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                    acp::EmbeddedResourceResource::BlobResourceContents(
-                        acp::BlobResourceContents::new("QUJD", "file:///tmp/blob.bin"),
-                    ),
-                )),
-            ];
-            push_turn_end(&backend, &sid.0);
-            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-        let bodies = backend.recorded_prompt_bodies();
-        assert!(bodies[0].1.is_empty());
+            let (_, text, _, _) = submit_blocks(vec![ContentBlock::Resource(resource)]).await;
+            assert_eq!(text, expected);
+        }
+        let blocks = vec![
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::TextResourceContents(
+                    acp::TextResourceContents::new("dGV4dA==", "data:text/plain;base64,dGV4dA=="),
+                ),
+            )),
+            acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                acp::EmbeddedResourceResource::BlobResourceContents(
+                    acp::BlobResourceContents::new("QUJD", "file:///tmp/blob.bin"),
+                ),
+            )),
+        ];
+        let (_, text, files, _) = submit_blocks(blocks).await;
+        assert!(text.is_empty());
         assert_eq!(
-            bodies[0].2,
+            files,
             vec![
                 dto::PromptFile::new("data:text/plain;base64,dGV4dA==", "file", "text/plain"),
                 dto::PromptFile::new(
@@ -9392,19 +8546,16 @@ mod tests {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
                     request(&cx, init_with_form_elicitation()).await?;
-                    let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-                    let sid = ns.session_id.clone();
+                    let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                        .await?
+                        .session_id;
 
-                    backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_mock_1".into(),
-                            id: "call_question_1".into(),
-                        },
-                        name: "question".into(),
-                    }));
+                    backend.push(tool_started(
+                        tool_ref("ses_mock_1", "msg_mock_1", "call_question_1"),
+                        "question",
+                    ));
                     backend.push(question_form());
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(&cx, text_prompt(sid.clone(), "ask me")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -9444,13 +8595,13 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), reply_seen)
             .await
             .expect("form reply must reach the backend");
-        let replies = backend.recorded_form_replies();
+        let replies = backend.state().form_replies.clone();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].0, "ses_mock_1");
         assert_eq!(replies[0].1, "frm_ask_1");
         assert_eq!(replies[0].2.get("q0"), Some(&serde_json::json!("safe")));
         assert_eq!(replies[0].2.get("q1"), Some(&serde_json::json!(["x", "z"])));
-        assert!(backend.recorded_form_cancels().is_empty());
+        assert!(backend.state().form_cancels.is_empty());
     }
 
     #[tokio::test]
@@ -9491,12 +8642,13 @@ mod tests {
                 let backend = Arc::clone(&backend);
                 async move |cx| {
                     request(&cx, init_with_form_elicitation()).await?;
-                    let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
-                    let sid = ns.session_id.clone();
+                    let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                        .await?
+                        .session_id;
 
                     backend.push(question_form());
                     backend.push(question_form());
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(&cx, text_prompt(sid.clone(), "ask twice")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -9510,17 +8662,13 @@ mod tests {
 
         assert_eq!(seen_requests.lock().expect("requests lock").len(), 2);
         assert!(
-            backend.recorded_form_replies().is_empty(),
+            backend.state().form_replies.is_empty(),
             "no replies on decline/failure"
         );
-        assert_eq!(backend.recorded_form_cancels().len(), 2);
-        assert_eq!(backend.recorded_form_cancels()[0].0, "ses_mock_1");
-        assert_eq!(backend.recorded_form_cancels()[0].1, "frm_ask_1");
-        assert_eq!(
-            backend.recorded_form_cancels()[0].2,
-            None,
-            "no cancel message"
-        );
+        assert_eq!(backend.state().form_cancels.len(), 2);
+        assert_eq!(backend.state().form_cancels[0].0, "ses_mock_1");
+        assert_eq!(backend.state().form_cancels[0].1, "frm_ask_1");
+        assert_eq!(backend.state().form_cancels[0].2, None, "no cancel message");
     }
 
     #[tokio::test]
@@ -9552,7 +8700,7 @@ mod tests {
                     let sid = new_session(&cx, test_cwd()).await?;
 
                     backend.push(question_form());
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
 
                     let prompt_req = request(
                         &cx,
@@ -9573,8 +8721,8 @@ mod tests {
         agent_task.abort();
         outcome.expect("client run ok");
 
-        assert!(backend.recorded_form_replies().is_empty());
-        let cancels = backend.recorded_form_cancels();
+        assert!(backend.state().form_replies.is_empty());
+        let cancels = backend.state().form_cancels.clone();
         assert_eq!(cancels.len(), 1, "capability-less form is cancelled");
         assert_eq!(cancels[0].1, "frm_ask_1");
     }
@@ -9608,14 +8756,7 @@ mod tests {
                     let sid = new_session(&cx, test_cwd()).await?;
 
                     let preview_path = fixture_file("a.txt");
-                    backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                        base: dto::ToolRef {
-                            sessionID: "ses_mock_1".into(),
-                            assistantMessageID: "msg_w".into(),
-                            id: "call_w".into(),
-                        },
-                        name: "write".into(),
-                    }));
+                    backend.push(tool_started(tool_ref("ses_mock_1", "msg_w", "call_w"), "write"));
                     backend.push(dto::SessionEvent::PermissionAsked(dto::PermissionAsked {
                         id: "per_p".into(),
                         sessionID: "ses_mock_1".into(),
@@ -9652,7 +8793,7 @@ mod tests {
                         metadata: None,
                         source: None,
                     }));
-                    push_turn_end(&backend, "ses_mock_1");
+                    backend.push(execution_succeeded("ses_mock_1"));
                     let prompt_req = request(&cx, text_prompt(sid.clone(), "do it")).await?;
                     assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
                     Ok(())
@@ -9701,29 +8842,17 @@ mod tests {
             move |backend, _collected, cx| async move {
                 let sid = new_session(&cx, test_cwd()).await?;
 
-                backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_1".into(),
-                        id: "call_s1".into(),
-                    },
-                    name: "bash".into(),
-                }));
+                backend.push(tool_started(
+                    tool_ref("ses_mock_1", "msg_1", "call_s1"),
+                    "bash",
+                ));
                 backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_1".into(),
-                        id: "call_s1".into(),
-                    },
+                    base: tool_ref("ses_mock_1", "msg_1", "call_s1"),
                     input: serde_json::json!({ "command": "echo hi" }),
                     executed: Some(true),
                 }));
                 backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_1".into(),
-                        id: "call_s1".into(),
-                    },
+                    base: tool_ref("ses_mock_1", "msg_1", "call_s1"),
                     metadata: Some(dto::ToolProgressMeta {
                         sessionID: Some("ses_mock_1".into()),
                         status: Some("running".into()),
@@ -9731,11 +8860,7 @@ mod tests {
                     }),
                 }));
                 backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                    base: dto::ToolRef {
-                        sessionID: "ses_mock_1".into(),
-                        assistantMessageID: "msg_1".into(),
-                        id: "call_s1".into(),
-                    },
+                    base: tool_ref("ses_mock_1", "msg_1", "call_s1"),
                     content: Some(vec![dto::ToolContent::Text {
                         text: "echo hi".into(),
                     }]),
@@ -9748,7 +8873,7 @@ mod tests {
                     }),
                     executed: Some(true),
                 }));
-                push_turn_end(&backend, "ses_mock_1");
+                backend.push(execution_succeeded("ses_mock_1"));
 
                 let prompt_req = request(&cx, text_prompt(sid.clone(), "run it")).await?;
                 assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -9859,7 +8984,7 @@ mod tests {
             Some(&serde_json::json!("term_call_s1"))
         );
         assert_eq!(exit.get("exit_code"), Some(&serde_json::json!(0)));
-        assert_eq!(backend.recorded_shell_outputs(), vec!["sh_9".to_string()]);
+        assert_eq!(backend.state().shell_output_calls, vec!["sh_9".to_string()]);
     }
 
     #[tokio::test]
@@ -9869,29 +8994,17 @@ mod tests {
         let collected = run_client(&backend, move |backend, _collected, cx| async move {
             let sid = new_session(&cx, test_cwd()).await?;
 
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_s2".into(),
-                    id: "call_s2".into(),
-                },
-                name: "bash".into(),
-            }));
+            backend.push(tool_started(
+                tool_ref("ses_mock_1", "msg_s2", "call_s2"),
+                "bash",
+            ));
             backend.push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_s2".into(),
-                    id: "call_s2".into(),
-                },
+                base: tool_ref("ses_mock_1", "msg_s2", "call_s2"),
                 input: serde_json::json!({ "command": "echo secret" }),
                 executed: Some(true),
             }));
             backend.push(dto::SessionEvent::ToolProgress(dto::ToolProgress {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_s2".into(),
-                    id: "call_s2".into(),
-                },
+                base: tool_ref("ses_mock_1", "msg_s2", "call_s2"),
                 metadata: Some(dto::ToolProgressMeta {
                     sessionID: Some("ses_mock_1".into()),
                     status: Some("running".into()),
@@ -9899,11 +9012,7 @@ mod tests {
                 }),
             }));
             backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_s2".into(),
-                    id: "call_s2".into(),
-                },
+                base: tool_ref("ses_mock_1", "msg_s2", "call_s2"),
                 content: Some(vec![dto::ToolContent::Text {
                     text: "done\n".into(),
                 }]),
@@ -9915,7 +9024,7 @@ mod tests {
                 }),
                 executed: Some(true),
             }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
 
             let prompt_req = request(&cx, text_prompt(sid.clone(), "run a shell")).await?;
             assert_eq!(prompt_req.stop_reason, acp::StopReason::EndTurn);
@@ -9924,7 +9033,7 @@ mod tests {
         .await;
 
         assert!(
-            backend.recorded_shell_outputs().is_empty(),
+            backend.state().shell_output_calls.is_empty(),
             "no shell output polling without the flag"
         );
         let notifications = collected.lock().expect("collected lock");
@@ -9970,15 +9079,15 @@ mod tests {
                 reason: Some("requested".into()),
                 text: None,
             }));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let compact_req = request(&cx, text_prompt(sid.clone(), "/compact")).await?;
             assert_eq!(compact_req.stop_reason, acp::StopReason::EndTurn);
 
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let cmd_req = request(&cx, text_prompt(sid.clone(), "/mycmd   arg1  arg2")).await?;
             assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
 
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let plain_req = request(&cx, text_prompt(sid.clone(), "/nope just text")).await?;
             assert_eq!(plain_req.stop_reason, acp::StopReason::EndTurn);
             Ok(())
@@ -9986,10 +9095,10 @@ mod tests {
         .await;
 
         assert_eq!(
-            backend.recorded_compact_calls(),
+            backend.state().compact_calls,
             vec!["ses_mock_1".to_string()]
         );
-        let commands = backend.recorded_command_calls();
+        let commands = backend.state().command_calls.clone();
         assert_eq!(commands.len(), 1);
         assert_eq!(
             (
@@ -10000,7 +9109,7 @@ mod tests {
             (&"ses_mock_1".to_string(), "mycmd", "arg1 arg2")
         );
         assert!(commands[0].3.is_empty(), "no files in the command args");
-        let prompts = backend.recorded_prompt_bodies();
+        let prompts = backend.state().prompt_bodies.clone();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].1, "/nope just text");
     }
@@ -10027,7 +9136,7 @@ mod tests {
         run_client(&backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
 
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let skill_req = request(
                 &cx,
                 PromptRequest::new(
@@ -10039,16 +9148,16 @@ mod tests {
             )
             .await?;
             assert_eq!(skill_req.stop_reason, acp::StopReason::EndTurn);
-            assert!(backend.recorded_command_calls().is_empty());
+            assert!(backend.state().command_calls.is_empty());
 
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let cmd_req = request(&cx, text_prompt(sid.clone(), "/mycmd arg")).await?;
             assert_eq!(cmd_req.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
 
-        let prompts = backend.recorded_prompt_bodies();
+        let prompts = backend.state().prompt_bodies.clone();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].1, "/git-release   summarize");
         assert_eq!(
@@ -10056,12 +9165,12 @@ mod tests {
             vec![vec!["git-release".to_string()]]
         );
 
-        let commands = backend.recorded_command_calls();
+        let commands = backend.state().command_calls.clone();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].1, "mycmd");
         assert_eq!(commands[0].2, "arg");
 
-        let listed = backend.recorded_listed_directories();
+        let listed = backend.state().listed_directories.clone();
         assert!(listed.contains(&("skill".to_string(), test_cwd())));
         assert!(listed.contains(&("command".to_string(), test_cwd())));
     }
@@ -10111,7 +9220,7 @@ mod tests {
                 }),
             }));
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while backend.recorded_listed_directories().len() < 3 {
+            while backend.state().listed_directories.len() < 3 {
                 assert!(
                     tokio::time::Instant::now() < deadline,
                     "reload A never reached its command fetch"
@@ -10158,20 +9267,13 @@ mod tests {
             let _sid = ns.session_id;
             wait_for_listener(&backend).await;
 
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_remote_1".into(),
-                sessionID: Some("ses_mock_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("do the thing remotely".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(enqueued(
+                "ses_mock_1",
+                "msg_remote_1",
+                "user",
+                "do the thing remotely",
+            ));
+            backend.remote_push(execution_started("ses_mock_1"));
             backend.remote_deliver("ses_mock_1", "msg_remote_1");
             backend.remote_push(dto::SessionEvent::ModelSelected(
                 dto::SessionModelSelected {
@@ -10183,15 +9285,8 @@ mod tests {
                     },
                 },
             ));
-            let base = dto::ToolRef {
-                sessionID: "ses_mock_1".into(),
-                assistantMessageID: "msg_remote_1".into(),
-                id: "call_remote_1".into(),
-            };
-            backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: base.clone(),
-                name: "read".into(),
-            }));
+            let base = tool_ref("ses_mock_1", "msg_remote_1", "call_remote_1");
+            backend.remote_push(tool_started(base.clone(), "read"));
             backend.remote_push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
                 base: base.clone(),
                 input: serde_json::json!({ "path": "/tmp/x" }),
@@ -10205,14 +9300,7 @@ mod tests {
                 metadata: None,
                 executed: Some(true),
             }));
-            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_remote_1".into(),
-                    ordinal: Some(0),
-                },
-                delta: "remote reply".into(),
-            }));
+            backend.remote_push(text_delta("ses_mock_1", "msg_remote_1", "remote reply"));
             backend.remote_push(dto::SessionEvent::StepEnded(dto::StepEnded {
                 session: dto::SessionRef {
                     sessionID: "ses_mock_1".into(),
@@ -10242,9 +9330,7 @@ mod tests {
                     cache: None,
                 }),
             }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
             wait_for(&collected, |n| {
                 n.iter().any(
                     |x| matches!(&x.update, acp::SessionUpdate::UsageUpdate(u) if u.used == 10),
@@ -10353,9 +9439,7 @@ mod tests {
                 }),
             }));
             backend.remote_deliver("ses_mock_1", "msg_remote_att");
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
             wait_for(&collected, |n| {
                 n.iter()
                     .filter(|x| matches!(&x.update, acp::SessionUpdate::UserMessageChunk(_)))
@@ -10439,7 +9523,7 @@ mod tests {
                 });
                 let submission = if terminal_id == "msg_own_terminal" {
                     let (release, submitted) = oneshot::channel();
-                    *backend.prompt_release.lock().expect("prompt release lock") = Some(submitted);
+                    backend.state().prompt_release = Some(submitted);
                     Some((release, backend.install_interrupt_seen()))
                 } else {
                     None
@@ -10447,7 +9531,7 @@ mod tests {
                 let prompt = cx.send_request(text_prompt(sid.clone(), "local prompt"));
                 if let Some((release, interrupt_seen)) = submission {
                     tokio::time::timeout(Duration::from_secs(1), async {
-                        while backend.recorded_prompt_bodies().len() < 3 {
+                        while backend.state().prompt_bodies.len() < 3 {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         cx.send_notification(CancelNotification::new(sid.clone()))?;
@@ -10463,22 +9547,14 @@ mod tests {
             }
 
             tokio::time::timeout(Duration::from_secs(1), async {
-                while backend
-                    .viewed_terminals
-                    .lock()
-                    .expect("viewed terminals lock")
-                    .is_empty()
-                {
+                while backend.state().viewed_terminals.is_empty() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .expect("viewed terminal received");
             assert_eq!(
-                *backend
-                    .viewed_terminals
-                    .lock()
-                    .expect("viewed terminals lock"),
+                backend.state().viewed_terminals,
                 vec![(sid.0.to_string(), "msg_own_terminal".to_owned())]
             );
             Ok(())
@@ -10496,22 +9572,12 @@ mod tests {
 
             let pending = cx.send_request(text_prompt(sid.clone(), "local prompt"));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while backend.recorded_prompt_bodies().is_empty() {
+            while backend.state().prompt_bodies.is_empty() {
                 assert!(Instant::now() < deadline, "prompt never recorded");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let enqueue = |id: &str, text: &str| {
-                dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                    inboxID: id.into(),
-                    sessionID: Some("ses_mock_1".into()),
-                    item: Some(dto::InboxEventItem {
-                        kind: Some("user".into()),
-                        payload: Some(dto::InboxPayload {
-                            text: Some(text.into()),
-                            files: None,
-                        }),
-                    }),
-                })
+                enqueued("ses_mock_1", id, "user", text)
             };
             backend.remote_push(enqueue("msg_own_prompt", "local prompt"));
             backend.push(enqueue("msg_own_prompt", "local prompt"));
@@ -10522,28 +9588,10 @@ mod tests {
             }));
             backend.remote_push(enqueue("msg_remote_queued", "queued until after local"));
             backend.push(enqueue("msg_remote_queued", "queued until after local"));
-            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_remote_during".into(),
-                    ordinal: Some(0),
-                },
-                delta: "remote-during-local text".into(),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            backend.push(dto::SessionEvent::ExecutionStarted(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
-            backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_local_1".into(),
-                    ordinal: Some(0),
-                },
-                delta: "local text".into(),
-            }));
+            backend.remote_push(text_delta("ses_mock_1", "msg_remote_during", "remote-during-local text"));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
+            backend.push(execution_started("ses_mock_1"));
+            backend.push(text_delta("ses_mock_1", "msg_local_1", "local text"));
             wait_for(&collected, |notifications| {
                 notifications.iter().any(|notification| matches!(
                     &notification.update,
@@ -10560,14 +9608,7 @@ mod tests {
                 inboxID: "msg_remote_during".into(),
                 sessionID: "ses_mock_1".into(),
             }));
-            backend.push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_local_1".into(),
-                    ordinal: Some(0),
-                },
-                delta: "response to external prompt".into(),
-            }));
+            backend.push(text_delta("ses_mock_1", "msg_local_1", "response to external prompt"));
             let early_response = tokio::time::timeout(
                 Duration::from_millis(50),
                 wait_for(&collected, |notifications| {
@@ -10581,18 +9622,11 @@ mod tests {
             assert!(early_response.is_err(), "response overtook the background enqueue");
             backend.remote_push(enqueue("msg_remote_during", "remote during local"));
             backend.remote_deliver("ses_mock_1", "msg_remote_during");
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let prompt = pending.block_task().await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
             backend.remote_deliver("ses_mock_1", "msg_remote_queued");
-            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_remote_after".into(),
-                    ordinal: Some(0),
-                },
-                delta: "remote-after text".into(),
-            }));
+            backend.remote_push(text_delta("ses_mock_1", "msg_remote_after", "remote-after text"));
             wait_for(&collected, |n| {
                 n.iter().any(|x| matches!(
                     &x.update,
@@ -10674,34 +9708,26 @@ mod tests {
 
             let pending = cx.send_request(text_prompt(sid.clone(), "local"));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while backend.recorded_prompt_bodies().is_empty() {
+            while backend.state().prompt_bodies.is_empty() {
                 assert!(Instant::now() < deadline, "prompt never recorded");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             backend.remote_push(child_created("ses_mock_1"));
             backend.remote_push(child_tool_started("call_remote_child"));
             backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    id: "call_remote_child".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c1", "call_remote_child"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_p".into(),
-                    id: "call_task_1".into(),
-                },
-                name: "subagent".into(),
-            }));
+            backend.push(tool_started(
+                tool_ref("ses_mock_1", "msg_p", "call_task_1"),
+                "subagent",
+            ));
             backend.push(child_created("ses_mock_1"));
             backend.push(child_tool_started("call_c1"));
-            push_turn_end(&backend, "ses_child_1");
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_child_1"));
+            backend.push(execution_succeeded("ses_mock_1"));
             let prompt = pending.block_task().await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
             Ok(())
@@ -10753,55 +9779,34 @@ mod tests {
             let _sid = ns.session_id;
             wait_for_listener(&backend).await;
 
-            backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_p".into(),
-                    id: "call_task_1".into(),
-                },
-                name: "subagent".into(),
-            }));
+            backend.remote_push(tool_started(
+                tool_ref("ses_mock_1", "msg_p", "call_task_1"),
+                "subagent",
+            ));
             backend.remote_push(child_created("ses_mock_1"));
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_in_child".into(),
-                sessionID: Some("ses_child_1".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("remote child prompt".into()),
-                        files: None,
-                    }),
-                }),
-            }));
+            backend.remote_push(enqueued(
+                "ses_child_1",
+                "msg_in_child",
+                "user",
+                "remote child prompt",
+            ));
             backend.remote_push(child_tool_started("call_c1"));
             backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    id: "call_c1".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c1", "call_c1"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_child_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_child_1"));
             backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_p".into(),
-                    id: "call_task_1".into(),
-                },
+                base: tool_ref("ses_mock_1", "msg_p", "call_task_1"),
                 content: Some(vec![dto::ToolContent::Text {
                     text: "remote done".into(),
                 }]),
                 metadata: None,
                 executed: None,
             }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_mock_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_mock_1"));
             wait_for(&collected, |n| {
                 n.iter().any(|x| {
                     matches!(
@@ -10932,48 +9937,24 @@ mod tests {
             let sid = new_session(&cx, test_cwd()).await?;
             wait_for_listener(&backend).await;
 
-            backend.push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_p".into(),
-                    id: "call_task_1".into(),
-                },
-                name: "subagent".into(),
-            }));
+            backend.push(tool_started(tool_ref("ses_mock_1", "msg_p", "call_task_1"), "subagent"));
             backend.push(child_created("ses_mock_1"));
             backend.remote_push(child_created("ses_mock_1"));
             backend.push(child_tool_started("call_c1"));
-            push_turn_end(&backend, "ses_mock_1");
+            backend.push(execution_succeeded("ses_mock_1"));
             let prompt = request(&cx, text_prompt(sid.clone(), "spawn background")).await?;
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    ordinal: Some(0),
-                },
-                delta: "still working".into(),
-            }));
+            backend.remote_push(text_delta("ses_child_1", "msg_c1", "still working"));
             backend.remote_push(child_tool_started("call_c2"));
             backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_child_1".into(),
-                    assistantMessageID: "msg_c1".into(),
-                    id: "call_c2".into(),
-                },
+                base: tool_ref("ses_child_1", "msg_c1", "call_c2"),
                 content: None,
                 metadata: None,
                 executed: None,
             }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_child_1".into(),
-            }));
+            backend.remote_push(execution_succeeded("ses_child_1"));
             backend.remote_push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
-                base: dto::ToolRef {
-                    sessionID: "ses_mock_1".into(),
-                    assistantMessageID: "msg_p".into(),
-                    id: "call_task_1".into(),
-                },
+                base: tool_ref("ses_mock_1", "msg_p", "call_task_1"),
                 content: None,
                 metadata: None,
                 executed: None,
@@ -11044,10 +10025,7 @@ mod tests {
                     assistantMessageID: format!("msg_turn_{}", rand_suffix()),
                     id: "call_reused".into(),
                 };
-                backend.remote_push(dto::SessionEvent::ToolInputStarted(dto::ToolInputStarted {
-                    base: base.clone(),
-                    name: "read".into(),
-                }));
+                backend.remote_push(tool_started(base.clone(), "read"));
                 backend.remote_push(dto::SessionEvent::ToolCalled(dto::ToolCalled {
                     base: base.clone(),
                     input: serde_json::json!({}),
@@ -11059,9 +10037,7 @@ mod tests {
                     metadata: None,
                     executed: None,
                 }));
-                backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                    sessionID: "ses_mock_1".into(),
-                }));
+                backend.remote_push(execution_succeeded("ses_mock_1"));
             }
             wait_for(&collected, |n| {
                 n.iter()
@@ -11184,28 +10160,18 @@ mod tests {
         let collected = run_client(&backend, move |backend, _collected, cx| async move {
             initialize(&cx).await?;
             wait_for_listener(&backend).await;
-            backend.remote_push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
-                inboxID: "msg_other".into(),
-                sessionID: Some("ses_other_frontend".into()),
-                item: Some(dto::InboxEventItem {
-                    kind: Some("user".into()),
-                    payload: Some(dto::InboxPayload {
-                        text: Some("stranger".into()),
-                        files: None,
-                    }),
-                }),
-            }));
-            backend.remote_push(dto::SessionEvent::TextDelta(dto::TextDelta {
-                base: dto::OrdinalRef {
-                    sessionID: "ses_other_frontend".into(),
-                    assistantMessageID: "msg_other".into(),
-                    ordinal: Some(0),
-                },
-                delta: "stranger text".into(),
-            }));
-            backend.remote_push(dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
-                sessionID: "ses_other_frontend".into(),
-            }));
+            backend.remote_push(enqueued(
+                "ses_other_frontend",
+                "msg_other",
+                "user",
+                "stranger",
+            ));
+            backend.remote_push(text_delta(
+                "ses_other_frontend",
+                "msg_other",
+                "stranger text",
+            ));
+            backend.remote_push(execution_succeeded("ses_other_frontend"));
             tokio::time::sleep(Duration::from_millis(150)).await;
             Ok(())
         })

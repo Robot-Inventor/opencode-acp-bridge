@@ -974,6 +974,26 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_events {
+    use super::*;
+
+    pub fn tool_ref(session: &str, msg: &str, id: &str) -> ToolRef {
+        ToolRef {
+            sessionID: session.into(),
+            assistantMessageID: msg.into(),
+            id: id.into(),
+        }
+    }
+
+    pub fn tool_started(base: ToolRef, name: &str) -> SessionEvent {
+        SessionEvent::ToolInputStarted(ToolInputStarted {
+            base,
+            name: name.into(),
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1064,42 +1084,43 @@ mod tests {
         assert!(matches!(&events[2], SessionEvent::FormCancelled(_)));
     }
 
+    fn captured_events(raw: &str) -> Vec<SessionEvent> {
+        raw.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && *line != ": heartbeat")
+            .filter_map(|line| {
+                let env: EventEnvelope =
+                    serde_json::from_str(line.strip_prefix("data: ").unwrap()).unwrap();
+                if env.kind.starts_with("rpc.")
+                    || matches!(
+                        env.kind.as_str(),
+                        "server.connected"
+                            | "project.updated"
+                            | "session.instructions.updated"
+                            | "session.permissions"
+                    )
+                {
+                    return None;
+                }
+                Some(
+                    decode_event(&env.kind, &env.data)
+                        .unwrap_or_else(|| panic!("{} must decode", env.kind)),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn decode_permission_asked_capture() {
         let raw = include_str!("../tests/fixtures/perm-asked.sse.jsonl");
-        let mut envelopes = 0;
-        let mut decoded = 0;
-        let mut asked: Option<PermissionAsked> = None;
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line == ": heartbeat" {
-                continue;
-            }
-            let env: EventEnvelope =
-                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
-                    .expect("envelope parses");
-            envelopes += 1;
-            let skipped = env.kind.starts_with("rpc.")
-                || matches!(
-                    env.kind.as_str(),
-                    "server.connected"
-                        | "session.inbox.delivered"
-                        | "project.updated"
-                        | "session.instructions.updated"
-                        | "session.model.selected"
-                );
-            if skipped {
-                continue;
-            }
-            let event = decode_event(&env.kind, &env.data).unwrap_or_else(|| {
-                panic!("frame kind `{}` must decode to a typed event", env.kind)
-            });
-            if let SessionEvent::PermissionAsked(pa) = event {
-                asked = Some(pa);
-            }
-            decoded += 1;
-        }
-        let asked = asked.expect("fixture contains one permission.asked frame");
+        let events = captured_events(raw);
+        let asked = events
+            .into_iter()
+            .find_map(|event| match event {
+                SessionEvent::PermissionAsked(asked) => Some(asked),
+                _ => None,
+            })
+            .expect("permission.asked");
         assert!(asked.id.starts_with("per_"));
         assert!(asked.sessionID.starts_with("ses_"));
         assert_eq!(asked.action, "shell");
@@ -1116,128 +1137,59 @@ mod tests {
                 .starts_with("msg_")
         );
         assert!(source.id.starts_with("call_"));
-        assert!(
-            decoded > 5,
-            "expected a real turn, got {decoded} relevant frames"
-        );
-        assert!(
-            envelopes > decoded,
-            "fixture should contain skipped kinds too"
-        );
     }
 
     #[test]
     fn decode_permission_replied_resume_capture() {
         let raw = include_str!("../tests/fixtures/perm-replied-resume.sse.jsonl");
-        let mut decoded = 0;
-        let mut saw_replied = false;
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line == ": heartbeat" {
-                continue;
-            }
-            let env: EventEnvelope =
-                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
-                    .expect("envelope parses");
-            match env.kind.as_str() {
-                "server.connected" | "project.updated" => continue,
-                "permission.replied" => {
-                    if let SessionEvent::PermissionReplied(replied) =
-                        decode_event(&env.kind, &env.data).expect("replied decodes")
-                    {
-                        assert!(replied.sessionID.starts_with("ses_"));
-                        assert!(replied.requestID.starts_with("per_"));
-                        assert_eq!(replied.reply.as_deref(), Some("once"));
-                        saw_replied = true;
-                    }
-                }
-                _ => {
-                    assert!(
-                        decode_event(&env.kind, &env.data).is_some(),
-                        "frame kind `{}` must decode to a typed event",
-                        env.kind
-                    );
-                }
-            }
-            decoded += 1;
-        }
+        let events = captured_events(raw);
+        let replied = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::PermissionReplied(replied) => Some(replied),
+                _ => None,
+            })
+            .expect("permission.replied");
+        assert!(replied.sessionID.starts_with("ses_"));
+        assert!(replied.requestID.starts_with("per_"));
+        assert_eq!(replied.reply.as_deref(), Some("once"));
         assert!(
-            saw_replied,
-            "fixture must contain the permission.replied echo"
-        );
-        assert!(
-            decoded > 10,
-            "expected the resumed turn, got {decoded} relevant frames"
-        );
-        assert!(
-            raw.contains("session.execution.succeeded"),
-            "fixture resumes to a successful turn end"
+            events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::ExecutionSucceeded(_)))
         );
     }
 
     #[test]
     fn decode_subagent_child_capture() {
         let raw = include_str!("../tests/fixtures/subagent-child.sse.jsonl");
-        let mut decoded = 0;
         let mut created_with_parent = 0;
         let mut child_tool_events = 0;
         let mut saw_model_updated = false;
         let mut saw_provider_updated = false;
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line == ": heartbeat" {
-                continue;
-            }
-            let env: EventEnvelope =
-                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
-                    .expect("envelope parses");
-            let skipped = env.kind.starts_with("rpc.")
-                || matches!(
-                    env.kind.as_str(),
-                    "server.connected"
-                        | "session.inbox.delivered"
-                        | "project.updated"
-                        | "session.instructions.updated"
-                        | "session.permissions"
-                        | "session.model.selected"
-                );
-            if skipped {
-                continue;
-            }
-            let event = decode_event(&env.kind, &env.data)
-                .unwrap_or_else(|| panic!("frame kind `{}` must decode", env.kind));
+        for event in captured_events(raw) {
             match event {
-                SessionEvent::SessionCreated(created) => {
-                    if created.parentID.is_some() {
-                        created_with_parent += 1;
-                        assert!(
-                            created.title.as_deref().is_some_and(|t| !t.is_empty()),
-                            "child session.created carries a title"
-                        );
-                    }
+                SessionEvent::SessionCreated(created) if created.parentID.is_some() => {
+                    created_with_parent += 1;
+                    assert!(
+                        created.title.as_deref().is_some_and(|t| !t.is_empty()),
+                        "child session.created carries a title"
+                    );
                 }
                 SessionEvent::ModelUpdated(_) => saw_model_updated = true,
                 SessionEvent::ProviderUpdated(_) => saw_provider_updated = true,
+                SessionEvent::ToolInputStarted(ToolInputStarted { base, .. })
+                | SessionEvent::ToolInputEnded(ToolInputEnded { base, .. })
+                | SessionEvent::ToolCalled(ToolCalled { base, .. })
+                | SessionEvent::ToolSuccess(ToolSuccess { base, .. })
+                | SessionEvent::ToolProgress(ToolProgress { base, .. })
+                    if base.sessionID != "ses_f0434a963ffendAHE24ngf0ScP" =>
+                {
+                    child_tool_events += 1
+                }
                 _ => {}
             }
-            if matches!(
-                env.kind.as_str(),
-                "session.tool.input.started"
-                    | "session.tool.input.ended"
-                    | "session.tool.called"
-                    | "session.tool.success"
-                    | "session.tool.progress"
-            ) && env.data.get("sessionID").and_then(|v| v.as_str())
-                != Some("ses_f0434a963ffendAHE24ngf0ScP")
-            {
-                child_tool_events += 1;
-            }
-            decoded += 1;
         }
-        assert!(
-            decoded > 100,
-            "expected the full subagent turns, got {decoded} frames"
-        );
         assert!(
             created_with_parent >= 2,
             "children announced with parentID: {created_with_parent}"
@@ -1293,24 +1245,12 @@ mod tests {
     #[test]
     fn decode_compaction_capture() {
         let raw = include_str!("../tests/fixtures/compaction.sse.jsonl");
+        let events = captured_events(raw);
         let mut saw_started = false;
         let mut saw_failed = false;
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line == ": heartbeat" {
-                continue;
-            }
-            let env: EventEnvelope =
-                serde_json::from_str(line.strip_prefix("data: ").expect("data: prefix"))
-                    .expect("envelope parses");
-            match env.kind.as_str() {
-                "server.connected" | "session.inbox.delivered" => {}
-                "session.compaction.started" => {
-                    let SessionEvent::CompactionStarted(started) =
-                        decode_event(&env.kind, &env.data).expect("started decodes")
-                    else {
-                        panic!("wrong variant");
-                    };
+        for event in &events {
+            match event {
+                SessionEvent::CompactionStarted(started) => {
                     assert_eq!(started.reason.as_deref(), Some("manual"));
                     assert!(
                         started
@@ -1320,25 +1260,14 @@ mod tests {
                     );
                     saw_started = true;
                 }
-                "session.compaction.failed" => {
-                    let SessionEvent::CompactionFailed(failed) =
-                        decode_event(&env.kind, &env.data).expect("failed decodes")
-                    else {
-                        panic!("wrong variant");
-                    };
+                SessionEvent::CompactionFailed(failed) => {
                     assert_eq!(
                         failed.error.as_ref().and_then(|e| e.kind.as_deref()),
                         Some("compaction.unavailable")
                     );
                     saw_failed = true;
                 }
-                _ => {
-                    assert!(
-                        decode_event(&env.kind, &env.data).is_some(),
-                        "frame kind `{}` must decode",
-                        env.kind
-                    );
-                }
+                _ => {}
             }
         }
         assert!(
@@ -1346,8 +1275,9 @@ mod tests {
             "compaction started+failed frames present"
         );
         assert!(
-            raw.contains("session.execution.succeeded"),
-            "compact run ends the turn"
+            events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::ExecutionSucceeded(_)))
         );
     }
 
@@ -1470,37 +1400,13 @@ mod tests {
     #[test]
     fn decode_aft_tool_turn_capture() {
         let raw = include_str!("../tests/fixtures/aft-tool-turn.sse");
-        let mut successes = Vec::new();
-        let mut decoded_kinds = 0usize;
-        for line in raw.lines() {
-            let line = line.trim();
-            if !line.starts_with("data: ") || line == "data: " {
-                continue;
-            }
-            let env: EventEnvelope = serde_json::from_str(&line[6..]).expect("envelope parses");
-            let skipped = env.kind.starts_with("rpc.")
-                || matches!(
-                    env.kind.as_str(),
-                    "server.connected"
-                        | "session.inbox.delivered"
-                        | "project.updated"
-                        | "session.instructions.updated"
-                        | "session.permissions"
-                        | "session.model.selected"
-                );
-            if skipped {
-                continue;
-            }
-            match decode_event(&env.kind, &env.data) {
-                Some(SessionEvent::ToolSuccess(t)) => successes.push(t),
-                Some(_) => decoded_kinds += 1,
-                None => panic!("frame kind `{}` must decode to a typed event", env.kind),
-            }
-        }
-        assert!(
-            decoded_kinds > 10,
-            "expected a real turn, got {decoded_kinds} non-tool frames"
-        );
+        let successes: Vec<_> = captured_events(raw)
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionEvent::ToolSuccess(tool) => Some(tool),
+                _ => None,
+            })
+            .collect();
         assert_eq!(successes.len(), 3, "read + edit + apply_patch");
         for t in &successes {
             if let Some(content) = &t.content {

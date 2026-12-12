@@ -30,10 +30,7 @@ impl AgentService {
         let serial = Arc::clone(&entry.steering_lock).lock_owned().await;
         let session_id = req.session_id.clone();
         let session_id = session_id.0.as_ref();
-        let backend = self
-            .backend
-            .turn_backend()
-            .unwrap_or_else(|| Arc::clone(&self.backend));
+        let backend = self.prompt_backend();
         let no_running_turn = serde_json::json!({
             "outcome": "promptRequired", "reason": "noRunningTurn"
         });
@@ -167,49 +164,28 @@ impl AgentService {
     fn prompt_content(
         blocks: &[acp::ContentBlock],
     ) -> Result<(String, Vec<dto::PromptFile>), AcpError> {
-        // ACP prompt block → opencode prompt body mapping (official 2.0.21
-        // adapter semantics): Text appends to `text`; Image / ResourceLink /
-        // blob Resource become `files[]` entries; text file:// Resources
-        // append `[path] content` to `text`; anything unmappable (Audio,
-        // future variants) is dropped with a warning — a mappable block must
-        // never kill the turn.
         let mut text = String::new();
         let mut files: Vec<dto::PromptFile> = Vec::new();
         for block in blocks {
             match block {
                 acp::ContentBlock::Text(t) => text.push_str(&t.text),
                 acp::ContentBlock::Image(img) => {
-                    if !img.data.is_empty() {
-                        files.push(dto::PromptFile::new(
-                            format!("data:{};base64,{}", img.mime_type, img.data),
-                            basename_of(img.uri.as_deref()).unwrap_or_else(|| "image".to_string()),
-                            img.mime_type.clone(),
-                        ));
+                    let uri = if !img.data.is_empty() {
+                        format!("data:{};base64,{}", img.mime_type, img.data)
+                    } else if let Some(uri) = &img.uri
+                        && (uri.starts_with("data:")
+                            || uri.starts_with("http://")
+                            || uri.starts_with("https://"))
+                    {
+                        uri.clone()
                     } else {
-                        match img.uri.as_deref() {
-                            Some(uri)
-                                if uri.starts_with("data:")
-                                    || uri.starts_with("http://")
-                                    || uri.starts_with("https://") =>
-                            {
-                                files.push(dto::PromptFile::new(
-                                    uri.to_string(),
-                                    basename_of(Some(uri)).unwrap_or_else(|| "image".to_string()),
-                                    img.mime_type.clone(),
-                                ));
-                            }
-                            other => {
-                                tracing::warn!(uri = ?other, "dropping image prompt block: unsupported uri scheme");
-                            }
-                        }
+                        tracing::warn!(uri = ?img.uri, "dropping image prompt block: unsupported uri scheme");
                         continue;
-                    }
+                    };
+                    let name = basename_of(img.uri.as_deref()).unwrap_or_else(|| "image".into());
+                    files.push(dto::PromptFile::new(uri, name, &img.mime_type));
                 }
                 acp::ContentBlock::ResourceLink(link) => {
-                    // The BUG: Zed @-mentions arrive as resource_link. The
-                    // uri goes into `url` verbatim — the opencode server
-                    // resolves file:// locally (server co-located with the
-                    // client).
                     let filename = if link.name.is_empty() {
                         basename_of(Some(&link.uri)).unwrap_or_else(|| "file".to_string())
                     } else {
@@ -223,56 +199,43 @@ impl AgentService {
                             .unwrap_or_else(|| "text/plain".to_string()),
                     ));
                 }
-                acp::ContentBlock::Resource(res) => {
-                    // Rare from Zed (it prefers resource_link): text
-                    // file:// resources fold into `text` as `[path] content`
-                    // (official emits `[${path}${line? ":"+line : ""}]`),
-                    // data:/blob resources become files entries.
-                    match &res.resource {
-                        acp::EmbeddedResourceResource::TextResourceContents(t) => {
-                            let (path, line) = path_and_line(&t.uri);
-                            if t.uri.starts_with("file://") {
-                                let mut head = path.unwrap_or_default();
-                                if let Some(line) = line {
-                                    head.push(':');
-                                    head.push_str(&line);
-                                }
-                                text.push_str(&format!("[{head}] {}", t.text));
-                            } else if t.uri.starts_with("data:") {
-                                files.push(dto::PromptFile::new(
-                                    t.uri.clone(),
-                                    basename_of(Some(&t.uri)).unwrap_or_else(|| "file".to_string()),
-                                    t.mime_type
-                                        .clone()
-                                        .unwrap_or_else(|| "text/plain".to_string()),
-                                ));
-                            } else {
-                                tracing::warn!(uri = %t.uri, "dropping text resource prompt block: unsupported uri scheme");
+                acp::ContentBlock::Resource(res) => match &res.resource {
+                    acp::EmbeddedResourceResource::TextResourceContents(t) => {
+                        let (path, line) = path_and_line(&t.uri);
+                        if let Some(mut head) = path {
+                            if let Some(line) = line {
+                                head.push(':');
+                                head.push_str(&line);
                             }
-                        }
-                        acp::EmbeddedResourceResource::BlobResourceContents(b) => {
-                            if b.uri.starts_with("file://") || b.uri.starts_with("data:") {
-                                files.push(dto::PromptFile::new(
-                                    b.uri.clone(),
-                                    basename_of(Some(&b.uri)).unwrap_or_else(|| "file".to_string()),
-                                    b.mime_type
-                                        .clone()
-                                        .unwrap_or_else(|| "application/octet-stream".to_string()),
-                                ));
-                            } else {
-                                tracing::warn!(uri = %b.uri, "dropping blob resource prompt block: unsupported uri scheme");
-                            }
-                        }
-                        other => {
-                            // Future resource content kinds: drop, never fail
-                            // the turn.
-                            tracing::warn!(kind = ?other, "dropping unmappable resource prompt block");
+                            text.push_str(&format!("[{head}] {}", t.text));
+                        } else if t.uri.starts_with("data:") {
+                            files.push(dto::PromptFile::new(
+                                &t.uri,
+                                "file",
+                                t.mime_type.as_deref().unwrap_or("text/plain"),
+                            ));
+                        } else {
+                            tracing::warn!(uri = %t.uri, "dropping text resource prompt block: unsupported uri scheme");
                         }
                     }
-                }
+                    acp::EmbeddedResourceResource::BlobResourceContents(b) => {
+                        if b.uri.starts_with("file://") || b.uri.starts_with("data:") {
+                            files.push(dto::PromptFile::new(
+                                b.uri.clone(),
+                                basename_of(Some(&b.uri)).unwrap_or_else(|| "file".to_string()),
+                                b.mime_type
+                                    .clone()
+                                    .unwrap_or_else(|| "application/octet-stream".to_string()),
+                            ));
+                        } else {
+                            tracing::warn!(uri = %b.uri, "dropping blob resource prompt block: unsupported uri scheme");
+                        }
+                    }
+                    other => {
+                        tracing::warn!(kind = ?other, "dropping unmappable resource prompt block");
+                    }
+                },
                 other => {
-                    // Audio and any future variant: no official mapping, a
-                    // dropped block must NOT kill the turn.
                     tracing::warn!(kind = ?other, "dropping unmappable prompt content block");
                 }
             }
@@ -320,13 +283,7 @@ impl AgentService {
 
         self.stage_pending(&req.session_id, None).await;
 
-        // Subscribe BEFORE posting the prompt: the SSE stream has no replay
-        // (no Last-Event-ID), and a fast-failing turn — bad provider token,
-        // model outage — can emit its terminal `session.execution.failed`
-        // event within milliseconds of the POST, i.e. before a
-        // post-then-subscribe sequence connects. The loop would then wait
-        // forever and the ACP `session/prompt` response never arrives. A
-        // subscribe failure also leaves no orphaned turn server-side.
+        // SSE has no replay: a fast failure can arrive before the POST returns.
         let subscription = match self.subscribe_prompt(&req.session_id.0).await {
             Ok(subscription) => subscription,
             Err(error) => return responder.respond_with_error(error),
@@ -819,18 +776,7 @@ impl AgentService {
                 continue;
             }
 
-            // ---------- form → elicitation bridging (Release 0.8.5) ----------
-            // `form.created` (the `question` tool's forms.ask) is a
-            // turn-level signal, not an update: ask the ACP client via
-            // `elicitation/create` (form mode) and settle the form
-            // server-side before the turn resumes — the server holds the
-            // asker until a reply or cancel, with NO TTL, so an unhandled
-            // form hangs the tool forever. Auto-cancel when the client
-            // lacks the capability, the form is not representable, the
-            // turn is draining, or the form belongs to a CHILD session
-            // (native child ids are plain — the official child-namespaced
-            // toolCallId would match nothing the client has seen; see
-            // `forward_form` docs).
+            // The server waits indefinitely until the form is answered or cancelled.
             if let dto::SessionEvent::FormCreated(created) = &event {
                 let schema = crate::acp::form::requested_schema(
                     &created.form,
@@ -1056,27 +1002,15 @@ impl AgentService {
         detached: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<(PromptStream, Option<String>)>, AcpError> {
-        // Release 0.8.5: slash-command routing — official
-        // `detectSlashCommand` + catalog. `/compact` is a builtin; a listed
-        // command runs as a command; an advertised skill id (Release 0.9.0)
-        // attaches the skill over a normal prompt with the text VERBATIM
-        // (official parity: "as an @skill mention does elsewhere" — the
-        // server loads the skill from the structured attachment, it does not
-        // parse text); anything else prompts normally. Fetch failures
-        // degrade to a normal prompt.
         let slash = detect_slash_command(text);
         let (command, skill_id) = match &slash {
             Some((name, args)) if name != "compact" => {
                 let commands = self.backend.list_commands(cwd).await.unwrap_or_default();
-                if commands.iter().any(|c| {
-                    c.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str())
-                }) {
+                if commands.iter().any(|c| c["name"] == *name) {
                     (Some((name, args)), None)
                 } else {
                     let skills = self.backend.list_skills(cwd).await.unwrap_or_default();
-                    let is_skill = skills.iter().any(|s| {
-                        s.get("id").and_then(serde_json::Value::as_str) == Some(name.as_str())
-                    });
+                    let is_skill = skills.iter().any(|s| s["id"] == *name);
                     (None, is_skill.then_some(name))
                 }
             }
@@ -1113,33 +1047,27 @@ impl AgentService {
         if let Err(error) = &submitted
             && !recovered
             && !detached
+            && self.backend.recover_turn(error).await.map_err(|e| {
+                AcpError::new(
+                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                    format!("prompt failed: {error}; {e}"),
+                )
+            })?
         {
-            match self.backend.recover_turn(error).await {
-                Ok(true) => {
-                    stream.backend = self.prompt_backend();
-                    stream.events =
-                        stream
-                            .backend
-                            .event_stream(session_id)
-                            .await
-                            .map_err(|error| {
-                                AcpError::internal_error().data(format!(
-                                    "failed to subscribe to events after reconnecting: {error}"
-                                ))
-                            })?;
-                    if cancelled() {
-                        return Ok(None);
-                    }
-                    submitted = submit(stream.backend.as_ref()).await;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    return Err(AcpError::new(
-                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
-                        format!("prompt failed: {error}; {e}"),
-                    ));
-                }
+            stream.backend = self.prompt_backend();
+            stream.events = stream
+                .backend
+                .event_stream(session_id)
+                .await
+                .map_err(|error| {
+                    AcpError::internal_error().data(format!(
+                        "failed to subscribe to events after reconnecting: {error}"
+                    ))
+                })?;
+            if cancelled() {
+                return Ok(None);
             }
+            submitted = submit(stream.backend.as_ref()).await;
         }
         let inbox_id = match submitted {
             Ok(id) => id,

@@ -630,16 +630,13 @@ fn cursor_token(cursor: Option<&Cursor>) -> Option<String> {
 }
 
 fn encode_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+    const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    utf8_percent_encode(s, SEGMENT).to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -687,7 +684,7 @@ pub struct SessionAgentRequest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dto::PromptFile;
     use reqwest::header::AUTHORIZATION;
@@ -784,28 +781,60 @@ mod tests {
         assert_eq!(encode_segment("msg_x~1"), "msg_x~1");
     }
 
-    #[tokio::test]
-    async fn command_accepts_no_content_response() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    pub(crate) async fn mock_server(
+        exchanges: Vec<(String, Option<String>)>,
+    ) -> (OpencodeClient, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =
             OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
         let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut line = String::new();
-            socket.read_line(&mut line).await.unwrap();
-            assert_eq!(
-                line.trim_end(),
-                "POST /api/session/ses_test/command HTTP/1.1"
-            );
-            socket
-                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            let mut bodies = Vec::new();
+            for (request, response) in exchanges {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), request);
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        content_length = length.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                socket.read_exact(&mut body).await.unwrap();
+                bodies.push(body);
+                let (status, response) = match response.as_deref() {
+                    Some(body) => ("200 OK", body),
+                    None => ("204 No Content", ""),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            bodies
         });
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn command_accepts_no_content_response() {
+        let (client, server) = mock_server(vec![(
+            "POST /api/session/ses_test/command HTTP/1.1".into(),
+            None,
+        )])
+        .await;
         let result = client
             .command(
                 "ses_test",
@@ -825,33 +854,10 @@ mod tests {
 
     #[tokio::test]
     async fn config_entries_are_scoped_to_the_requested_directory() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut lines = (&mut socket).lines();
-            assert_eq!(
-                lines.next_line().await.unwrap().unwrap(),
-                "GET /api/config?location%5Bdirectory%5D=%2Fproject HTTP/1.1"
-            );
-            while lines
-                .next_line()
-                .await
-                .unwrap()
-                .is_some_and(|line| !line.is_empty())
-            {}
-            let body = r#"[{"type":"document","path":"/p/opencode.json","info":{"commands":{"audit":{"template":"Audit $1"}}}}]"#;
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(reply.as_bytes()).await.unwrap();
-        });
+        let (client, server) = mock_server(vec![(
+            "GET /api/config?location%5Bdirectory%5D=%2Fproject HTTP/1.1".into(),
+            Some(r#"[{"type":"document","path":"/p/opencode.json","info":{"commands":{"audit":{"template":"Audit $1"}}}}]"#.into()),
+        )]).await;
         let entries = client.config_in("/project").await.unwrap();
         server.await.unwrap();
         assert_eq!(entries.len(), 1);
@@ -860,47 +866,28 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_and_default_are_scoped_to_the_requested_directory() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
-        let server = tokio::spawn(async move {
-            for (path, data) in [
-                (
-                    "/api/model",
-                    r#"[{"id":"model-x","providerID":"provider-x","variants":[{"id":"high"}]}]"#,
-                ),
-                (
-                    "/api/model/default",
-                    r#"{"id":"model-x","providerID":"provider-x","variants":[{"id":"high"}]}"#,
-                ),
-                ("/api/model/default", "null"),
-            ] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut lines = (&mut socket).lines();
-                assert_eq!(
-                    lines.next_line().await.unwrap().unwrap(),
-                    format!("GET {path}?location%5Bdirectory%5D=%2Fproject+with+spaces HTTP/1.1")
-                );
-                while lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .is_some_and(|line| !line.is_empty())
-                {}
-                let body = format!(
+        let exchanges = [
+            (
+                "/api/model",
+                r#"[{"id":"model-x","providerID":"provider-x","variants":[{"id":"high"}]}]"#,
+            ),
+            (
+                "/api/model/default",
+                r#"{"id":"model-x","providerID":"provider-x","variants":[{"id":"high"}]}"#,
+            ),
+            ("/api/model/default", "null"),
+        ]
+        .into_iter()
+        .map(|(path, data)| {
+            (
+                format!("GET {path}?location%5Bdirectory%5D=%2Fproject+with+spaces HTTP/1.1"),
+                Some(format!(
                     r#"{{"location":{{"directory":"/project with spaces"}},"data":{data}}}"#
-                );
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
+                )),
+            )
+        })
+        .collect();
+        let (client, server) = mock_server(exchanges).await;
 
         let models = client.models("/project with spaces").await.unwrap();
         assert_eq!(models[0].variants[0].id, "high");
@@ -923,77 +910,41 @@ mod tests {
 
     #[tokio::test]
     async fn view_terminal_posts_only_for_the_matching_latest_idle_record() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
         for latest_id in ["msg_other", "msg_expected"] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let mut exchanges = vec![
-                    (
-                        "GET /api/session/ses_test HTTP/1.1",
-                        r#"{"data":{"id":"ses_test","time":{"idle":12345}}}"#.to_owned(),
-                    ),
-                    (
-                        "GET /api/session/ses_test/message?type=idle&limit=1&order=desc HTTP/1.1",
+            let mut exchanges = vec![
+                (
+                    "GET /api/session/ses_test HTTP/1.1".into(),
+                    Some(r#"{"data":{"id":"ses_test","time":{"idle":12345}}}"#.to_owned()),
+                ),
+                (
+                    "GET /api/session/ses_test/message?type=idle&limit=1&order=desc HTTP/1.1"
+                        .into(),
+                    Some(
                         serde_json::json!({"data": [{
                             "id": latest_id, "type": "idle", "time": {"created": 12345}
                         }]})
                         .to_string(),
                     ),
-                ];
-                if latest_id == "msg_expected" {
-                    exchanges.push(("POST /api/session/ses_test/view HTTP/1.1", String::new()));
-                }
+                ),
+            ];
+            if latest_id == "msg_expected" {
+                exchanges.push(("POST /api/session/ses_test/view HTTP/1.1".into(), None));
+            }
 
-                for (request, response) in exchanges {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let mut socket = BufReader::new(socket);
-                    let mut line = String::new();
-                    socket.read_line(&mut line).await.unwrap();
-                    assert_eq!(line.trim_end(), request);
-                    let mut content_length = 0;
-                    loop {
-                        line.clear();
-                        socket.read_line(&mut line).await.unwrap();
-                        if line.trim_end().is_empty() {
-                            break;
-                        }
-                        if let Some(length) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            content_length = length.trim().parse().unwrap();
-                        }
-                    }
-                    if request.starts_with("POST") {
-                        let mut body = vec![0; content_length];
-                        socket.read_exact(&mut body).await.unwrap();
-                        assert_eq!(
-                            serde_json::from_slice::<Value>(&body).unwrap(),
-                            serde_json::json!({"idle": 12345})
-                        );
-                    }
-                    let status = if response.is_empty() {
-                        "204 No Content"
-                    } else {
-                        "200 OK"
-                    };
-                    let reply = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                        response.len()
-                    );
-                    socket.write_all(reply.as_bytes()).await.unwrap();
-                }
-            });
+            let (client, server) = mock_server(exchanges).await;
 
             tokio::time::timeout(Duration::from_secs(2), async {
-                let client = OpencodeClient::new(&url, "").unwrap();
                 client
                     .view_terminal("ses_test", "msg_expected")
                     .await
                     .unwrap();
-                server.await.unwrap();
+                let bodies = server.await.unwrap();
+                if latest_id == "msg_expected" {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bodies[2]).unwrap(),
+                        serde_json::json!({"idle": 12345})
+                    );
+                }
             })
             .await
             .expect("view request and mock server complete");

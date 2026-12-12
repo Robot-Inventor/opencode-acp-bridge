@@ -12,14 +12,7 @@ use super::{
     MappingState, compaction_marker, event_session_id, text_chunk, to_updates, to_updates_annotated,
 };
 
-// Wire facts the pairing relies on (live capture):
-// - The spawner tool is named `subagent` (aliased) or `task` (stock); its
-//   input events precede the child's `session.created {parentID, title}`.
-// - `session.tool.progress` on the PARENT's spawner call carries
-//   `metadata: {"sessionID": "<child>", "status": "running"}` — the direct
-//   child linkage, also echoed on the spawner's `tool.success` metadata.
-// - Continuation calls carry `sessionID` inside the tool input (`called` /
-//   `input.ended`) and fire NO `session.created` (the child already exists).
+// Continuations identify the child in tool input and emit no session.created.
 
 pub const SUBAGENT_META_KEY: &str = "subagent_session_info";
 
@@ -31,14 +24,6 @@ pub fn is_spawner_name(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "task" | "subagent")
 }
 
-/// Release 0.7.1: the display title for a subagent-SPAWNER tool call.
-///
-/// Zed's own `spawn_agent` card labels itself with the dispatch
-/// `description`; the bridge aligns the spawner card title to the same
-/// convention: the input's `description` (trimmed), truncated to 80
-/// characters + "…" on the wire (the renderer truncates via CSS too, but
-/// the wire must not carry unbounded strings), falling back to the tool
-/// name.
 pub(crate) fn spawner_display_title(name: &str, input: Option<&serde_json::Value>) -> String {
     let description = input
         .and_then(|i| i.get("description"))
@@ -62,11 +47,7 @@ fn truncate_title(s: &str) -> String {
     }
 }
 
-/// Release 0.9.0: the ACP v1 subagent-session announcement
-/// (`session/update` `subagent_update` on the PARENT session). Zed creates
-/// the child thread from this update and only then links the parent's task
-/// card to a real transcript — without it the card renders but cannot be
-/// opened. Must precede any update addressed to the child's session id.
+/// Zed needs the parent announcement before any updates addressed to the child.
 pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) -> SessionUpdate {
     let mut update = SubagentUpdate::new(child_id.to_string()).title(title.to_string());
     if running {
@@ -78,10 +59,7 @@ pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) 
     SessionUpdate::SubagentUpdate(update)
 }
 
-/// How one child (subagent) run ended — observed from the CHILD's own
-/// execution terminal or its `experimental.job.updated` terminal status,
-/// never inferred from the spawner's tool call (on opencode 2.4.5 the
-/// spawner completes at DISPATCH while the child job keeps running).
+/// The spawner can complete at dispatch, before the child job ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildEnd {
     Succeeded,

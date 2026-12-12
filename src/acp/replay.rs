@@ -1,10 +1,4 @@
-//! `session/load` history replay — the ACP hard contract: replays all
-//! persisted session updates BEFORE the `session/load` response, so clients
-//! reconstruct the transcript (Zed restores the same `messageId`s).
-//!
-//! Records arrive newest-first (2.0.21 `GET …/message`); this module reverses
-//! to chronological order. `kind=idle|model-switched` records carry no user
-//! content and are skipped.
+//! Replay newest-first records in chronological order before responding to `session/load`.
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, ResourceLink, SessionUpdate, TextContent, ToolCall, ToolCallStatus,
@@ -19,13 +13,7 @@ use super::updates::{
     tool_update,
 };
 
-/// Release 0.6.0: a child (subagent) session matched to ONE replayed
-/// spawner tool call of the parent — the replay attaches
-/// `_meta.subagent_session_info` to the replayed declaration + terminal
-/// update so Zed's view-creation scan discovers and loads the child.
-/// `entries` is the child's total transcript entry count (its own
-/// history: user messages + assistant messages + tool parts) — the
-/// closed-slice end index.
+/// Child transcript matched to a parent spawner call for Zed replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayChildMeta {
     pub call_id: String,
@@ -48,12 +36,6 @@ pub fn replay_updates(
             "user" => {
                 out.extend(user_message_chunks(record));
             }
-            // Release 0.8.1 (`--show-synthetic`): system-injected messages
-            // replay as user chunks ONLY with the flag on — off (default)
-            // they are skipped, matching the live listener. The wire text
-            // is the notification body (e.g. the `<shell …>` completion
-            // block); the `description` lane (background command) is not
-            // decoded — the body renders as-is, same text source as live.
             "synthetic" => {
                 if show_synthetic {
                     out.extend(user_message_chunks(record));
@@ -65,9 +47,6 @@ pub fn replay_updates(
                 }
             }
             "assistant" => {
-                // Official replay numbering: reasoning ordinals count ONLY
-                // reasoning parts within one assistant message (Release
-                // 0.8.5 — mirrors the live wire ordinal semantics).
                 let mut reasoning_ordinal = 0u32;
                 for part in record.content.iter().flatten() {
                     if matches!(part, Part::Reasoning { .. }) {
@@ -94,11 +73,7 @@ pub fn replay_updates(
     out
 }
 
-/// One user record (`kind: "user"` or `"synthetic"`) → its user chunks:
-/// a Text chunk for `text` plus one ResourceLink chunk per usable
-/// attachment, all on the record's message id (Zed merges adjacent chunks
-/// by messageId into one user message). Text first, files after —
-/// deterministic order. Empty records (no text, no files) yield nothing.
+/// Zed merges adjacent chunks with the same message id.
 fn user_message_chunks(record: &MessageRecord) -> Vec<SessionUpdate> {
     let mut out = Vec::new();
     if let Some(text) = &record.text {
@@ -120,9 +95,6 @@ pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<
     if uri.is_empty() {
         return None;
     }
-    // The chip label: the echo's `name` when present, else the uri basename —
-    // the 2.4.6 server omits `name` for entries it names itself (and inline
-    // `data:` entries carry none, but those have no uri and never get here).
     let name = file
         .name
         .clone()
@@ -167,9 +139,6 @@ fn compaction_replay_update(record: &MessageRecord, supported: bool) -> Option<S
     }
 }
 
-/// The legacy marker for a replayed compaction record: the same
-/// `_meta["opencode/compaction"]` shape as the live path, with the record's
-/// status vocabulary (`completed` / `failed` — the official marker values).
 fn compaction_replay_marker(record: &MessageRecord) -> SessionUpdate {
     compaction_marker(
         record.status.as_deref().unwrap_or_default(),
@@ -293,10 +262,6 @@ fn tool_part(
     out
 }
 
-/// The `_meta.subagent_session_info` map for a replayed child: the open
-/// slice is closed — start 0, end = the child's last entry index (inclusive,
-/// matching Zed's native `num_entries - 1` convention; Zed caps the embedded
-/// transcript display to the trailing 8 anyway).
 fn subagent_meta_of(child: &ReplayChildMeta) -> serde_json::Map<String, serde_json::Value> {
     super::updates::subagent_meta(&child.session_id, 0, Some(child.entries.saturating_sub(1)))
 }

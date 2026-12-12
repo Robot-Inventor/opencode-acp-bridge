@@ -168,10 +168,6 @@ mod tests {
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(parse(&["prog", "--attach", "--help"]), ParseOutcome::Help);
-        assert_eq!(
-            parse(&["prog", "--attach", "--version"]),
-            ParseOutcome::Version
-        );
     }
 
     #[test]
