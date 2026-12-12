@@ -2035,7 +2035,15 @@ fn path_and_line(uri: &str) -> (Option<String>, Option<String>) {
         let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
         (!digits.is_empty()).then_some(digits)
     });
-    (Some(uri_path(uri).to_owned()), line)
+
+    let mut path = percent_encoding::percent_decode_str(uri_path(uri))
+        .decode_utf8_lossy()
+        .into_owned();
+    if matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        path.remove(0);
+    }
+
+    (Some(path), line)
 }
 
 #[cfg(test)]
@@ -8393,6 +8401,16 @@ mod tests {
                 "line 10..20",
                 "file:///tmp/notes.md?column=5#L10:20",
                 "[/tmp/notes.md:10] line 10..20",
+            ),
+            (
+                "content",
+                "file:///tmp/my%20file.rs#L10:20",
+                "[/tmp/my file.rs:10] content",
+            ),
+            (
+                "content",
+                "file:///C%3A/src/%E6%97%A5%E6%9C%AC%E8%AA%9E%23.rs#L5",
+                "[C:/src/日本語#.rs:5] content",
             ),
         ] {
             let resource =
