@@ -22,7 +22,7 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -39,7 +39,7 @@ jobs:
       - name: package (windows)
         if: runner.os == 'Windows'
         run: Compress-Archive -Path target/${{ matrix.target }}/release/opencode-acp-bridge.exe -DestinationPath opencode-acp-bridge-${{ matrix.target }}.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: asset-${{ matrix.target }}
           path: opencode-acp-bridge-${{ matrix.target }}.*
@@ -48,7 +48,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           path: dist
           pattern: asset-*
