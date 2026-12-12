@@ -112,6 +112,7 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
         let run = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)
+            .arg("--literal-pathspecs")
             .arg("add")
             .arg("--")
             .args(&resolved)
@@ -193,13 +194,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn staging_leaves_unrelated_files_unstaged() {
         let (_guard, repo) = scaffold(true);
-        std::fs::write(repo.join("notes.txt"), "hello").unwrap();
-        std::fs::write(repo.join("unrelated.txt"), "user manual edit").unwrap();
+        std::fs::write(repo.join("a[1].txt"), "hello").unwrap();
+        std::fs::write(repo.join("a1.txt"), "user manual edit").unwrap();
         let mut state = GitAddState::default();
-        state.add("notes.txt");
+        state.add("a[1].txt");
         let outcome = stage_paths(&repo, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
-        assert_eq!(staged_files(&repo), vec!["notes.txt"]);
+        assert_eq!(staged_files(&repo), vec!["a[1].txt"]);
     }
 
     #[tokio::test]
