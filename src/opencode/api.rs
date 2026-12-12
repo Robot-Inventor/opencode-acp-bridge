@@ -79,6 +79,11 @@ fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
     records
 }
 
+enum MessageHistory {
+    Replay,
+    Cursor { full_history: bool },
+}
+
 #[derive(Debug, Clone)]
 pub struct OpencodeClient {
     http: Client,
@@ -452,21 +457,43 @@ impl OpencodeClient {
         })
     }
 
+    pub(crate) async fn all_messages(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<MessageRecord>> {
+        self.collect_messages(session_id, MessageHistory::Replay)
+            .await
+    }
+
     pub async fn cursor_messages(
         &self,
         session_id: &str,
         full_history: bool,
     ) -> anyhow::Result<Vec<MessageRecord>> {
+        self.collect_messages(session_id, MessageHistory::Cursor { full_history })
+            .await
+    }
+
+    async fn collect_messages(
+        &self,
+        session_id: &str,
+        history: MessageHistory,
+    ) -> anyhow::Result<Vec<MessageRecord>> {
         let mut records = Vec::new();
         let mut cursor = None;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         loop {
             let page = self.message_page(session_id, cursor.as_deref()).await?;
-            for record in page.data {
-                records.push(serde_json::from_value(record)?);
-            }
-            if !full_history {
-                return Ok(records);
+            match history {
+                MessageHistory::Replay => records.extend(decode_records(page.data)),
+                MessageHistory::Cursor { full_history } => {
+                    for record in page.data {
+                        records.push(serde_json::from_value(record)?);
+                    }
+                    if !full_history {
+                        return Ok(records);
+                    }
+                }
             }
             let Some(next) = page.cursor.and_then(|cursor| cursor.next) else {
                 return Ok(records);

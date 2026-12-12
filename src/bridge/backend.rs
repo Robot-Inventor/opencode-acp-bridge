@@ -275,7 +275,7 @@ impl OpenCodeBackend for HttpBackend {
 
     fn messages(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
         let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| Ok(client.messages(&session_id, None).await?.data)))
+        Box::pin(self.call(async move |client| client.all_messages(&session_id).await))
     }
 
     fn cursor_messages(
