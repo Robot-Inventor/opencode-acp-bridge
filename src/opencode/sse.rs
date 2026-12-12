@@ -8,10 +8,11 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
 const BACKOFF_CAP_SECS: u64 = 5;
+const EVENT_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
     match envelope.kind.as_str() {
@@ -62,6 +63,13 @@ type StreamError = EventStreamError<reqwest::Error>;
 async fn open_event_stream(
     client: &OpencodeClient,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>, ApiError> {
+    let resp = timeout(EVENT_STREAM_OPEN_TIMEOUT, event_response(client))
+        .await
+        .map_err(|_| ApiError::EventStreamTimeout(EVENT_STREAM_OPEN_TIMEOUT))??;
+    Ok(Box::pin(resp.bytes_stream().eventsource()))
+}
+
+async fn event_response(client: &OpencodeClient) -> Result<reqwest::Response, ApiError> {
     let resp = client
         .event_request()
         .send()
@@ -87,7 +95,7 @@ async fn open_event_stream(
             body,
         });
     }
-    Ok(Box::pin(resp.bytes_stream().eventsource()))
+    Ok(resp)
 }
 
 pub(crate) fn backoff(attempt: u32) -> Duration {

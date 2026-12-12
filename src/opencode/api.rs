@@ -21,6 +21,8 @@ const AUTH_USER: &str = "opencode";
 pub enum ApiError {
     #[error("invalid base URL `{given}`: {detail}")]
     BadBase { given: String, detail: String },
+    #[error("timed out opening GET /api/event after {0:?}")]
+    EventStreamTimeout(Duration),
     #[error("HTTP {status} on {method} {path}: {body}")]
     Http {
         status: u16,
