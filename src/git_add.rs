@@ -25,8 +25,12 @@ impl GitAddState {
         &self.pending
     }
 
-    pub fn clear(&mut self) {
-        self.pending.clear();
+    pub fn take(&mut self) -> HashSet<String> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub fn restore(&mut self, paths: &HashSet<String>) {
+        self.pending.extend(paths.iter().cloned());
     }
 }
 

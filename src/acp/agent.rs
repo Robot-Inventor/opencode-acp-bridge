@@ -829,17 +829,17 @@ impl AgentService {
         {
             return;
         }
+        // Take (not clone) the set so paths added while staging runs survive a success.
         let paths = {
-            let pending = entry.git_add.lock().expect("git_add lock");
+            let mut pending = entry.git_add.lock().expect("git_add lock");
             if pending.is_empty() {
                 return;
             }
-            pending.pending().clone()
+            pending.take()
         };
         let cwd = std::path::PathBuf::from(&entry.cwd);
         match crate::git_add::stage_paths(&cwd, &paths).await {
             crate::git_add::StagingOutcome::Staged => {
-                entry.git_add.lock().expect("git_add lock").clear();
                 tracing::info!(
                     session = %root_sid,
                     count = paths.len(),
@@ -848,6 +848,7 @@ impl AgentService {
                 );
             }
             crate::git_add::StagingOutcome::PrecheckFailed => {
+                entry.git_add.lock().expect("git_add lock").restore(&paths);
                 tracing::warn!(
                     session = %root_sid,
                     count = paths.len(),
@@ -855,6 +856,7 @@ impl AgentService {
                 );
             }
             crate::git_add::StagingOutcome::Failed => {
+                entry.git_add.lock().expect("git_add lock").restore(&paths);
                 tracing::warn!(
                     session = %root_sid,
                     count = paths.len(),
@@ -4344,6 +4346,68 @@ mod tests {
                     staged_files(&repo),
                     vec!["a.txt"],
                     "retained set staged at the next prompt"
+                );
+                Ok(())
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn zed_git_add_success_keeps_paths_added_while_staging_is_in_flight() {
+        let (_guard, repo) = scaffold(true);
+        std::fs::write(repo.join("a.txt"), "hello").unwrap();
+        let backend = MockBackend::new();
+        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc_in_test = Arc::clone(&svc);
+        let cwd2 = repo.to_string_lossy().to_string();
+        run_service(
+            svc,
+            Arc::clone(&backend),
+            move |backend, _collected, cx| async move {
+                initialize(&cx).await?;
+                let ns = request(&cx, NewSessionRequest::new(&cwd2)).await?;
+                let sid = ns.session_id.clone();
+                let parent = sid.0.as_ref().to_string();
+
+                backend.push(step_ended(&parent, "msg_1", Some(vec!["a.txt"])));
+                backend.push(execution_succeeded(&parent));
+                request(&cx, text_prompt(sid.clone(), "turn one")).await?;
+                assert!(
+                    staged_files(&repo).is_empty(),
+                    "turn one only collects; staging happens on the next prompt"
+                );
+
+                std::fs::write(repo.join(".git/index.lock"), "held").unwrap();
+                backend.push(execution_succeeded(&parent));
+                let entry = svc_in_test.session_entry(&sid).expect("session entry");
+                let (turn_two, _) = tokio::join!(
+                    request(&cx, text_prompt(sid.clone(), "turn two")),
+                    async {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !entry.git_add.lock().expect("git_add lock").is_empty()
+                            && Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        entry.git_add.lock().expect("git_add lock").add("b.txt");
+                        std::fs::write(repo.join("b.txt"), "hello-b").unwrap();
+                        std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
+                    },
+                );
+                turn_two?;
+                assert_eq!(
+                    staged_files(&repo),
+                    vec!["a.txt"],
+                    "only the taken set was staged"
+                );
+
+                backend.push(execution_succeeded(&parent));
+                request(&cx, text_prompt(sid.clone(), "turn three")).await?;
+                assert_eq!(
+                    staged_files(&repo),
+                    vec!["a.txt", "b.txt"],
+                    "path added mid-staging is staged at the next prompt"
                 );
                 Ok(())
             },
