@@ -2018,8 +2018,8 @@ pub(crate) fn basename_of(uri: Option<&str>) -> Option<String> {
     if uri.starts_with("data:") {
         return None;
     }
-    let path = uri_path(uri).strip_prefix("file://").unwrap_or(uri);
-    path.rsplit('/')
+    uri_path(uri)
+        .rsplit('/')
         .next()
         .filter(|b| !b.is_empty())
         .map(str::to_string)
