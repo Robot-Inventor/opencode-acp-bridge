@@ -404,6 +404,9 @@ Before this a single unmappable record aborted the whole response, so
   `diff` string fallback**; `files[]` present ⇒ authoritative, the string is
   never consulted (per-entry failures skip only that entry — an entry with
   neither path nor patch is skipped too, never fatal).
+  The combined string parses per file: sections split on `Index:` or
+  `diff --git` headers, and a patch with neither parses whole (path from
+  `filediff.file` or the `+++`/`---` headers).
 
 ## Turn flow for the bridge (prompt)
 

@@ -114,14 +114,19 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<Diff> {
         )
     };
 
-    let Some(start) = lines.iter().position(|line| line.starts_with("Index: ")) else {
+    let is_separator =
+        |line: &str| line.starts_with("Index: ") || line.starts_with("diff --git ");
+    let Some(start) = lines.iter().position(|line| is_separator(line)) else {
         let path = fallback_path.or_else(|| derive_path_from_headers(&lines));
         return parse(path, &lines).into_iter().collect();
     };
     lines[start..]
-        .chunk_by(|_, next| !next.starts_with("Index: "))
+        .chunk_by(|_, next| !is_separator(next))
         .filter_map(|section| {
-            let path = section[0].strip_prefix("Index: ").map(str::trim);
+            let path = section[0]
+                .strip_prefix("Index: ")
+                .map(str::trim)
+                .or_else(|| derive_path_from_headers(section));
             parse(path, &section[1..])
         })
         .collect()
@@ -129,7 +134,11 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<Diff> {
 
 fn derive_path_from_headers<'a>(body: &[&'a str]) -> Option<&'a str> {
     let header = |prefix: &str| body.iter().find_map(|line| line.strip_prefix(prefix));
-    let path = header("+++ ").or_else(|| header("--- "))?.trim();
+    // A deleted file has no new-side path, so `+++ /dev/null` must fall through to `---`.
+    let path = header("+++ ")
+        .filter(|p| p.trim() != "/dev/null")
+        .or_else(|| header("--- "))?
+        .trim();
     Some(
         path.strip_prefix("a/")
             .or_else(|| path.strip_prefix("b/"))
@@ -423,6 +432,91 @@ mod tests {
         assert_eq!(d1.path.to_string_lossy(), "/repo/util.rs");
         assert_eq!(d1.old_text.as_deref(), Some("old util\n"));
         assert_eq!(d1.new_text, "new util\nextra\n");
+    }
+
+    #[test]
+    fn git_style_sections_split_on_diff_git_lines() {
+        let patch = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/b.txt b/b.txt\n",
+            "--- a/b.txt\n",
+            "+++ b/b.txt\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+        let meta = ToolMetadata {
+            diff: Some(patch.to_string()),
+            ..Default::default()
+        };
+        let blocks = diff_blocks(&meta);
+        assert_eq!(blocks.len(), 2, "one block per diff --git section");
+        let ToolCallContent::Diff(d0) = &blocks[0] else {
+            panic!()
+        };
+        assert_eq!(d0.path.to_string_lossy(), "a.txt");
+        assert_eq!(d0.old_text.as_deref(), Some("old\n"));
+        assert_eq!(d0.new_text, "new\n");
+        let ToolCallContent::Diff(d1) = &blocks[1] else {
+            panic!()
+        };
+        assert_eq!(d1.path.to_string_lossy(), "b.txt");
+        assert_eq!(d1.old_text.as_deref(), Some("before\n"));
+        assert_eq!(d1.new_text, "after\n");
+    }
+
+    #[test]
+    fn git_style_new_file_derives_path_from_b_side_header() {
+        let patch = concat!(
+            "diff --git a/new.txt b/new.txt\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/new.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+created\n",
+        );
+        let d = single_diff(patch);
+        assert_eq!(d.path.to_string_lossy(), "new.txt");
+        assert_eq!(d.old_text, None, "new file drops the old side");
+        assert_eq!(d.new_text, "created\n");
+    }
+
+    #[test]
+    fn git_style_deletion_derives_path_from_a_side_header() {
+        let patch = concat!(
+            "diff --git a/gone.txt b/gone.txt\n",
+            "deleted file mode 100644\n",
+            "--- a/gone.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+        );
+        let d = single_diff(patch);
+        assert_eq!(d.path.to_string_lossy(), "gone.txt");
+        assert_eq!(d.old_text.as_deref(), Some("bye\n"));
+        assert_eq!(d.new_text, "");
+    }
+
+    #[test]
+    fn diff_git_line_prefixed_in_hunk_body_does_not_split() {
+        let patch = concat!(
+            "diff --git a/p.patch b/p.patch\n",
+            "--- a/p.patch\n",
+            "+++ b/p.patch\n",
+            "@@ -1 +1,2 @@\n",
+            "-x\n",
+            "+diff --git a/c.txt b/c.txt\n",
+            "+y\n",
+        );
+        let d = single_diff(patch);
+        assert_eq!(d.path.to_string_lossy(), "p.patch");
+        assert_eq!(d.old_text.as_deref(), Some("x\n"));
+        assert_eq!(d.new_text, "diff --git a/c.txt b/c.txt\ny\n");
     }
 
     #[test]
