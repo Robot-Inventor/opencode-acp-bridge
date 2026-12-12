@@ -948,7 +948,8 @@ covered by construction, with zero tool-name bookkeeping.
   `git -C <cwd> rev-parse --show-toplevel` (one invocation replaces
   `--is-inside-work-tree` — the top IS the guard). `..` segments normalize
   in both relative and absolute forms; anything escaping the worktree top or
-  the session cwd is never staged.
+  the session cwd is never staged. Missing files are staged as deletions
+  only when `git ls-files` confirms an exact match in the local index.
 - Staging triggers: the LOCAL
   `session/prompt` handler BEFORE the POST, and the background listener's
   first `session.inbox.delivered` of a remote execution when it belongs to an
@@ -963,8 +964,8 @@ covered by construction, with zero tool-name bookkeeping.
   continuation (input `sessionID`, no `session.created`) arrives as an
   inbox user item — without the guard its own snapshot diff would be staged
   as if a user had prompted it.
-- Failure policy (unchanged): any pre-check failure (worktree top
-  unresolvable, a path missing locally, containment) or `git add` failure
+- Failure policy: any pre-check failure (worktree top unresolvable,
+  a missing path not confirmed in the index, containment) or `git add` failure
   (after 3 retries, 500 ms apart — the plugin's budget) logs a warning and
   RETAINS the whole pending set; the next prompt retries. Never a partial
   batch, never a killed message. Log at info on success: session, path

@@ -89,15 +89,41 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
         return StagingOutcome::PrecheckFailed;
     };
     let mut resolved: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let mut missing = HashSet::new();
     let mut skipped: Vec<String> = Vec::new();
     for f in files {
         match resolve_worktree(&top, f) {
-            Some(abs) if is_inside(cwd, &abs) && abs.exists() => resolved.push(abs),
             Some(abs) if is_inside(cwd, &abs) => {
-                skipped.push(format!("{} (missing locally)", abs.display()))
+                if !abs.exists() {
+                    missing.insert(abs.clone());
+                }
+                resolved.push(abs);
             }
             Some(abs) => skipped.push(format!("{} (outside the session directory)", abs.display())),
             None => skipped.push(format!("{f:?} (unresolvable / outside the worktree top)")),
+        }
+    }
+    if !missing.is_empty() {
+        let tracked = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .args(&missing)
+            .output();
+        if let Ok(out) = tracked
+            && out.status.success()
+        {
+            for path in out.stdout.split(|&byte| byte == 0) {
+                if let Ok(name) = std::str::from_utf8(path) {
+                    missing.remove(&top.join(name));
+                }
+            }
+        }
+        for path in missing {
+            skipped.push(format!(
+                "{} (missing locally, not confirmed tracked)",
+                path.display()
+            ));
         }
     }
     if !skipped.is_empty() {
@@ -189,6 +215,28 @@ pub(crate) mod tests {
         let outcome = stage_paths(&sub, state.pending()).await;
         assert_eq!(outcome, StagingOutcome::Staged);
         assert_eq!(staged_files(&repo), vec!["sub/a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn staging_removes_deleted_tracked_files_and_adds_new_files_together() {
+        let (_guard, repo) = scaffold(true);
+        std::fs::write(repo.join("old.rs"), "old").unwrap();
+        let mut state = GitAddState::default();
+        state.add("old.rs");
+        assert_eq!(
+            stage_paths(&repo, state.pending()).await,
+            StagingOutcome::Staged
+        );
+        assert_eq!(staged_files(&repo), vec!["old.rs"]);
+
+        std::fs::remove_file(repo.join("old.rs")).unwrap();
+        std::fs::write(repo.join("new.rs"), "new").unwrap();
+        state.add("new.rs");
+        assert_eq!(
+            stage_paths(&repo, state.pending()).await,
+            StagingOutcome::Staged
+        );
+        assert_eq!(staged_files(&repo), vec!["new.rs"]);
     }
 
     #[tokio::test]
