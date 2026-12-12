@@ -94,10 +94,16 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
     for f in files {
         match resolve_worktree(&top, f) {
             Some(abs) if is_inside(cwd, &abs) => {
-                if !abs.exists() {
-                    missing.insert(abs.clone());
+                match std::fs::symlink_metadata(&abs) {
+                    Ok(meta) if meta.is_dir() => {
+                        skipped.push(format!("{} (is a directory)", abs.display()));
+                    }
+                    Ok(_) => resolved.push(abs),
+                    Err(_) => {
+                        missing.insert(abs.clone());
+                        resolved.push(abs);
+                    }
                 }
-                resolved.push(abs);
             }
             Some(abs) => skipped.push(format!("{} (outside the session directory)", abs.display())),
             None => skipped.push(format!("{f:?} (unresolvable / outside the worktree top)")),
@@ -130,7 +136,7 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
         tracing::warn!(
             cwd = %cwd.display(),
             skipped = ?skipped,
-            "zed-git-add: pre-check failed — path(s) fail the topology guards; NOTHING staged, retaining"
+            "zed-git-add: pre-check rejected path(s); NOTHING staged, retaining"
         );
         return StagingOutcome::PrecheckFailed;
     }
@@ -273,6 +279,58 @@ pub(crate) mod tests {
         state3.add("sibling.txt");
         let outcome = stage_paths(&sub, state3.pending()).await;
         assert_eq!(outcome, StagingOutcome::PrecheckFailed);
+    }
+
+    #[tokio::test]
+    async fn precheck_rejects_paths_that_are_directories() {
+        let (_guard, repo) = scaffold(true);
+        std::fs::create_dir(repo.join("foo")).unwrap();
+        std::fs::write(repo.join("foo/inner.txt"), "unrelated").unwrap();
+        let mut state = GitAddState::default();
+        state.add("foo");
+        assert_eq!(
+            stage_paths(&repo, state.pending()).await,
+            StagingOutcome::PrecheckFailed
+        );
+        assert!(
+            staged_files(&repo).is_empty(),
+            "directory replacement must not pull in unrelated files"
+        );
+    }
+
+    #[tokio::test]
+    async fn precheck_rejects_worktree_dot_path() {
+        let (_guard, repo) = scaffold(true);
+        std::fs::write(repo.join("a.txt"), "hello").unwrap();
+        let mut state = GitAddState::default();
+        state.add(".");
+        assert_eq!(
+            stage_paths(&repo, state.pending()).await,
+            StagingOutcome::PrecheckFailed
+        );
+        assert!(staged_files(&repo).is_empty());
+    }
+
+    #[tokio::test]
+    async fn precheck_stages_symlink_itself_not_its_target_contents() {
+        let (_guard, repo) = scaffold(true);
+        std::fs::create_dir(repo.join("target")).unwrap();
+        std::fs::write(repo.join("target/inner.txt"), "unrelated").unwrap();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink("target", repo.join("link")).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_dir("target", repo.join("link")).is_ok();
+        if !created {
+            // Creating symlinks needs privileges (Windows without Developer Mode); skip rather than fail.
+            return;
+        }
+        let mut state = GitAddState::default();
+        state.add("link");
+        assert_eq!(
+            stage_paths(&repo, state.pending()).await,
+            StagingOutcome::Staged
+        );
+        assert_eq!(staged_files(&repo), vec!["link"]);
     }
 
     #[tokio::test]
