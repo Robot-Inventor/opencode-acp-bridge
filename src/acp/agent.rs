@@ -2140,6 +2140,7 @@ mod tests {
         fork_fail: bool,
         fork_not_found: bool,
         delete_fail: bool,
+        delete_not_found: bool,
         children_out: Option<Vec<dto::SessionInfo>>,
         child_list_calls: Vec<String>,
         repeat_messages: bool,
@@ -2665,12 +2666,21 @@ mod tests {
         fn delete_session(&self, session_id: &str) -> BackendFuture<'_, ()> {
             self.state().deleted.push(session_id.to_string());
             let fail = self.state().delete_fail;
+            let not_found = self.state().delete_not_found;
+            let not_found_path = format!("/session/{session_id}");
             Box::pin(async move {
-                if fail {
-                    Err(anyhow::anyhow!("mock delete failure"))
-                } else {
-                    Ok(())
+                if not_found {
+                    return Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
+                        status: 404,
+                        method: "DELETE".to_string(),
+                        path: not_found_path,
+                        body: String::new(),
+                    }));
                 }
+                if fail {
+                    return Err(anyhow::anyhow!("mock delete failure"));
+                }
+                Ok(())
             })
         }
 
@@ -6096,6 +6106,29 @@ mod tests {
                 .await
                 .expect("failed delete must keep the session usable");
             assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
+        .await;
+        assert_eq!(backend.state().deleted, vec!["ses_mock_1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_session_reports_not_found() {
+        let backend = MockBackend::new();
+        backend.state().delete_not_found = true;
+        run_client(&backend, move |_backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+            let err = request(&cx, acp::DeleteSessionRequest::new(sid.clone()))
+                .await
+                .expect_err("backend 404 must surface as session_not_found");
+            assert_eq!(
+                err.code,
+                agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+            );
+            let err = request(&cx, text_prompt(sid, "hi"))
+                .await
+                .expect_err("session confirmed gone must be unregistered");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             Ok(())
         })
         .await;

@@ -169,6 +169,14 @@ impl AgentService {
                 tracing::info!(session = %req.session_id, "ACP session/delete -> opencode");
                 responder.respond(acp::DeleteSessionResponse::new())
             }
+            Err(e) if is_not_found(&e) => {
+                self.sessions
+                    .lock()
+                    .expect("sessions lock")
+                    .remove(&req.session_id);
+                tracing::info!(session = %req.session_id, "ACP session/delete -> already gone on opencode");
+                responder.respond_with_error(acp::Error::session_not_found(req.session_id).into())
+            }
             Err(e) => {
                 tracing::error!(error = %e, session = %req.session_id, "backend delete_session failed");
                 responder
