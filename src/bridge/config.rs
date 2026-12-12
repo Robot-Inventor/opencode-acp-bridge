@@ -1,6 +1,7 @@
 #[cfg(test)]
 use std::collections::HashMap;
 use std::io;
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -165,14 +166,23 @@ fn resolve_service_file(env: &dyn EnvLike) -> Result<Option<ConnectionConfig>, C
             source,
         })?;
 
-    // `opencode serve --hostname 0.0.0.0` registers 0.0.0.0, which is not
-    // connectable from a client — map it to loopback.
     let hostname = match file.hostname.as_deref() {
         Some("0.0.0.0") | None => "127.0.0.1",
         Some(hostname) => hostname,
     };
+    let ipv6 = hostname
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(hostname);
+    let port = file.port;
+    let base_url = match ipv6.parse::<Ipv6Addr>() {
+        Ok(Ipv6Addr::UNSPECIFIED) => format!("http://[::1]:{port}"),
+        Ok(addr) => format!("http://[{addr}]:{port}"),
+        Err(_) => format!("http://{hostname}:{port}"),
+    };
+
     Ok(Some(ConnectionConfig {
-        base_url: format!("http://{hostname}:{}", file.port),
+        base_url,
         password: file.password,
         source: path_s,
     }))
@@ -384,6 +394,20 @@ mod tests {
             path.display().to_string(),
             "source names the actual path"
         );
+
+        for (hostname, expected) in [
+            ("::1", "http://[::1]:47779"),
+            ("::", "http://[::1]:47779"),
+            ("2001:db8::2", "http://[2001:db8::2]:47779"),
+            ("[::1]", "http://[::1]:47779"),
+            ("[::]", "http://[::1]:47779"),
+            ("localhost", "http://localhost:47779"),
+        ] {
+            let json = format!(r#"{{"port":47779,"password":"pw","hostname":"{hostname}"}}"#);
+            write_service_file(&home, &json);
+            let cfg = resolve_config(&ConnectMode::Default, &env).expect("resolves");
+            assert_eq!(cfg.base_url, expected, "{hostname}");
+        }
         std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
