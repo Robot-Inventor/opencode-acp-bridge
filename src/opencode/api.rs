@@ -23,6 +23,8 @@ pub enum ApiError {
     BadBase { given: String, detail: String },
     #[error("timed out opening GET /api/event after {0:?}")]
     EventStreamTimeout(Duration),
+    #[error("repeated OpenCode child session page")]
+    RepeatedChildSessionPage,
     #[error("HTTP {status} on {method} {path}: {body}")]
     Http {
         status: u16,
@@ -296,9 +298,25 @@ impl OpencodeClient {
     }
 
     pub async fn list_children(&self, parent_id: &str) -> Result<Vec<SessionInfo>, ApiError> {
-        let mut url = self.endpoint_url("/session");
-        url.query_pairs_mut().append_pair("parentID", parent_id);
-        self.send_data(Method::GET, url, None).await
+        let mut base = self.endpoint_url("/session");
+        base.query_pairs_mut().append_pair("parentID", parent_id);
+
+        let mut children = Vec::new();
+        let mut seen = HashSet::new();
+        let mut url = base.clone();
+        loop {
+            let page: Envelope<Vec<SessionInfo>> = self.send_json(Method::GET, url, None).await?;
+            children.extend(page.data);
+
+            let Some(next) = page.cursor.and_then(|cursor| cursor.next) else {
+                return Ok(children);
+            };
+            url = base.clone();
+            url.query_pairs_mut().append_pair("cursor", &next);
+            if !seen.insert(next) {
+                return Err(ApiError::RepeatedChildSessionPage);
+            }
+        }
     }
 
     fn pending_jobs_url(&self, session_id: &str) -> Url {
@@ -855,6 +873,26 @@ pub(crate) mod tests {
             bodies
         });
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn list_children_follows_cursors_for_the_same_parent() {
+        let (client, server) = mock_server(vec![
+            (
+                "GET /api/session?parentID=ses_parent HTTP/1.1".into(),
+                Some(r#"{"data":[{"id":"ses_a"}],"cursor":{"next":"a+b"}}"#.into()),
+            ),
+            (
+                "GET /api/session?parentID=ses_parent&cursor=a%2Bb HTTP/1.1".into(),
+                Some(r#"{"data":[{"id":"ses_b"}]}"#.into()),
+            ),
+        ])
+        .await;
+
+        let children = client.list_children("ses_parent").await.unwrap();
+        let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
+        assert_eq!(ids, ["ses_a", "ses_b"]);
+        server.await.unwrap();
     }
 
     #[tokio::test]
