@@ -160,12 +160,12 @@ impl AgentService {
         req: acp::DeleteSessionRequest,
         responder: Responder<acp::DeleteSessionResponse>,
     ) -> Result<(), AcpError> {
-        self.sessions
-            .lock()
-            .expect("sessions lock")
-            .remove(&req.session_id);
         match self.backend.delete_session(&req.session_id.0).await {
             Ok(()) => {
+                self.sessions
+                    .lock()
+                    .expect("sessions lock")
+                    .remove(&req.session_id);
                 tracing::info!(session = %req.session_id, "ACP session/delete -> opencode");
                 responder.respond(acp::DeleteSessionResponse::new())
             }

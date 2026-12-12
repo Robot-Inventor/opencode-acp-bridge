@@ -2139,6 +2139,7 @@ mod tests {
         ensure_ready_error: Option<String>,
         fork_fail: bool,
         fork_not_found: bool,
+        delete_fail: bool,
         children_out: Option<Vec<dto::SessionInfo>>,
         child_list_calls: Vec<String>,
         repeat_messages: bool,
@@ -2663,7 +2664,14 @@ mod tests {
 
         fn delete_session(&self, session_id: &str) -> BackendFuture<'_, ()> {
             self.state().deleted.push(session_id.to_string());
-            Box::pin(async { Ok(()) })
+            let fail = self.state().delete_fail;
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow::anyhow!("mock delete failure"))
+                } else {
+                    Ok(())
+                }
+            })
         }
 
         fn list_children(&self, parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>> {
@@ -6067,6 +6075,27 @@ mod tests {
                 .await
                 .expect_err("deleted session must be unknown");
             assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert_eq!(backend.state().deleted, vec!["ses_mock_1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn delete_backend_failure_keeps_session_registered() {
+        let backend = MockBackend::new();
+        run_client(&backend, move |backend, _collected, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+            backend.state().delete_fail = true;
+            let err = request(&cx, acp::DeleteSessionRequest::new(sid.clone()))
+                .await
+                .expect_err("backend delete failure must surface");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            backend.push(execution_succeeded(sid.0.as_ref()));
+            let prompt = request(&cx, text_prompt(sid, "hi"))
+                .await
+                .expect("failed delete must keep the session usable");
+            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
             Ok(())
         })
         .await;
