@@ -136,6 +136,13 @@ All of these are off by default:
   opencode fork with full-transcript copy). Zed's *Import External Agent
   Threads* lists the server's sessions via `session/list` and imports them as
   archived threads that replay on open.
+- **Client system prompts** (`sessionCapabilities.systemPrompt`, append mode
+  only) — a `systemPrompt` on `session/new`/`load`/`resume`/`fork` is stored
+  as the session's `acp-system-prompt` instruction entry and reaches the
+  model at system level from the first step. `override` mode, non-text
+  blocks, and content over the server's 256 KiB entry limit are rejected
+  with `invalid_params` before any session is created or modified; omitting
+  the prompt on load/resume keeps the stored entry.
 - **Read-only history preview** (`_session/read`) — a Codex ACP-style
   experiment: streams a stored session's history as ordinary
   `session/update` notifications WITHOUT attaching it — no live sync, no

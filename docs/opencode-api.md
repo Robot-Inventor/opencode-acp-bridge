@@ -50,6 +50,7 @@ only — the wire contract is what this document says.
 | Providers | `GET /api/provider` | → `{data: [{id, name, activation, package, settings}…]}` |
 | Config | `GET /api/config` | → config documents array |
 | MCP add | `PUT /api/experimental/mcp/{server}` | (dev calls this `POST /mcp`) |
+| Instruction entry put | `PUT /api/experimental/session/{id}/instructions/entries/{key}` | `{value}` (any JSON, ≤256 KiB serialized, else 413) → 204; durable per-session, renders as `<context key="{key}">…</context>` in the system-level instruction sources; changes announce at the next step boundary. Bridge use: ACP `systemPrompt` (append) under key `acp-system-prompt` |
 | VCS diff | `GET /api/session/{id}/diff` | |
 
 Unverified-but-in-openapi fields are marked; when in doubt, read

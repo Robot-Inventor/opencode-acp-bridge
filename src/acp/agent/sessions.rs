@@ -17,7 +17,76 @@ fn restored_modes(
         .map(|id| acp::SessionModeState::new(id.to_owned(), modes))
 }
 
+const SYSTEM_PROMPT_ENTRY_KEY: &str = "acp-system-prompt";
+
+// OpenCode rejects instruction entry values over 256 KiB (HTTP 413).
+const MAX_SYSTEM_PROMPT_BYTES: usize = 256 * 1024;
+
+fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpError> {
+    match &prompt.mode {
+        acp::SystemPromptMode::Append => {}
+        acp::SystemPromptMode::Override => {
+            return Err(invalid("systemPrompt.mode \"override\" is not supported"));
+        }
+        acp::SystemPromptMode::Other(mode) => {
+            return Err(invalid(format!("unsupported systemPrompt mode: {mode}")));
+        }
+        _ => return Err(invalid("unsupported systemPrompt mode")),
+    }
+    if prompt.content.is_empty() {
+        return Err(invalid("systemPrompt.content must not be empty"));
+    }
+    let mut text = String::new();
+    for block in &prompt.content {
+        match block {
+            acp::ContentBlock::Text(text_block) => text.push_str(&text_block.text),
+            _ => return Err(invalid("systemPrompt content blocks must be text")),
+        }
+    }
+    if text.is_empty() {
+        return Err(invalid("systemPrompt.content must not be empty"));
+    }
+    // JSON encoding never shrinks a string, so an over-long text is rejected
+    // before paying for the serialization that measures the exact JSON length.
+    if text.len() > MAX_SYSTEM_PROMPT_BYTES {
+        return Err(invalid("systemPrompt content exceeds the 256 KiB limit"));
+    }
+    match serde_json::to_vec(&text) {
+        Ok(bytes) if bytes.len() <= MAX_SYSTEM_PROMPT_BYTES => Ok(text),
+        _ => Err(invalid("systemPrompt content exceeds the 256 KiB limit")),
+    }
+}
+
+fn extracted_system_prompt(prompt: Option<&acp::SystemPrompt>) -> Result<Option<String>, AcpError> {
+    prompt.map(validated_system_prompt).transpose()
+}
+
 impl AgentService {
+    async fn apply_system_prompt(&self, session_id: &str, text: &str) -> Result<(), AcpError> {
+        match self
+            .backend
+            .put_instruction_entry(session_id, SYSTEM_PROMPT_ENTRY_KEY, text)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::opencode::api::ApiError>(),
+                    Some(crate::opencode::api::ApiError::Http { status: 413, .. })
+                ) =>
+            {
+                Err(invalid("systemPrompt content exceeds the 256 KiB limit"))
+            }
+            Err(error) => {
+                tracing::error!(error = %error, %session_id, "applying systemPrompt failed");
+                Err(AcpError::new(
+                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                    format!("failed to apply systemPrompt: {error}"),
+                ))
+            }
+        }
+    }
+
     pub(super) async fn new_session(
         self: &Arc<Self>,
         req: acp::NewSessionRequest,
@@ -30,6 +99,10 @@ impl AgentService {
                 .respond_with_error(invalid("newSession.cwd must be an absolute path"));
         }
         let cwd = cwd.to_string_lossy().to_string();
+        let system_prompt = match extracted_system_prompt(req.system_prompt.as_ref()) {
+            Ok(text) => text,
+            Err(error) => return responder.respond_with_error(error),
+        };
         let session_id = match self.backend.create_session(&cwd).await {
             Ok(id) => id,
             Err(e) => {
@@ -38,6 +111,14 @@ impl AgentService {
                     .respond_with_internal_error(format!("opencode session creation failed: {e}"));
             }
         };
+        if let Some(text) = &system_prompt
+            && let Err(error) = self.apply_system_prompt(&session_id, text).await
+        {
+            if let Err(delete_error) = self.backend.delete_session(&session_id).await {
+                tracing::warn!(error = %delete_error, %session_id, "could not remove session after systemPrompt failure");
+            }
+            return responder.respond_with_error(error);
+        }
         let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
@@ -122,6 +203,10 @@ impl AgentService {
         responder: Responder<acp::ResumeSessionResponse>,
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
+        let system_prompt = match extracted_system_prompt(req.system_prompt.as_ref()) {
+            Ok(text) => text,
+            Err(error) => return responder.respond_with_error(error),
+        };
         let records = match self.backend.messages(&req.session_id.0).await {
             Ok(r) => r,
             Err(e) => {
@@ -142,6 +227,11 @@ impl AgentService {
                 None
             }
         };
+        if let Some(text) = &system_prompt
+            && let Err(error) = self.apply_system_prompt(&req.session_id.0, text).await
+        {
+            return responder.respond_with_error(error);
+        }
         let (mut entry, modes, options) = self
             .restored_session(cwd, &agents, session_info.as_ref(), &records)
             .await;
@@ -220,6 +310,10 @@ impl AgentService {
         if !req.cwd.is_absolute() {
             return responder.respond_with_error(invalid("fork.cwd must be an absolute path"));
         }
+        let system_prompt = match extracted_system_prompt(req.system_prompt.as_ref()) {
+            Ok(text) => text,
+            Err(error) => return responder.respond_with_error(error),
+        };
         let boundary = if let Some(cursor) = &req.cursor_id {
             // Reject a malformed cursor before any backend I/O. Whether the
             // cursor's boundary exists in this session is decided against
@@ -304,6 +398,14 @@ impl AgentService {
                     .respond_with_internal_error(format!("opencode session fork failed: {e}"));
             }
         };
+        if let Some(text) = &system_prompt
+            && let Err(error) = self.apply_system_prompt(&info.id, text).await
+        {
+            if let Err(delete_error) = self.backend.delete_session(&info.id).await {
+                tracing::warn!(error = %delete_error, session = %info.id, "could not remove fork after systemPrompt failure");
+            }
+            return responder.respond_with_error(error);
+        }
         let new_id = acp::SessionId::from(info.id.clone());
         let cwd = req.cwd.to_string_lossy().to_string();
         let agents = self.fetch_agents(&cwd).await;
@@ -354,6 +456,10 @@ impl AgentService {
         responder: Responder<acp::LoadSessionResponse>,
         cx: ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
+        let system_prompt = match extracted_system_prompt(req.system_prompt.as_ref()) {
+            Ok(text) => text,
+            Err(error) => return responder.respond_with_error(error),
+        };
         let cursor_records = if self.cursors_supported.load(Ordering::SeqCst) {
             self.backend
                 .cursor_messages(&req.session_id.0, true)
@@ -379,6 +485,11 @@ impl AgentService {
         let session_info = self.backend.get_session(&req.session_id.0).await
             .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed"))
             .ok();
+        if let Some(text) = &system_prompt
+            && let Err(error) = self.apply_system_prompt(&req.session_id.0, text).await
+        {
+            return responder.respond_with_error(error);
+        }
         let children = self.discover_children(&req.session_id.0, &records).await;
         let child_metas: Vec<replay::ReplayChildMeta> = children
             .iter()

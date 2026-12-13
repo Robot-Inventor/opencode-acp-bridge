@@ -264,6 +264,13 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
 
     fn set_agent(&self, _session_id: &str, _agent: &str) -> BackendFuture<'_, ()>;
 
+    fn put_instruction_entry(
+        &self,
+        _session_id: &str,
+        _key: &str,
+        _value: &str,
+    ) -> BackendFuture<'_, ()>;
+
     fn view_terminal(&self, _session_id: &str, _message_id: &str) -> BackendFuture<'_, ()>;
 
     fn get_session(&self, _session_id: &str) -> BackendFuture<'_, dto::SessionInfo>;
@@ -1017,7 +1024,8 @@ impl AgentService {
                     .delete(acp::SessionDeleteCapabilities::new())
                     .resume(acp::SessionResumeCapabilities::new())
                     .close(acp::SessionCloseCapabilities::new())
-                    .fork(acp::SessionForkCapabilities::new()),
+                    .fork(acp::SessionForkCapabilities::new())
+                    .system_prompt(acp::SessionSystemPromptCapabilities::new()),
             );
         let session = req.client_capabilities.session.as_ref();
         let config_options_supported = session.is_some_and(|s| s.config_options.is_some());
@@ -2194,6 +2202,10 @@ mod tests {
         inbox_items: Vec<String>,
         job_list_calls: Vec<String>,
         cancelled_jobs: Vec<String>,
+        created: Vec<String>,
+        instruction_entries: Vec<(String, String, String)>,
+        instruction_entry_fail: bool,
+        instruction_entry_fail_413: bool,
     }
 
     fn execution_started(session: &str) -> dto::SessionEvent {
@@ -2475,7 +2487,8 @@ mod tests {
             })
         }
 
-        fn create_session(&self, _cwd: &str) -> BackendFuture<'_, String> {
+        fn create_session(&self, cwd: &str) -> BackendFuture<'_, String> {
+            self.state().created.push(cwd.to_string());
             Box::pin(async { Ok("ses_mock_1".to_string()) })
         }
 
@@ -2872,6 +2885,36 @@ mod tests {
             Box::pin(async move {
                 if fail {
                     Err(anyhow::anyhow!("mock set_model failure"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn put_instruction_entry(
+            &self,
+            session_id: &str,
+            key: &str,
+            value: &str,
+        ) -> BackendFuture<'_, ()> {
+            self.state().instruction_entries.push((
+                session_id.to_string(),
+                key.to_string(),
+                value.to_string(),
+            ));
+            let fail = self.state().instruction_entry_fail;
+            let fail_413 = self.state().instruction_entry_fail_413;
+            let path = format!("/experimental/session/{session_id}/instructions/entries/{key}");
+            Box::pin(async move {
+                if fail_413 {
+                    Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
+                        status: 413,
+                        method: "PUT".to_string(),
+                        path,
+                        body: String::new(),
+                    }))
+                } else if fail {
+                    Err(anyhow::anyhow!("mock put_instruction_entry failure"))
                 } else {
                     Ok(())
                 }
@@ -7606,6 +7649,381 @@ mod tests {
             Ok(())
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn initialize_advertises_append_only_system_prompt() {
+        let backend = MockBackend::new();
+        run_client(&backend, async move |_, _, cx| {
+            let init = initialize(&cx).await?;
+            let system_prompt = init
+                .agent_capabilities
+                .session_capabilities
+                .system_prompt
+                .expect("systemPrompt capability advertised");
+            assert!(
+                system_prompt.mode.is_none(),
+                "append only: override is not advertised"
+            );
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn new_session_applies_append_system_prompt_as_instruction_entry() {
+        let backend = MockBackend::new();
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt = acp::SystemPrompt::new(vec![
+                ContentBlock::Text(TextContent::new("You are a code review specialist.")),
+                ContentBlock::Text(TextContent::new(" Be thorough.")),
+            ]);
+            let ns = request(
+                &cx,
+                NewSessionRequest::new(test_cwd()).system_prompt(prompt),
+            )
+            .await?;
+            assert_eq!(ns.session_id.0.as_ref(), "ses_mock_1");
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().instruction_entries,
+            vec![(
+                "ses_mock_1".to_string(),
+                "acp-system-prompt".to_string(),
+                "You are a code review specialist. Be thorough.".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_rejects_unsupported_system_prompts_without_creating() {
+        let backend = MockBackend::new();
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let text = || ContentBlock::Text(TextContent::new("instructions"));
+            let cases = [
+                acp::SystemPrompt::new(vec![text()]).mode(acp::SystemPromptMode::Override),
+                acp::SystemPrompt::new(vec![text()])
+                    .mode(acp::SystemPromptMode::Other("_custom".to_string())),
+                acp::SystemPrompt::new(vec![]),
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(""))]),
+                acp::SystemPrompt::new(vec![acp::ContentBlock::Image(acp::ImageContent::new(
+                    "aGVsbG8=",
+                    "image/png",
+                ))]),
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                    "x".repeat(300 * 1024),
+                ))]),
+            ];
+            for prompt in cases {
+                let err = request(
+                    &cx,
+                    NewSessionRequest::new(test_cwd()).system_prompt(prompt),
+                )
+                .await
+                .expect_err("unsupported prompt rejected");
+                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            }
+            Ok(())
+        })
+        .await;
+        assert!(
+            backend.state().created.is_empty(),
+            "no session created for rejected prompts"
+        );
+        assert!(backend.state().instruction_entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_session_removes_created_session_when_system_prompt_apply_fails() {
+        let backend = MockBackend::new();
+        backend.state().instruction_entry_fail = true;
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))]);
+            let err = request(
+                &cx,
+                NewSessionRequest::new(test_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("apply failure surfaces");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            Ok(())
+        })
+        .await;
+        assert_eq!(backend.state().deleted, vec!["ses_mock_1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn load_session_applies_system_prompt_and_keeps_it_when_omitted() {
+        let backend = MockBackend::new();
+        backend.set_messages(vec![]);
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt = acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                "loaded instructions",
+            ))]);
+            request(
+                &cx,
+                LoadSessionRequest::new("ses_mock_1", fixture_cwd()).system_prompt(prompt),
+            )
+            .await?;
+            request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().instruction_entries,
+            vec![(
+                "ses_mock_1".to_string(),
+                "acp-system-prompt".to_string(),
+                "loaded instructions".to_string()
+            )],
+            "omitted prompt on the second load leaves the stored entry untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_session_applies_system_prompt() {
+        let backend = MockBackend::new();
+        backend.set_messages(vec![]);
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt = acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                "resumed instructions",
+            ))]);
+            request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_never_loaded", fixture_cwd())
+                    .system_prompt(prompt),
+            )
+            .await?;
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().instruction_entries,
+            vec![(
+                "ses_never_loaded".to_string(),
+                "acp-system-prompt".to_string(),
+                "resumed instructions".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_session_applies_system_prompt_to_the_fork() {
+        let backend = MockBackend::new();
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let prompt = acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                "forked instructions",
+            ))]);
+            request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()).system_prompt(prompt),
+            )
+            .await?;
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().instruction_entries,
+            vec![(
+                "ses_fork_1".to_string(),
+                "acp-system-prompt".to_string(),
+                "forked instructions".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_rejects_unsupported_system_prompt_without_forking() {
+        let backend = MockBackend::new();
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))])
+                    .mode(acp::SystemPromptMode::Override);
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("unsupported prompt rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert!(backend.state().forked.is_empty(), "no fork performed");
+        assert!(backend.state().instruction_entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn load_rejects_unsupported_system_prompt_without_fetching() {
+        let backend = MockBackend::new();
+        backend.set_messages(vec![]);
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))])
+                    .mode(acp::SystemPromptMode::Override);
+            let err = request(
+                &cx,
+                LoadSessionRequest::new("ses_mock_1", fixture_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("unsupported prompt rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert!(backend.state().instruction_entries.is_empty());
+        assert!(
+            backend.state().get_session_calls.is_empty(),
+            "rejected before any backend fetch"
+        );
+        assert!(!backend.state().messages_called);
+    }
+
+    #[tokio::test]
+    async fn load_apply_failure_errors_before_replaying_history() {
+        let backend = MockBackend::new();
+        let raw = include_str!("../../tests/fixtures/messages-tool-turn.json");
+        let env: dto::MessagesEnvelope = serde_json::from_str(raw).expect("fixture parses");
+        backend.set_messages(
+            env.data
+                .into_iter()
+                .filter(|r| r.kind == "user" || r.kind == "assistant")
+                .collect(),
+        );
+        backend.state().instruction_entry_fail = true;
+        let collected = run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))]);
+            let err = request(
+                &cx,
+                LoadSessionRequest::new("ses_mock_1", fixture_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("apply failure surfaces");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            Ok(())
+        })
+        .await;
+        assert!(
+            collected.lock().expect("collected lock").is_empty(),
+            "no history replayed before the error"
+        );
+        assert_eq!(backend.state().instruction_entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_unsupported_system_prompt_without_fetching() {
+        let backend = MockBackend::new();
+        backend.set_messages(vec![]);
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt = acp::SystemPrompt::new(vec![acp::ContentBlock::Image(
+                acp::ImageContent::new("aGVsbG8=", "image/png"),
+            )]);
+            let err = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_never_loaded", fixture_cwd())
+                    .system_prompt(prompt),
+            )
+            .await
+            .expect_err("unsupported prompt rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert!(backend.state().instruction_entries.is_empty());
+        assert!(
+            !backend.state().messages_called,
+            "rejected before any backend fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_removes_the_fork_when_system_prompt_apply_fails() {
+        let backend = MockBackend::new();
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        backend.state().instruction_entry_fail = true;
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))]);
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("apply failure surfaces");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            Ok(())
+        })
+        .await;
+        assert_eq!(backend.state().deleted, vec!["ses_fork_1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn new_session_system_prompt_size_boundary() {
+        let backend = MockBackend::new();
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            // JSON form is exactly 256 KiB: 2 quote bytes + 262142 chars.
+            let exact = acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                "x".repeat(262_144 - 2),
+            ))]);
+            request(&cx, NewSessionRequest::new(test_cwd()).system_prompt(exact)).await?;
+            let over = acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
+                "x".repeat(262_144 - 1),
+            ))]);
+            let err = request(&cx, NewSessionRequest::new(test_cwd()).system_prompt(over))
+                .await
+                .expect_err("over-limit prompt rejected");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().created.len(),
+            1,
+            "only the within-limit prompt created a session"
+        );
+        assert_eq!(backend.state().instruction_entries[0].2.len(), 262_144 - 2);
+    }
+
+    #[tokio::test]
+    async fn new_session_maps_server_413_to_invalid_params() {
+        let backend = MockBackend::new();
+        backend.state().instruction_entry_fail_413 = true;
+        run_client(&backend, async move |_, _, cx| {
+            initialize(&cx).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))]);
+            let err = request(
+                &cx,
+                NewSessionRequest::new(test_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("413 surfaces as invalid_params");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert_eq!(backend.state().deleted, vec!["ses_mock_1".to_string()]);
     }
 
     #[tokio::test]

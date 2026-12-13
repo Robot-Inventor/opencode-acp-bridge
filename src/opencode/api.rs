@@ -389,6 +389,21 @@ impl OpencodeClient {
         self.send_unit(Method::DELETE, url, None).await
     }
 
+    pub async fn put_instruction_entry(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), ApiError> {
+        let url = self.endpoint_url(&format!(
+            "/experimental/session/{}/instructions/entries/{}",
+            encode_segment(session_id),
+            encode_segment(key)
+        ));
+        self.send_json_unit(Method::PUT, url, &serde_json::json!({ "value": value }))
+            .await
+    }
+
     pub async fn prompt(
         &self,
         session_id: &str,

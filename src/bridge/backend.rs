@@ -570,6 +570,22 @@ impl OpenCodeBackend for HttpBackend {
         )
     }
 
+    fn put_instruction_entry(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: &str,
+    ) -> BackendFuture<'_, ()> {
+        let session_id = session_id.to_string();
+        let key = key.to_string();
+        let value = value.to_string();
+        Box::pin(self.call(async move |client| {
+            Ok(client
+                .put_instruction_entry(&session_id, &key, &value)
+                .await?)
+        }))
+    }
+
     fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
         let directory = directory.to_owned();
         self.best_effort(async move |c| c.models(&directory).await)
