@@ -2,6 +2,8 @@
 //! The ACP layer resubscribes before retrying a turn submission.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -95,10 +97,31 @@ fn is_connect_failure(err: &anyhow::Error) -> bool {
     )
 }
 
+const MAX_SCAN_DEPTH: usize = 4;
+const MAX_SCAN_ENTRIES: usize = 1024;
+const MAX_MARKDOWN_FILES: usize = 256;
+const MAX_MARKDOWN_BYTES: u64 = 64 * 1024;
+
+struct ScanBudget {
+    entries_left: usize,
+    files_left: usize,
+}
+
+impl ScanBudget {
+    fn exhausted(&self) -> bool {
+        self.entries_left == 0 || self.files_left == 0
+    }
+}
+
 /// Command name → whether its template expands `$ARGUMENTS` or positional
 /// placeholders. Entries arrive in ascending precedence, so a later source
-/// overrides an earlier definition of the same name.
-fn configured_argument_commands(entries: &[serde_json::Value]) -> HashMap<String, bool> {
+/// overrides an earlier definition of the same name. Directory entries are
+/// only scanned on the local filesystem when `scan_local_directories` holds;
+/// a remote server's paths must not be read as local ones.
+fn configured_argument_commands(
+    entries: &[serde_json::Value],
+    scan_local_directories: bool,
+) -> HashMap<String, bool> {
     let mut commands = HashMap::new();
     for entry in entries {
         match entry.get("type").and_then(serde_json::Value::as_str) {
@@ -118,12 +141,21 @@ fn configured_argument_commands(entries: &[serde_json::Value]) -> HashMap<String
                 }
             }
             Some("directory") => {
+                if !scan_local_directories {
+                    continue;
+                }
                 let Some(root) = entry.get("path").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
+                let mut budget = ScanBudget {
+                    entries_left: MAX_SCAN_ENTRIES,
+                    files_left: MAX_MARKDOWN_FILES,
+                };
                 for dir in ["command", "commands"] {
                     let base = Path::new(root).join(dir);
-                    collect_markdown(&base, &base, &mut commands);
+                    if matches!(std::fs::symlink_metadata(&base), Ok(m) if m.is_dir()) {
+                        collect_markdown(&base, &base, 0, &mut budget, &mut commands);
+                    }
                 }
             }
             _ => {}
@@ -132,24 +164,81 @@ fn configured_argument_commands(entries: &[serde_json::Value]) -> HashMap<String
     commands
 }
 
-fn collect_markdown(base: &Path, dir: &Path, out: &mut HashMap<String, bool>) {
+fn collect_markdown(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    budget: &mut ScanBudget,
+    out: &mut HashMap<String, bool>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if budget.exhausted() {
+            return;
+        }
+        budget.entries_left -= 1;
+
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
         let path = entry.path();
-        if path.is_dir() {
-            collect_markdown(base, &path, out);
-        } else if path.extension().is_some_and(|extension| extension == "md")
-            && let Ok(content) = std::fs::read_to_string(&path)
+        if file_type.is_dir() {
+            if depth < MAX_SCAN_DEPTH {
+                collect_markdown(base, &path, depth + 1, budget, out);
+            }
+        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "md")
         {
-            let name = path.strip_prefix(base).unwrap().with_extension("");
-            let name = name
+            budget.files_left -= 1;
+            let Some(content) = read_markdown_limited(&path) else {
+                continue;
+            };
+            let Ok(relative) = path.strip_prefix(base) else {
+                continue;
+            };
+            let name = relative
+                .with_extension("")
                 .to_string_lossy()
                 .replace(std::path::MAIN_SEPARATOR, "/");
             out.insert(name, takes_arguments(template_body(&content)));
         }
     }
+}
+
+fn read_markdown_limited(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_MARKDOWN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MARKDOWN_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_local_base_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 fn template_body(markdown: &str) -> &str {
@@ -454,10 +543,21 @@ impl OpenCodeBackend for HttpBackend {
     fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
         let directory = directory.to_string();
         Box::pin(async move {
-            self.best_effort(async move |c| c.config_in(&directory).await)
-                .await
-                .map(|entries| configured_argument_commands(&entries))
-                .unwrap_or_default()
+            let fetched = self
+                .best_effort(async move |c| {
+                    let scan_local_directories = is_local_base_url(c.base_url());
+                    let entries = c.config_in(&directory).await?;
+                    Ok((entries, scan_local_directories))
+                })
+                .await;
+            let Some((entries, scan_local_directories)) = fetched else {
+                return HashMap::new();
+            };
+            tokio::task::spawn_blocking(move || {
+                configured_argument_commands(&entries, scan_local_directories)
+            })
+            .await
+            .unwrap_or_default()
         })
     }
 
@@ -692,12 +792,175 @@ mod tests {
             }),
         ];
 
-        let commands = configured_argument_commands(&entries);
+        let commands = configured_argument_commands(&entries, true);
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(commands.len(), 2, "{commands:?}");
         assert!(!commands["review"], "project override wins");
         assert!(!commands["team/lint"]);
+    }
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("oacb-{name}-{}", std::process::id()))
+    }
+
+    fn directory_entry(root: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({
+            "type": "directory",
+            "path": root.to_string_lossy(),
+        })
+    }
+
+    #[test]
+    fn local_base_urls_are_loopback_hosts_only() {
+        for url in [
+            "http://127.0.0.1:4096",
+            "http://localhost:4096",
+            "http://service.localhost:4096",
+            "http://[::1]:4096",
+            "http://0.0.0.0:4096",
+        ] {
+            assert!(is_local_base_url(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.20:4096",
+            "https://opencode.example.com",
+            "http://[2001:db8::2]:4096",
+            "not a url",
+            "/relative/path",
+        ] {
+            assert!(!is_local_base_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn directory_scan_is_skipped_for_remote_servers() {
+        let root = temp_root("remote-skip");
+        std::fs::create_dir_all(root.join("commands")).unwrap();
+        std::fs::write(root.join("commands/review.md"), "Review $ARGUMENTS.").unwrap();
+
+        let entries = vec![
+            directory_entry(&root),
+            serde_json::json!({
+                "type": "document",
+                "path": "/global/opencode.json",
+                "info": {"commands": {"lint": {"template": "Lint $1"}}}
+            }),
+        ];
+
+        let commands = configured_argument_commands(&entries, false);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(commands, HashMap::from([("lint".to_string(), true)]));
+    }
+
+    #[test]
+    fn directory_scan_stops_at_the_depth_limit() {
+        let root = temp_root("depth-limit");
+        let allowed = root.join("commands/a/b/c/d/allowed.md");
+        let too_deep = root.join("commands/a/b/c/d/e/too-deep.md");
+        std::fs::create_dir_all(allowed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(too_deep.parent().unwrap()).unwrap();
+        std::fs::write(&allowed, "Audit $ARGUMENTS.").unwrap();
+        std::fs::write(&too_deep, "Audit $ARGUMENTS.").unwrap();
+
+        let commands = configured_argument_commands(&[directory_entry(&root)], true);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(commands.get("a/b/c/d/allowed"), Some(&true), "{commands:?}");
+        assert!(!commands.contains_key("a/b/c/d/e/too-deep"), "{commands:?}");
+    }
+
+    #[test]
+    fn directory_scan_skips_oversized_files() {
+        let root = temp_root("size-limit");
+        std::fs::create_dir_all(root.join("commands")).unwrap();
+        std::fs::write(
+            root.join("commands/oversized.md"),
+            format!("{} $ARGUMENTS", "x".repeat(64 * 1024)),
+        )
+        .unwrap();
+        std::fs::write(root.join("commands/small.md"), "Audit $1.").unwrap();
+
+        let commands = configured_argument_commands(&[directory_entry(&root)], true);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(commands, HashMap::from([("small".to_string(), true)]));
+    }
+
+    #[test]
+    fn directory_scan_caps_the_markdown_file_count() {
+        let root = temp_root("count-limit");
+        std::fs::create_dir_all(root.join("commands")).unwrap();
+        for index in 0..300 {
+            std::fs::write(root.join(format!("commands/f{index:03}.md")), "plain").unwrap();
+        }
+
+        let commands = configured_argument_commands(&[directory_entry(&root)], true);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(commands.len(), 256, "{commands:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_scan_never_follows_symlinks() {
+        let root = temp_root("symlinks");
+        std::fs::create_dir_all(root.join("commands/real")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("commands/real/inside.md"), "Audit $ARGUMENTS.").unwrap();
+        std::fs::write(root.join("outside/secret.md"), "Run $1.").unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join("commands/linked-dir")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("commands/real/inside.md"),
+            root.join("commands/linked-file.md"),
+        )
+        .unwrap();
+
+        let linked_root = temp_root("symlink-base");
+        std::fs::create_dir_all(linked_root.join("real-commands")).unwrap();
+        std::fs::write(
+            linked_root.join("real-commands/base.md"),
+            "Audit $ARGUMENTS.",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            linked_root.join("real-commands"),
+            linked_root.join("commands"),
+        )
+        .unwrap();
+
+        let symlinked_root = temp_root("symlink-root");
+        std::fs::create_dir_all(symlinked_root.join("real-root/commands")).unwrap();
+        std::fs::write(
+            symlinked_root.join("real-root/commands/root-link.md"),
+            "Audit $ARGUMENTS.",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            symlinked_root.join("real-root"),
+            symlinked_root.join("link-root"),
+        )
+        .unwrap();
+
+        let entries = vec![
+            directory_entry(&root),
+            directory_entry(&linked_root),
+            directory_entry(&symlinked_root.join("link-root")),
+        ];
+        let commands = configured_argument_commands(&entries, true);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&linked_root).unwrap();
+        std::fs::remove_dir_all(&symlinked_root).unwrap();
+
+        assert_eq!(
+            commands,
+            HashMap::from([
+                ("real/inside".to_string(), true),
+                ("root-link".to_string(), true),
+            ]),
+            "{commands:?}"
+        );
     }
 
     fn flaky_op(
