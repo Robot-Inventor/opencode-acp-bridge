@@ -290,6 +290,7 @@ pub struct AgentService {
     show_synthetic: bool,
     shell_terminal: bool,
     toks: bool,
+    cache_rate: bool,
     config_options_supported: AtomicBool,
     form_elicitation_supported: AtomicBool,
     subagent_supported: AtomicBool,
@@ -601,31 +602,6 @@ fn notify(
     cx.send_notification(acp::SessionNotification::new(session.clone(), update))
 }
 
-/// Appends the `--toks` footer chunk (TUI-style turn rate) to the finished
-/// turn. A missing rate or a failed message fetch silently omits it — the
-/// footer is display-only garnish, never worth delaying or failing a turn.
-async fn emit_toks_footer(
-    turn_backend: &Arc<dyn OpenCodeBackend>,
-    session_id: &acp::SessionId,
-    cx: &ConnectionTo<Client>,
-) -> Result<(), AcpError> {
-    let fetch = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        turn_backend.cursor_messages(session_id.0.as_ref(), false),
-    )
-    .await;
-    let Ok(Ok(mut records)) = fetch else {
-        tracing::debug!(session = %session_id, "tok/s footer omitted — message fetch unavailable");
-        return Ok(());
-    };
-    records.reverse();
-    let Some((footer, message_id)) = toks::footer(&records) else {
-        return Ok(());
-    };
-    let chunk = updates::text_chunk(&footer, &message_id);
-    notify(cx, session_id, acp::SessionUpdate::AgentMessageChunk(chunk))
-}
-
 fn publish_inbox_message(
     entry: &SessionEntry,
     payload: &dto::InboxPayload,
@@ -794,6 +770,7 @@ impl AgentService {
             show_synthetic: false,
             shell_terminal: false,
             toks: false,
+            cache_rate: false,
             config_options_supported: AtomicBool::new(false),
             cursors_supported: AtomicBool::new(false),
             form_elicitation_supported: AtomicBool::new(false),
@@ -820,6 +797,11 @@ impl AgentService {
 
     pub fn with_toks(mut self, toks: bool) -> Self {
         self.toks = toks;
+        self
+    }
+
+    pub fn with_cache_rate(mut self, cache_rate: bool) -> Self {
+        self.cache_rate = cache_rate;
         self
     }
 
@@ -1641,6 +1623,32 @@ impl AgentService {
         response
     }
 
+    /// Appends the `--toks` / `--cache-rate` footer chunk to the finished turn.
+    /// A failed message fetch silently omits it — the footer is display-only
+    /// garnish, never worth delaying or failing a turn.
+    async fn emit_footer(
+        &self,
+        turn_backend: &Arc<dyn OpenCodeBackend>,
+        session_id: &acp::SessionId,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        let fetch = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            turn_backend.cursor_messages(session_id.0.as_ref(), false),
+        )
+        .await;
+        let Ok(Ok(mut records)) = fetch else {
+            tracing::debug!(session = %session_id, "turn footer omitted — message fetch unavailable");
+            return Ok(());
+        };
+        records.reverse();
+        let Some((footer, message_id)) = toks::footer(&records, self.toks, self.cache_rate) else {
+            return Ok(());
+        };
+        let chunk = updates::text_chunk(&footer, &message_id);
+        notify(cx, session_id, acp::SessionUpdate::AgentMessageChunk(chunk))
+    }
+
     fn spawn_commands_push(
         self: &Arc<Self>,
         session_id: &acp::SessionId,
@@ -2247,6 +2255,26 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn agent_text_chunks(
+        notifications: &[acp::SessionNotification],
+    ) -> Vec<(String, Option<String>)> {
+        notifications
+            .iter()
+            .filter_map(|n| match &n.update {
+                acp::SessionUpdate::AgentMessageChunk(c) => {
+                    let ContentBlock::Text(t) = &c.content else {
+                        return None;
+                    };
+                    Some((
+                        t.text.clone(),
+                        c.message_id.as_ref().map(|m| m.0.as_ref().to_string()),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn enqueued(session: &str, id: &str, kind: &str, text: &str) -> dto::SessionEvent {
@@ -3033,6 +3061,157 @@ mod tests {
                 _ => true,
             }),
             "the failed fetch must omit the footer, not fail the turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_rate_flag_appends_the_turn_hit_rate_to_the_finished_turn() {
+        let backend = MockBackend::new();
+        let mut cached_step = toks_step("msg_a1", 6_000, Some(8_000), Some(10_000), 20, 5);
+        if let Some(tokens) = cached_step.tokens.as_mut() {
+            tokens.input = Some(100);
+            tokens.cache = Some(dto::CacheUsage {
+                read: Some(700),
+                write: Some(100),
+            });
+        }
+        backend.set_messages(vec![
+            toks_record("idle", "msg_idle", 30_000),
+            toks_step("msg_a2", 24_000, Some(25_000), Some(28_000), 30, 10),
+            cached_step,
+            toks_record("user", "msg_u1", 1_000),
+        ]);
+        let svc = Arc::new(AgentService::new(backend.clone()).with_cache_rate(true));
+        let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+
+            backend.push(text_delta(
+                "ses_mock_1",
+                "msg_mock_1",
+                "hello from the bridge",
+            ));
+            backend.push(execution_succeeded("ses_mock_1"));
+
+            let response = request(&cx, text_prompt(sid, "write a file")).await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
+        .await;
+
+        let notifications = collected.lock().expect("collected lock");
+        assert_eq!(
+            agent_text_chunks(&notifications),
+            [
+                (
+                    "hello from the bridge".to_string(),
+                    Some("msg_mock_1".to_string())
+                ),
+                (
+                    "\n\n---\n\n*77.8% cache*".to_string(),
+                    Some("msg_a2".to_string())
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn toks_and_cache_flags_render_both_on_one_line() {
+        let backend = MockBackend::new();
+        let mut cached_first = toks_step("msg_a1", 6_000, Some(8_000), Some(10_000), 20, 5);
+        let mut cached_last = toks_step("msg_a2", 24_000, Some(25_000), Some(28_000), 30, 10);
+        for (step, input, read) in [
+            (&mut cached_first, 400u64, 1_600u64),
+            (&mut cached_last, 100, 400),
+        ] {
+            if let Some(tokens) = step.tokens.as_mut() {
+                tokens.input = Some(input);
+                tokens.cache = Some(dto::CacheUsage {
+                    read: Some(read),
+                    write: Some(0),
+                });
+            }
+        }
+        backend.set_messages(vec![
+            toks_record("idle", "msg_idle", 30_000),
+            cached_last,
+            cached_first,
+            toks_record("user", "msg_u1", 1_000),
+        ]);
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_toks(true)
+                .with_cache_rate(true),
+        );
+        let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+
+            backend.push(text_delta(
+                "ses_mock_1",
+                "msg_mock_1",
+                "hello from the bridge",
+            ));
+            backend.push(execution_succeeded("ses_mock_1"));
+
+            let response = request(&cx, text_prompt(sid, "write a file")).await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
+        .await;
+
+        let notifications = collected.lock().expect("collected lock");
+        let texts: Vec<String> = agent_text_chunks(&notifications)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "hello from the bridge".to_string(),
+                "\n\n---\n\n*13.0 tok/s · 80.0% cache*".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_rate_flag_reports_n_a_without_cache_data() {
+        let backend = MockBackend::new();
+        // No step carries a cache field: the footer still renders, as N/A.
+        backend.set_messages(vec![
+            toks_record("idle", "msg_idle", 30_000),
+            toks_step("msg_a2", 24_000, Some(25_000), Some(28_000), 30, 10),
+            toks_step("msg_a1", 6_000, Some(8_000), Some(10_000), 20, 5),
+            toks_record("user", "msg_u1", 1_000),
+        ]);
+        let svc = Arc::new(AgentService::new(backend.clone()).with_cache_rate(true));
+        let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
+            let sid = new_session(&cx, test_cwd()).await?;
+
+            backend.push(text_delta(
+                "ses_mock_1",
+                "msg_mock_1",
+                "hello from the bridge",
+            ));
+            backend.push(execution_succeeded("ses_mock_1"));
+
+            let response = request(&cx, text_prompt(sid, "write a file")).await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+            Ok(())
+        })
+        .await;
+
+        let notifications = collected.lock().expect("collected lock");
+        assert_eq!(
+            agent_text_chunks(&notifications),
+            [
+                (
+                    "hello from the bridge".to_string(),
+                    Some("msg_mock_1".to_string())
+                ),
+                (
+                    "\n\n---\n\n*N/A cache*".to_string(),
+                    Some("msg_a2".to_string())
+                ),
+            ]
         );
     }
 

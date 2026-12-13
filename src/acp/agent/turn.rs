@@ -460,8 +460,8 @@ impl AgentService {
                                      if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
                                          notify(&cx, &req.session_id, update)?;
                                      }
-                                     if self.toks {
-                                          emit_toks_footer(&turn_backend, &req.session_id, &cx).await?;
+                                     if self.toks || self.cache_rate {
+                                          self.emit_footer(&turn_backend, &req.session_id, &cx).await?;
                                       }
                                       entry.active_jobs.lock().expect("jobs lock").clear();
                                      tracing::info!(session = %req.session_id, "turn ended (end_turn)");

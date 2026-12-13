@@ -34,6 +34,12 @@ OPTIONS:
                       one decimal). Display-only — the footer lives in the
                       client view, not in the server history, so session
                       reloads do not show it. Off by default.
+    --cache-rate     Append the turn's cache hit rate to the footer: cache
+                      reads over the turn's input-side tokens (fresh input +
+                      cache reads + cache writes, writes count as misses),
+                      one decimal — `N/A cache` when the provider reports no
+                      cache or nothing was sent. Combine with --toks to render
+                      both on one line. Off by default.
     --version        Print the version and exit.
     --help           Print this help and exit.
 
@@ -81,6 +87,7 @@ pub struct RunOptions {
     pub show_synthetic: bool,
     pub shell_terminal: bool,
     pub toks: bool,
+    pub cache_rate: bool,
 }
 
 pub fn parse_args<I>(args: I) -> ParseOutcome
@@ -100,6 +107,7 @@ where
             "--show-synthetic" => &mut options.show_synthetic,
             "--shell-terminal" => &mut options.shell_terminal,
             "--toks" => &mut options.toks,
+            "--cache-rate" => &mut options.cache_rate,
             "--attach" => {
                 if attach.is_some() {
                     return ParseOutcome::Error(
@@ -227,6 +235,13 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "--cache-rate",
+                RunOptions {
+                    cache_rate: true,
+                    ..Default::default()
+                },
+            ),
         ] {
             assert_eq!(parse(&["prog", flag]), ParseOutcome::Run(options.clone()));
             assert_eq!(
@@ -247,7 +262,8 @@ mod tests {
                 "--zed-git-add",
                 "--show-synthetic",
                 "--shell-terminal",
-                "--toks"
+                "--toks",
+                "--cache-rate"
             ]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
@@ -255,7 +271,8 @@ mod tests {
                 zed_git_add: true,
                 show_synthetic: true,
                 shell_terminal: true,
-                toks: true
+                toks: true,
+                cache_rate: true
             })
         );
     }
@@ -268,6 +285,7 @@ mod tests {
             "--show-synthetic",
             "--shell-terminal",
             "--toks",
+            "--cache-rate",
             "--attach",
         ] {
             assert!(

@@ -14,17 +14,31 @@ const MAX_DECODE_TOKENS_PER_SECOND: f64 = 3_000.0;
 /// Full reasoning streams at roughly 1.5 to 4 characters per token.
 const MIN_REASONING_CHARACTERS_PER_TOKEN: f64 = 1.0;
 
-/// The `---` + tok/s footer chunk for the turn ending at the last assistant
-/// record of the chronologically ordered `history`, together with that record's
-/// id. None when the TUI would hide the footer: no measurable output, or a step
-/// without a stream boundary.
-pub fn footer(history: &[dto::MessageRecord]) -> Option<(String, String)> {
+/// The `---` footer chunk for the turn ending at the last assistant record of
+/// the chronologically ordered `history`, together with that record's id.
+/// `toks` appends the TUI-style rate, omitted when the TUI would hide it;
+/// `cache` appends the cache hit rate, `N/A cache` when the provider reports
+/// no cache for the turn or nothing was sent. None when no segment renders.
+pub fn footer(history: &[dto::MessageRecord], toks: bool, cache: bool) -> Option<(String, String)> {
     let index = history
         .iter()
         .rposition(|record| record.kind == "assistant")?;
-    let value = tokens_per_second(history, index)?;
+    let mut segments: Vec<String> = Vec::new();
+    if toks && let Some(value) = tokens_per_second(history, index) {
+        segments.push(format!("{value:.1} tok/s"));
+    }
+    if cache {
+        let rate = cache_rate(history, index);
+        segments.push(match rate {
+            Some(value) => format!("{value:.1}% cache"),
+            None => "N/A cache".to_string(),
+        });
+    }
+    if segments.is_empty() {
+        return None;
+    }
     Some((
-        format!("\n\n---\n\n*{value:.1} tok/s*"),
+        format!("\n\n---\n\n*{}*", segments.join(" · ")),
         history[index].id.clone(),
     ))
 }
@@ -66,6 +80,32 @@ pub fn tokens_per_second(history: &[dto::MessageRecord], message_index: usize) -
     }
     // Aggregate before dividing so each step is weighted by its provider-active duration.
     Some(output / (total_ms / 1_000.0))
+}
+
+/// The share of the turn's input-side tokens served from the prompt cache:
+/// cache reads over fresh input + reads + writes, summed across the turn's
+/// steps before dividing (the OpenAI/Anthropic-style ratio — a write counts
+/// as a miss because that input was fully processed). None when the provider
+/// reports no cache for the turn or nothing was sent at all.
+fn cache_rate(history: &[dto::MessageRecord], message_index: usize) -> Option<f64> {
+    let mut reported = false;
+    let mut input = 0;
+    let mut read = 0;
+    let mut write = 0;
+    for step in turn_steps(history, message_index) {
+        let tokens = step.tokens.as_ref();
+        input += tokens.and_then(|tokens| tokens.input).unwrap_or_default();
+        if let Some(cache) = tokens.and_then(|tokens| tokens.cache.as_ref()) {
+            reported = true;
+            read += cache.read.unwrap_or_default();
+            write += cache.write.unwrap_or_default();
+        }
+    }
+    let denominator = input + read + write;
+    if !reported || denominator == 0 {
+        return None;
+    }
+    Some(read as f64 / denominator as f64 * 100.0)
 }
 
 fn hidden_reasoning(step: &dto::MessageRecord) -> bool {
@@ -328,7 +368,7 @@ mod tests {
             marker("idle", "i1", 30_000),
         ];
 
-        let (text, id) = footer(&history).expect("footer present");
+        let (text, id) = footer(&history, true, false).expect("footer present");
         assert_eq!(text, "\n\n---\n\n*13.0 tok/s*");
         assert_eq!(id, "a2");
     }
@@ -336,15 +376,151 @@ mod tests {
     #[test]
     fn footer_is_omitted_without_a_stream_boundary_or_output() {
         let unstreamed = [input("u1", 1_000), step("a1", 6_000, None, None, 20, 5)];
-        assert_eq!(footer(&unstreamed), None);
+        assert_eq!(footer(&unstreamed, true, false), None);
 
         let no_output = [
             input("u1", 1_000),
             step("a1", 6_000, None, Some(9_000), 0, 0),
         ];
-        assert_eq!(footer(&no_output), None);
+        assert_eq!(footer(&no_output, true, false), None);
 
         let empty: [dto::MessageRecord; 0] = [];
-        assert_eq!(footer(&empty), None);
+        assert_eq!(footer(&empty, true, false), None);
+    }
+
+    fn with_cache(
+        mut step: dto::MessageRecord,
+        input: u64,
+        read: u64,
+        write: u64,
+    ) -> dto::MessageRecord {
+        let tokens = step.tokens.get_or_insert_with(Default::default);
+        tokens.input = Some(input);
+        tokens.cache = Some(dto::CacheUsage {
+            read: Some(read),
+            write: Some(write),
+        });
+        step
+    }
+
+    #[test]
+    fn footer_reports_the_turn_cache_hit_rate_over_the_input_side_total() {
+        let history = [
+            input("u1", 1_000),
+            with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 100, 700, 100),
+        ];
+
+        // 700 cache-read tokens over the 900 input-side tokens (100 fresh +
+        // 700 read + 100 written count as misses): 77.8%.
+        assert_eq!(
+            footer(&history, false, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*77.8% cache*".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_footer_aggregates_the_steps_before_dividing() {
+        let a1 = with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 100, 300, 100);
+        let a2 = with_cache(step("a2", 24_000, None, Some(28_000), 30, 10), 0, 200, 0);
+        let history = [input("u1", 1_000), a1, a2];
+
+        // 500 reads over 100 + 100 + 300 + 100 + 200 + 0 = 700 input-side tokens: 71.4%.
+        assert_eq!(
+            footer(&history, false, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*71.4% cache*".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_footer_treats_a_step_without_cache_fields_as_uncached() {
+        let reported = with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 100, 300, 0);
+        let mut unreported = step("a2", 24_000, None, Some(28_000), 30, 10);
+        if let Some(tokens) = unreported.tokens.as_mut() {
+            tokens.input = Some(100);
+        }
+        let history = [input("u1", 1_000), reported, unreported];
+
+        // 300 reads over the 500 input-side tokens; the unreported step's
+        // input still counts as misses.
+        assert_eq!(
+            footer(&history, false, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*60.0% cache*".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_footer_is_n_a_without_reported_cache() {
+        let history = [
+            input("u1", 1_000),
+            step("a1", 6_000, None, Some(9_000), 20, 5),
+        ];
+
+        // No step reports a cache field: unknowable, not zero.
+        assert_eq!(
+            footer(&history, false, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*N/A cache*".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_footer_is_n_a_when_nothing_was_sent() {
+        let history = [
+            input("u1", 1_000),
+            with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 0, 0, 0),
+        ];
+
+        // The provider reports cache but the turn had no input-side tokens: 0/0.
+        assert_eq!(
+            footer(&history, false, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*N/A cache*".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_footer_shows_zero_when_the_provider_reported_all_misses() {
+        let history = [
+            input("u1", 1_000),
+            with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 100, 0, 900),
+        ];
+
+        // Reported cache with zero reads: a genuine 0.0%, distinct from N/A.
+        assert_eq!(
+            footer(&history, false, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*0.0% cache*".to_string())
+        );
+    }
+
+    #[test]
+    fn footer_joins_toks_and_cache_on_one_line() {
+        let a1 = with_cache(
+            step("a1", 6_000, Some(8_000), Some(10_000), 20, 5),
+            400,
+            1_600,
+            0,
+        );
+        let a2 = with_cache(
+            step("a2", 24_000, Some(25_000), Some(28_000), 30, 10),
+            100,
+            400,
+            0,
+        );
+        let history = [input("u1", 1_000), a1, a2, marker("idle", "i1", 30_000)];
+
+        let (text, id) = footer(&history, true, true).expect("footer present");
+        assert_eq!(text, "\n\n---\n\n*13.0 tok/s · 80.0% cache*");
+        assert_eq!(id, "a2");
+    }
+
+    #[test]
+    fn footer_keeps_the_cache_segment_when_the_rate_is_unmeasurable() {
+        let a1 = with_cache(step("a1", 6_000, None, None, 20, 5), 100, 700, 0);
+        let history = [input("u1", 1_000), a1];
+
+        // No stream boundary hides the tok/s segment, not the cache one:
+        // 700 reads over 700 + 100 fresh input = 87.5%.
+        assert_eq!(
+            footer(&history, true, true).map(|(text, _)| text),
+            Some("\n\n---\n\n*87.5% cache*".to_string())
+        );
     }
 }
