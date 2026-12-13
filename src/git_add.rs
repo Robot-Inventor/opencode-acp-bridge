@@ -1,6 +1,3 @@
-//! Stage the previous turn's snapshot paths on the next root prompt.
-//! Resolve server paths against the local worktree only at staging time.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

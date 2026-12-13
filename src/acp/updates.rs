@@ -459,7 +459,6 @@ pub fn to_updates_annotated(
         }
 
         dto::SessionEvent::StepEnded(s) => {
-            // Only the last step counts toward the context gauge; usage.updated is cumulative.
             if let Some(t) = &s.tokens {
                 state.last_step_used = Some(usage_total(t));
             }
@@ -538,7 +537,6 @@ fn to_tool_updates(
                 };
             }
             state.open_tool(id.clone());
-            // Wait for the input description so the first card has its final title.
             if is_spawner_name(&t.name) {
                 return Vec::new();
             }
@@ -624,7 +622,6 @@ fn to_tool_updates(
                 }
                 fields = fields.content(Some(blocks));
             }
-            // Flush fallback output before the completion update closes the terminal.
             let mut terminal_exit: Option<serde_json::Map<String, serde_json::Value>> = None;
             if let Some(stream) = state.terminal_streams.remove(&id) {
                 let terminal_id = &stream.terminal_id;
@@ -686,10 +683,6 @@ fn to_tool_updates(
     }
 }
 
-/// A completed `todowrite` call is the authoritative plan source: its input
-/// carries the full list. `cancelled` has no ACP status, so those entries drop
-/// out of the replacement checklist; unknown statuses skip the entry and
-/// unknown priorities default to medium.
 pub(crate) fn plan_update_of(
     name: &str,
     input: Option<&serde_json::Value>,
@@ -809,7 +802,6 @@ fn error_value(err: &dto::StructuredError) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
-/// ACP v1 delivers the stop reason in the prompt response.
 #[derive(Debug)]
 pub enum TurnEnd {
     EndTurn,

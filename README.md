@@ -16,7 +16,7 @@ of letting each editor window spawn its own private `opencode serve`.
 - **Built for Zed's thread UI** — native diff cards with "Go to File",
   subagent cards with embedded transcripts, permission previews, form cards,
   tool-kind icons, and a context-usage ring
-- **Wire-faithful** — the opencode 2.4.5 HTTP/SSE contract is
+- **Wire-faithful** — the opencode 2.5.1 HTTP/SSE contract is
   captured in [`docs/opencode-api.md`](docs/opencode-api.md) and drives the
   mapping layer
 
@@ -253,16 +253,17 @@ All of these are off by default:
 
 ## Compared to the official `opencode acp`
 
-Anchored to opencode 2.0.21/2.0.22 — official behavior source-checked, bridge
-behavior verified against a real server:
+Anchored to opencode 2.5.1 — official behavior source-checked against the
+v2.5.1 tag (Rust `packages/cli-rs/crates/acp`), bridge behavior verified
+against a real server:
 
 | Area | Official `opencode acp` | This bridge |
 | --- | --- | --- |
-| Process model ([#40696](https://github.com/anomalyco/opencode/issues/40696), PR [#52075](https://github.com/anomalyco/opencode/pull/52075)) | private `opencode serve` per window — ~255 MB + ~8 s each, sessions invisible across windows | one shared server — ~10–20 MB bridge process, ms-scale startup, sessions shared |
-| Diff blocks for file edits ([#52636](https://github.com/anomalyco/opencode/issues/52636)) | only from the `edit` tool's inputs; `write` / `apply_patch` / plugin tools produce none | result-metadata driven, covers every edit path incl. plugin tools |
-| Subagent permission asks ([#48232](https://github.com/anomalyco/opencode/issues/48232)) | replies hang — they never reach the child session that asked | routed to the asking session (the client request targets the CHILD session in native subagent mode), round-trip verified |
+| Process model ([#40696](https://github.com/anomalyco/opencode/issues/40696), PR [#52075](https://github.com/anomalyco/opencode/pull/52075)) | starts its own private server per editor process; sessions invisible across windows | one shared server — ~10–20 MB bridge process, ms-scale startup, sessions shared |
+| Diff blocks for file edits ([#52636](https://github.com/anomalyco/opencode/issues/52636)) | rebuilt from core `metadata.files[]` for `edit`/`patch` only; core `write` publishes no result metadata and plugin payloads are not read, so `write` / plugin edits produce none | result-metadata driven, covers every edit path incl. plugin tools |
+| Subagent permission asks ([#48232](https://github.com/anomalyco/opencode/issues/48232)) | the client request is addressed to the parent session with a namespaced toolCallId, so replies hang under client-side correlation (the reply itself is posted to the asking session) | routed to the asking session (the client request targets the CHILD session in native subagent mode), round-trip verified |
 | Subagent (child) sessions | namespaced tool projections into the parent stream (`${child.id}:` cards, official #48232 fallback) | Zed's native subagent cards — v1 `subagent_update` announcement + `_meta.subagent_session_info` pairing, child-session streaming/replay, embedded transcript slices |
-| Session & mode surface | `session/list` / `resume` / `delete` / `fork`, `set_mode`, command pushes (present in source) | full parity, plus `current_mode_update` on remote switches and `session/close` (bridge-local; official has no close surface) |
+| Session & mode surface | `session/list` / `resume` / `delete` / `fork` / `close`, `set_mode`, command pushes (present in source); close also deletes a never-prompted empty session server-side | full parity, plus `current_mode_update` on remote switches; bridge-local `session/close` keeps the server session intact |
 | Plan updates ([#40745](https://github.com/anomalyco/opencode/issues/40745)) | never emits `plan` | maps each completed `todowrite` call to a standard ACP `plan` / identified `plan_update`, live and on replay (needs opencode ≥ 2.1.0 with `experimental.todo`, or a plugin-registered `todowrite` — see *Plan checklists*) |
 
 Without that opt-in (or on pre-2.1 servers with no such plugin) there is
@@ -271,7 +272,7 @@ assistant prose.
 
 ## Development
 
-The opencode 2.0.21 wire contract (REST + SSE envelopes, event taxonomy,
+The opencode 2.5.1 wire contract (REST + SSE envelopes, event taxonomy,
 permission loop) is captured in `docs/opencode-api.md` — live-verified, and
 the authority when touching `src/dto.rs` or the mapping layer. `cargo test`
 runs the unit suite; end-to-end tests against a live server are gated behind

@@ -30,10 +30,8 @@ pub const DEFAULT_VARIANT: &str = "default";
 pub struct ModelRef {
     pub id: String,
     pub providerID: String,
-    /// opencode's wire shapes use the literal `"default"` when no variant is
-    /// selected (see the captured `step.started` / message fixtures), while
-    /// the API also accepts an omitted field. Normalize both to `None` so the
-    /// bridge's tracked state is stable across turns and reloads.
+    /// The wire spells no-variant as the literal `"default"`; normalize it
+    /// (and an omitted field) to `None` so tracked state stays stable.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -150,7 +148,6 @@ pub struct PromptFile {
     pub kind: &'static str,
     pub uri: String,
     pub filename: String,
-    /// The server echoes `name`, not `filename`, for inline attachments.
     pub name: String,
     pub mime: String,
 }
@@ -349,9 +346,6 @@ pub struct PermissionReplyRequest {
     pub message: Option<String>,
 }
 
-/// Step timing in epoch ms. `firstToken`/`streamed` are set once the provider
-/// streams; steps recorded before those existed leave them unset, and the TUI
-/// tok/s formula falls back to the request window for them.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct MessageTime {
@@ -367,7 +361,6 @@ pub struct MessageRecord {
     #[serde(rename = "type")]
     pub kind: String,
     pub id: String,
-    /// Omit base64 data when restoring attachment links.
     pub files: Option<Vec<AttachmentFile>>,
     pub text: Option<String>,
     pub agent: Option<String>,
@@ -385,7 +378,6 @@ pub struct MessageRecord {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AttachmentFile {
-    /// Inline attachments may have no name.
     pub name: Option<String>,
     pub mime: Option<String>,
     pub source: Option<AttachmentSource>,
@@ -462,7 +454,6 @@ pub enum ToolContent {
     Text {
         text: String,
     },
-    /// Image reads may return a data URI instead of text.
     File {
         uri: String,
         #[serde(rename = "mime", default)]
@@ -504,7 +495,6 @@ pub struct ToolMetadata {
     pub shellID: Option<String>,
 }
 
-/// Core uses `file` and `status`; aft uses `filePath` and `type`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FileEntry {
@@ -620,7 +610,6 @@ pub struct StepEnded {
     pub cost: Option<f64>,
     pub tokens: Option<Usage>,
     pub snapshot: Option<Value>,
-    /// Worktree-relative paths; missing if the step was interrupted.
     #[serde(default, deserialize_with = "step_ended_files")]
     pub files: Option<Vec<String>>,
 }
@@ -695,7 +684,6 @@ pub struct ToolSuccess {
     pub executed: Option<bool>,
 }
 
-/// Spawner progress links the parent tool call to the child session.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolProgress {
     #[serde(flatten)]
@@ -727,7 +715,6 @@ pub struct StepFailed {
     pub assistantMessageID: String,
     pub error: StructuredError,
     pub finish: Option<String>,
-    /// Per-step totals, unlike cumulative `usage.updated`.
     pub tokens: Option<Usage>,
 }
 
@@ -747,7 +734,6 @@ pub struct CompactionStarted {
     pub inputID: Option<String>,
 }
 
-/// Native provider compaction may omit the summary.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionEnded {
     pub sessionID: String,
@@ -771,9 +757,6 @@ pub struct CompactionFailed {
     pub error: Option<StructuredError>,
 }
 
-/// Payload of `model.updated` / `provider.updated` events — verified empty
-/// (`{}`) on the wire: they are directory-change signals; the catalog itself
-/// is fetched on demand.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelOrProviderUpdated {}
 
@@ -895,7 +878,6 @@ pub enum SessionEvent {
     CompactionFailed(CompactionFailed),
     ModelUpdated(ModelOrProviderUpdated),
     ProviderUpdated(ModelOrProviderUpdated),
-    /// Catalog events take their directory from the envelope.
     CatalogUpdated(CatalogUpdated),
     UsageUpdated(UsageUpdated),
     Renamed(SessionRenamed),

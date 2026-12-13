@@ -73,8 +73,6 @@ impl SupervisorIo for RealSupervisorIo {
     }
 }
 
-/// `$XDG_STATE_HOME/opencode/service.json` (default `~/.local/state`) —
-/// no platform branch: opencode resolves it identically everywhere.
 fn registration_path(env: &dyn EnvLike) -> Option<PathBuf> {
     let root = env
         .get("XDG_STATE_HOME")
@@ -101,9 +99,6 @@ fn read_registration(env: &dyn EnvLike) -> Option<Registration> {
     })
 }
 
-/// Spawn `opencode serve --service` — the daemon mode that registers itself
-/// (the official SDK's `ensure()` command). stdout/stderr are nulled: the
-/// daemon logs to its own files, and the child must outlive this process.
 fn spawn_daemon() -> Result<(), String> {
     const NOT_FOUND: &str = "the `opencode` executable was not found on PATH; install opencode \
          or start the server manually with `opencode serve --service`";
@@ -226,8 +221,6 @@ impl Supervisor {
                 .await
             {
                 Ok(()) => return Ok(()),
-                // The server answers — starting another daemon would fight it
-                // for the single-writer lease and fix nothing anyway.
                 Err(e)
                     if !conn.config.from_service_file()
                         || !matches!(e, ProbeError::Unreachable { .. }) =>
@@ -280,9 +273,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Start attempt gate: only the default service-file setup may spawn the
-    /// daemon — `--attach` and `OPENCODE_URL` name an explicit target the
-    /// bridge must not silently replace with a local daemon.
     async fn start_if_allowed(
         &self,
         cfg: &ConnectionConfig,

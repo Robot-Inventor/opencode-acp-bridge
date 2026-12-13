@@ -12,9 +12,6 @@ use super::{
     MappingState, compaction_marker, event_session_id, text_chunk, to_updates, to_updates_annotated,
 };
 
-// Continuations emit no session.created, so tool input only nominates a
-// candidate child until the pairing is verified (see pair_from_input).
-
 pub const SUBAGENT_META_KEY: &str = "subagent_session_info";
 
 pub fn subagent_reference(child_id: &str) -> ToolCallContent {
@@ -48,7 +45,6 @@ fn truncate_title(s: &str) -> String {
     }
 }
 
-/// Zed needs the parent announcement before any updates addressed to the child.
 pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) -> SessionUpdate {
     let mut update = SubagentUpdate::new(child_id.to_string()).title(title.to_string());
     if running {
@@ -60,7 +56,6 @@ pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) 
     SessionUpdate::SubagentUpdate(update)
 }
 
-/// The spawner can complete at dispatch, before the child job ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildEnd {
     Succeeded,
@@ -407,9 +402,6 @@ impl SubagentTracker {
             });
         let matched_call = match candidate_call {
             Some(call_id) => Some(call_id),
-            // A call still nominating a different child must not be consumed
-            // by this child's creation; it may pair when its own child is
-            // verified. Only candidate-free calls are fresh-spawn fallback.
             None => self
                 .unpaired_calls
                 .iter()
@@ -554,8 +546,6 @@ pub fn track_event(
             if tracker.call_child(&p.base.id) == Some(child) {
                 return TrackerOutcome::default();
             }
-            // Progress is emitted by the executing tool itself, so the server
-            // has already accepted the child by the time it arrives.
             let title = tracker
                 .unpaired_calls
                 .iter()

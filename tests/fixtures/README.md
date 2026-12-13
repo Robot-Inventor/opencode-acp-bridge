@@ -11,11 +11,15 @@ core-only live capture** yet.
 - `messages-tool-turn.json` — persisted-message records of an aft-enabled
   turn (the tool metadata shows the aft fingerprint: `filediff`/`diff`/
   `filePath`, `preview`, `isImage`…).
-- `core-v2-tool-turn.sse` — **synthesized** from core 2.0.22 source shapes
-  (`write.ts`, `edit.ts`, `patch.ts`, `read.ts`, `tool/results.ts`,
+- `core-v2-tool-turn.sse` — **synthesized** from core 2.5.1 source shapes
+  (`write.ts`, `edit.ts`, `patch.ts`, `read.ts`,
   `packages/schema/src/file-diff.ts`): core `edit`/`patch` publish
   `metadata.files[] = FileDiff.Info{file, patch, additions, deletions,
   status}` where `file` is a resource (project-relative, external absolute);
   core `write` publishes NO result metadata; core `read` emits
   `{type:"file", uri:"data:…", mime}` content for images AND PDFs. No
   core-only live capture exists yet — treat the shapes as source-derived.
+- `openapi-251.json` — the 2.5.1 server's own `GET /openapi.json` dump
+  (endpoint/schema authority for `docs/opencode-api.md`).
+- `jobs.json` — `GET /api/experimental/job` response shape (recorded on a
+  2.4.5 server; `Job.Info` is unchanged in the 2.5.1 spec).

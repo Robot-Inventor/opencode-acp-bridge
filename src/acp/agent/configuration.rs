@@ -479,10 +479,6 @@ fn visible_agent(a: &dto::AgentInfo) -> bool {
     !a.hidden && matches!(a.mode.as_deref(), Some("primary") | Some("all"))
 }
 
-/// An unresolved model (`current_model == None`) surfaces as the
-/// synthetic value `"__default__"` with a `"Default"` option PREPENDED to the
-/// first group. There is no server API to unset a model, so once the model is
-/// concrete the Default option is not listed.
 pub(super) fn build_config_options(
     agents: &[dto::AgentInfo],
     models: &[dto::ModelInfo],

@@ -63,10 +63,8 @@ fn value_ident<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("?")
 }
 
-/// Decode persisted records ONE BY ONE (Release 0.8.8): a single stored
-/// record the bridge cannot map (dialect drift) is skipped with a warning
-/// instead of aborting the whole message list — otherwise `session/load`
-/// fails outright on that one record.
+/// Records decode one by one: a record the bridge cannot map (dialect
+/// drift) is skipped with a warning instead of aborting the whole list.
 fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
     let mut records = Vec::with_capacity(values.len());
     for value in values {
@@ -471,12 +469,6 @@ impl OpencodeClient {
             .await
     }
 
-    /// Release 0.8.8: records decode ONE BY ONE. A stored record the bridge
-    /// cannot map (dialect drift — e.g. a `metadata.files[]` entry shape from
-    /// a different opencode dialect) used to abort the whole response, so
-    /// `session/load` failed outright with `missing field \`filePath\``.
-    /// The record is now skipped with a warning — the same tolerance the
-    /// replay layer already grants to per-message mapping failures.
     pub async fn messages(
         &self,
         session_id: &str,
@@ -625,11 +617,9 @@ impl OpencodeClient {
         self.send_unit(Method::DELETE, url, None).await
     }
 
-    /// `GET /api/agent?location[directory]=<cwd>` → `{location, data:
-    /// Agent.Info[]}`. The deepObject directory filter is MANDATORY
-    /// (wire-verified 2.0.21): omitted, the endpoint returns an empty list.
-    /// `location` vs `location[directory]`: the server only matches the
-    /// bracketed form — the plain `location` key is not a filter.
+    /// `GET /api/agent?location[directory]=<cwd>` → `{location, data: Agent.Info[]}`.
+    /// The bracketed filter scopes the catalog to `directory`; omitted, the
+    /// server defaults to its own process location.
     pub async fn agents(&self, directory: &str) -> Result<Vec<AgentInfo>, ApiError> {
         self.directory_catalog("/agent", directory).await
     }
@@ -810,7 +800,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deserializes_unconsumed_job_fixture() {
-        let raw = include_str!("../../tests/fixtures/jobs-2.4.5.json");
+        let raw = include_str!("../../tests/fixtures/jobs.json");
         let env: Envelope<Vec<JobInfo>> = serde_json::from_str(raw).expect("fixture parses");
         assert_eq!(env.data.len(), 1);
         assert_eq!(env.data[0].status, "completed");
@@ -1119,8 +1109,6 @@ pub(crate) mod tests {
 
     #[test]
     fn deserializes_empty_list_shape() {
-        // A bare `{data: []}` (as /api/session/{id}/permission answers) must
-        // parse with the optional location/cursor fields absent.
         let env: Envelope<Vec<Value>> = serde_json::from_str(r#"{"data":[]}"#).expect("parses");
         assert!(env.data.is_empty());
     }

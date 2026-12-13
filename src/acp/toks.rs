@@ -1,6 +1,7 @@
-//! The OpenCode TUI's turn tok/s footer, ported from `SessionTurn.tokensPerSecond`
-//! (`packages/util/src/session-turn.ts`) so the footer shows the value the TUI
-//! would show for the same turn.
+//! TUI-style turn rate footer (port of `SessionTurn.tokensPerSecond`): each
+//! step counts from its first streamed token (the request window when tokens
+//! precede it), aggregated before dividing; cache rate = reads over
+//! fresh + reads + writes.
 
 use crate::dto;
 
@@ -14,11 +15,6 @@ const MAX_DECODE_TOKENS_PER_SECOND: f64 = 3_000.0;
 /// Full reasoning streams at roughly 1.5 to 4 characters per token.
 const MIN_REASONING_CHARACTERS_PER_TOKEN: f64 = 1.0;
 
-/// The `---` footer chunk for the turn ending at the last assistant record of
-/// the chronologically ordered `history`, together with that record's id.
-/// `toks` appends the TUI-style rate, omitted when the TUI would hide it;
-/// `cache` appends the cache hit rate, `N/A cache` when the provider reports
-/// no cache for the turn or nothing was sent. None when no segment renders.
 pub fn footer(history: &[dto::MessageRecord], toks: bool, cache: bool) -> Option<(String, String)> {
     let index = history
         .iter()
@@ -43,13 +39,6 @@ pub fn footer(history: &[dto::MessageRecord], toks: bool, cache: bool) -> Option
     ))
 }
 
-/// Output and reasoning tokens per second across the steps of the turn ending
-/// at `message_index`. Each step counts from its first streamed token to the
-/// end of the response body, so the wait for that first token is not divided
-/// into the output rate; a step counts from request dispatch instead when some
-/// of its tokens were generated before its first output event — reasoning out
-/// of view, an undecodable burst, or a step recorded before `time.firstToken`
-/// existed.
 pub fn tokens_per_second(history: &[dto::MessageRecord], message_index: usize) -> Option<f64> {
     let steps = turn_steps(history, message_index);
     if steps.is_empty() {
@@ -78,15 +67,9 @@ pub fn tokens_per_second(history: &[dto::MessageRecord], message_index: usize) -
     if output <= 0.0 || total_ms <= 0.0 {
         return None;
     }
-    // Aggregate before dividing so each step is weighted by its provider-active duration.
     Some(output / (total_ms / 1_000.0))
 }
 
-/// The share of the turn's input-side tokens served from the prompt cache:
-/// cache reads over fresh input + reads + writes, summed across the turn's
-/// steps before dividing (the OpenAI/Anthropic-style ratio — a write counts
-/// as a miss because that input was fully processed). None when the provider
-/// reports no cache for the turn or nothing was sent at all.
 fn cache_rate(history: &[dto::MessageRecord], message_index: usize) -> Option<f64> {
     let mut reported = false;
     let mut input = 0;
@@ -153,8 +136,6 @@ fn turn_steps(history: &[dto::MessageRecord], message_index: usize) -> Vec<&dto:
         .collect()
 }
 
-/// The turn boundary: the nearest input in sessions without idle markers,
-/// otherwise the first input after the previous idle marker.
 fn input_index(history: &[dto::MessageRecord], end: usize) -> isize {
     let legacy = history.iter().all(|record| record.kind != "idle");
     let mut input: isize = -1;

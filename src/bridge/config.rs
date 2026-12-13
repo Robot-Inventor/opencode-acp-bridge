@@ -43,7 +43,6 @@ impl EnvLike for RealEnv {
     }
 }
 
-/// Test-only in-memory environment (production reads the real process env).
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct MapEnv {

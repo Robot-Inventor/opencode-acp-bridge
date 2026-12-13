@@ -191,7 +191,6 @@ fn properties(field: &FormField) -> Vec<(String, ElicitationPropertySchema)> {
             select_props(field, property.into(), "Type your own answer")
         }
         FormField::Multiselect(f) => {
-            // Official: a required multiselect needs at least one item.
             let min_items = if field.required() {
                 Some(f.min_items.unwrap_or(0).max(1))
             } else {

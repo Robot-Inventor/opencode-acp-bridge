@@ -1,5 +1,3 @@
-//! Replay newest-first records in chronological order before responding to `session/load`.
-
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, ResourceLink, SessionUpdate, TextContent, ToolCall, ToolCallStatus,
     ToolCallUpdateFields,
@@ -13,7 +11,6 @@ use super::updates::{
     tool_update,
 };
 
-/// Child transcript matched to a parent spawner call for Zed replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayChildMeta {
     pub call_id: String,

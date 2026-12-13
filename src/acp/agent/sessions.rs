@@ -19,7 +19,6 @@ fn restored_modes(
 
 const SYSTEM_PROMPT_ENTRY_KEY: &str = "acp-system-prompt";
 
-// OpenCode rejects instruction entry values over 256 KiB (HTTP 413).
 const MAX_SYSTEM_PROMPT_BYTES: usize = 256 * 1024;
 
 fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpError> {
@@ -46,8 +45,6 @@ fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpErro
     if text.is_empty() {
         return Err(invalid("systemPrompt.content must not be empty"));
     }
-    // JSON encoding never shrinks a string, so an over-long text is rejected
-    // before paying for the serialization that measures the exact JSON length.
     if text.len() > MAX_SYSTEM_PROMPT_BYTES {
         return Err(invalid("systemPrompt content exceeds the 256 KiB limit"));
     }
@@ -300,7 +297,6 @@ impl AgentService {
         responder.respond(acp::CloseSessionResponse::new())
     }
 
-    /// The fork inherits its location on the server; the requested cwd scopes the local catalog.
     pub(super) async fn fork_session(
         self: &Arc<Self>,
         req: acp::ForkSessionRequest,
@@ -315,9 +311,6 @@ impl AgentService {
             Err(error) => return responder.respond_with_error(error),
         };
         let boundary = if let Some(cursor) = &req.cursor_id {
-            // Reject a malformed cursor before any backend I/O. Whether the
-            // cursor's boundary exists in this session is decided against
-            // its records below — cursors port across forks by design.
             let Some(target) = cursors::cursor_target(cursor) else {
                 return responder.respond_with_error(
                     AcpError::invalid_params()
@@ -602,9 +595,6 @@ impl AgentService {
         (defaults, (!options.is_empty()).then_some(options))
     }
 
-    /// Announce discovered children, stream the replayed parent updates,
-    /// then replay each child's stored history — the wire order shared by
-    /// `session/load` (attached) and `_session/read` (preview).
     fn stream_stored_history(
         self: &Arc<Self>,
         session_id: &acp::SessionId,
@@ -715,7 +705,6 @@ impl AgentService {
                     "subagent child sessions replay as part of their parent session",
                 ));
             }
-            // No request cwd → the location recorded on the opencode session.
             let cwd = cwd.or_else(|| {
                 info.as_ref()
                     .and_then(|info| info.location.as_ref())
@@ -754,8 +743,6 @@ impl AgentService {
             Ok(())
         }
         .await;
-        // An attach that interleaves the read fails the response, marking
-        // the preview as invalidated rather than authoritative.
         let streamed = match streamed {
             Ok(()) if self.session_open(&req.session_id) => Err(AcpError::new(
                 agent_client_protocol::ErrorCode::INVALID_REQUEST,
@@ -792,8 +779,6 @@ impl AgentService {
             tracing::debug!(parent = %parent_id, "replay: children discovery unavailable/failed — parent-only replay");
             return Vec::new();
         };
-        // The query is server-filtered by parent; tolerate an absent parentID
-        // but never a child whose parentID names another session.
         children.retain(|child| {
             child
                 .parentID

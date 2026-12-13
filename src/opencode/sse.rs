@@ -120,7 +120,6 @@ enum State {
 }
 
 /// Connect before returning so a prompt posted before the first poll cannot lose events.
-/// Reconnects automatically; callers filter by session ID.
 pub async fn event_stream(
     client: OpencodeClient,
     session_id: String,

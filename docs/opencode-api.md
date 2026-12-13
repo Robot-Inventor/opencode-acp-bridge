@@ -1,20 +1,21 @@
-# opencode 2.4.5 HTTP API — verified wire contract
+# opencode 2.5.1 HTTP API — verified wire contract
 
-**Target dialect: opencode v2.4.5** (production server `127.0.0.1:44041`, binary
-`~/.opencode/bin/opencode`). Every non-obvious claim below was verified empirically on
-2026-10-02 against a scratch 2.0.21 server, including one real model turn with a file
-write. Raw evidence: `tests/fixtures/` + `/tmp/opencode/` on this machine.
+**Target dialect: opencode v2.5.1.** The endpoint surface, envelopes, and quirks
+below were re-verified on 2026-12-14 against a live local 2.5.1 server (plus the
+server's own `GET /openapi.json` dump, captured as
+`tests/fixtures/openapi-251.json`). Captures in `tests/fixtures/` recorded on older
+servers remain as evidence for the shapes they show; where a claim was only observed
+on an older server, this document says so.
 
-The dev clone (`~/Work/OSS/opencode`, 2026-09-20) is **6 weeks newer** and speaks a
-DIFFERENT dialect (see "Version drift" at the bottom). Use it for behavior reference
-only — the wire contract is what this document says.
+Official `opencode acp` behavior was source-checked against the v2.5.1 tag
+(`packages/cli-rs/crates/acp/`, Rust) — see "Official 2.5.1 ACP adapter" below.
 
 ## Transport & auth
 
 - JSON API is mounted under **`/api/*`**. Root paths (`/config`, `/session`, …) serve
   the web UI → HTML. Do not call root paths.
 - Auth: **HTTP Basic**, username `opencode`, password = server's `OPENCODE_PASSWORD`
-  env (2.0.21 also honors `OPENCODE_SERVER_PASSWORD`; if neither is set the server
+  env (`OPENCODE_SERVER_PASSWORD` is also honored; if neither is set the server
   generates a random password and prints `server password <pw>` to its console).
 - Response envelope: `{"location": {"directory": …}?, "data": <payload>}`.
   Paginated lists add a top-level `"cursor"` alongside `data`.
@@ -31,14 +32,13 @@ only — the wire contract is what this document says.
 | Update session | `PATCH /api/session/{id}` | `{title?…}` |
 | Delete session | `DELETE /api/session/{id}` | |
 | Prompt | `POST /api/session/{id}/prompt` | `{text, files?, agents?, skills?, metadata?, delivery?, resume?}` → inbox user msg (returns **immediately**) |
-| Run command | `POST /api/session/{id}/command` | `{command, arguments?…}` (verify vs openapi) |
+| Run command | `POST /api/session/{id}/command` | `{command, arguments?…}` |
 | Compact/summarize | `POST /api/session/{id}/compact` | |
 | Cancel turn | `POST /api/session/{id}/interrupt` | (dev calls this `abort`) |
 | Fork | `POST /api/session/{id}/fork` | `{"before": "msg_…"` \| `null`} → the NEW session's info (agent/model/location inherited from the parent) |
 | Switch model | `POST /api/session/{id}/model` | `{model: {id, providerID, variant?}}` → 204 |
 | Messages | `GET /api/session/{id}/message` | → `{data: [MessageRecord…], cursor}` (newest first) |
 | Message detail | `GET /api/session/{id}/message/{msgID}` | → message record |
-| Delete message | `DELETE /api/session/{id}/message/{msgID}` | |
 | Permissions list | `GET /api/session/{id}/permission` | → `{data: []}` |
 | Permission get | `GET /api/session/{id}/permission/{requestID}` | |
 | Permission reply | `POST /api/session/{id}/permission/{requestID}/reply` | `{decision: "once"\|"always"\|"reject", message?}` |
@@ -52,23 +52,30 @@ only — the wire contract is what this document says.
 | MCP add | `PUT /api/experimental/mcp/{server}` | (dev calls this `POST /mcp`) |
 | Instruction entry put | `PUT /api/experimental/session/{id}/instructions/entries/{key}` | `{value}` (any JSON, ≤256 KiB serialized, else 413) → 204; durable per-session, renders as `<context key="{key}">…</context>` in the system-level instruction sources; changes announce at the next step boundary. Bridge use: ACP `systemPrompt` (append) under key `acp-system-prompt` |
 | VCS diff | `GET /api/session/{id}/diff` | |
+| Cancel inbox item | `DELETE /api/session/{id}/inbox/{inboxID}` | |
+| Jobs list | `GET /api/experimental/job?sessionID=…&descendants=true` | → `{data: [Job.Info…]}` (active/unconsumed only; empty = idle) |
+| Job cancel | `POST /api/experimental/job/{id}/cancel` | |
+| Shell output | `GET /api/shell/{id}/output?location[directory]=<cwd>&cursor=…&limit=…` | cursor-incremental poll for `--shell-terminal` |
+| Form reply | `POST /api/session/{id}/form/{formID}/reply` | |
+| Form cancel | `DELETE /api/session/{id}/form/{formID}` | |
+| Default model | `GET /api/model/default?location[directory]=<cwd>` | → `{data: Model.Info?}` |
 
 Unverified-but-in-openapi fields are marked; when in doubt, read
-`tests/fixtures/openapi-2021.json` (the server's own spec dump) — it is authoritative
-for request/response schemas; fixtures are authoritative for real-world shapes.
+`tests/fixtures/openapi-251.json` (the 2.5.1 server's own spec dump,
+`GET /openapi.json`) — it is authoritative for request/response schemas;
+fixtures are authoritative for real-world shapes.
 
-### Verified response quirks (live probe, 2026-10-02)
+### Verified response quirks (re-verified on 2.5.1, 2026-12-14)
 
-- `PATCH /api/session/{id}`, `POST …/model`, `DELETE …/{id}` and `DELETE …/message/{msgID}`
+- `PATCH /api/session/{id}`, `POST …/model`, and `DELETE …/{id}`
   return **204 No Content** — no envelope, no body.
 - `POST …/interrupt` returns a **bare** `{"interrupted": …}` — NOT envelope-wrapped.
 - `GET /api/config` returns a **bare array** — NOT envelope-wrapped.
 - `POST …/compact` and `POST …/fork` **require a JSON object body** (empty body →
   `400 InvalidRequestError "Expected object"`); use `{}` for compact, `{"before": …}`
   for fork.
-- `POST …/fork` on a session with **no messages** → `400 InvalidRequestError`
-  `{"message": "Cannot fork empty session: <id>", "kind": "empty_session"}`
-  (live-verified 2026-10-03).
+- `POST …/fork` on a session with **no messages** → `400`
+  `{"_tag": "InvalidRequestError", "message": "Cannot fork empty session: <id>", "kind": "empty_session"}`.
 
 ## SSE event taxonomy (verified on the wire)
 
@@ -87,7 +94,7 @@ present. Plugin events (`rpc.aft.*`) also flow on this stream — skip unknown t
 Order observed for one prompt that reasoned, called `write`, then replied:
 
 ```
-session.inbox.enqueued      {inboxID, sessionID, item: {type:"user"|"synthetic"|"compaction"|"move", payload:{text, description?, metadata?, files?}, delivery:"steer"}} — the item `type` discriminates the four inbox kinds (live-verified 2026-10-03, 2.0.21)
+session.inbox.enqueued      {inboxID, sessionID, item: {type:"user"|"synthetic"|"compaction"|"move", payload:{text, description?, metadata?, files?}, delivery:"steer"}} — the item `type` discriminates the four inbox kinds (discriminated by `item.type`; the four payload schemas are `Session.Inbox.UserPayload` / `SyntheticPayload` / `CompactionPayload` / `MovePayload` in the 2.5.1 spec)
 session.execution.started   {sessionID}
 session.inbox.delivered     {sessionID, inboxID}
 session.usage.updated       {sessionID, cost, tokens:{input,output,reasoning,cache:{read,write}}}   (×N)
@@ -112,7 +119,7 @@ Failure path: `session.execution.failed {sessionID, error: {type, message}}` rep
 `ordinal` = part index inside that assistant message. Tool id is `call_*` (ACP
 toolCallID).
 
-### ACP turn completion gate (2.4.5)
+### ACP turn completion gate
 
 `session.execution.succeeded` is not the ACP turn completion boundary. A
 stopped parent session can resume after a subagent or background shell, then
@@ -143,10 +150,12 @@ by its session tree.
 - `project.updated {id, canonical, vcs, time, sandboxes}`
 - `server.connected {}` (first frame after connect)
 
-### Permission loop — fully verified on the wire (2026-10-02, dual-subscriber)
+### Permission loop — fully verified on the wire (dual-subscriber probe)
 
 Trigger: project config `[permission] bash = "ask"` (v1-compat, maps to action `shell`).
-Prompt "use the bash tool to run: echo hi". Observed on live 2.0.21:
+Prompt "use the bash tool to run: echo hi". Observed on a live server
+(capture recorded on 2.0.21; the endpoints and event names are unchanged in
+the 2.5.1 spec):
 
 1. **`permission.asked`** — broadcast to **every** `/api/event` subscriber
    (dual-curl proof: both got the identical frame, 22/22). Also appears in
@@ -189,7 +198,7 @@ reject); "always" sends `{"decision":"always"}` — server derives the rule from
   when a tool resumes after permission and during execution.
 - `session.step.started` / `session.step.ended {assistantMessageID, finish?,
   snapshot, files: string[]}` — step boundaries; `session.step.streamed` at
-  stream completion. Release 0.8.0: on finish/failure `step.ended` carries
+  stream completion. On finish/failure `step.ended` carries
   the step's snapshot diff — `files` is `git diff --name-only --no-renames`
   between the step's start and end snapshot trees, as WORKTREE-TOP-relative
   paths within the session dir's scope (untracked files ≤ 2 MiB included;
@@ -203,21 +212,23 @@ reject); "always" sends `{"decision":"always"}` — server derives the rule from
 - `session.usage.updated {sessionID, tokens}` — per step end.
 - `session.inbox.enqueued/delivered {inboxID, …}` — prompt admission.
 
-### Still unobserved
+### Enumerated in the 2.5.1 spec, not yet on our captures
 
-- `session.tool.failed` — tool failure live event (persisted `ToolState.Error`
-  exists; official ACP code consumes `session.tool.failed {…, error:{type,message}}`).
-- `session.execution.interrupted`, `session.retry.scheduled`,
-  `session.forked/moved/deleted` — present in the official ACP consumer loop
-  (see below) but not yet on our captures.
+The 2.5.1 OpenAPI event schemas enumerate the full taxonomy, including
+`session.tool.failed`, `session.execution.interrupted`,
+`session.retry.scheduled`, and `session.forked/moved/deleted/archived`.
+The bridge decodes and consumes `tool.failed`, `execution.interrupted`, and
+`retry.scheduled`; the fork/move/delete/archive lifecycle events have no DTO
+tag and are skipped as unknown types. None of these has been captured live
+yet — treat their payloads as spec-derived.
 
-  (`form.created` is decoded and consumed since v0.8.5 — see elicitation below.)
+(`form.created` is decoded and consumed — see the official-adapter section.)
 
-### Official 2.0.21 ACP adapter — event→ACP mapping (extracted from the binary)
+### Official 2.5.1 ACP adapter — behavior (source-checked)
 
-The shipped 2.0.21 binary bundles the complete official ACP adapter (minified;
-extracted via strings 2026-10-02). Its event pump consumes the same
-`GET /api/event` stream — authoritative reference for the bridge:
+The official adapter now lives in the Rust crate
+`packages/cli-rs/crates/acp/` (tag v2.5.1); `opencode acp` starts its own
+server process. Its event pump consumes the same `GET /api/event` stream:
 
 - `session.text.delta` → `agent_message_chunk` (messageId = `assistantMessageID`)
 - `session.reasoning.delta` → `agent_thought_chunk`, messageId =
@@ -225,75 +236,61 @@ extracted via strings 2026-10-02). Its event pump consumes the same
 - `session.tool.input.started` → `tool_call` (pending) · `tool.called` →
   `tool_call_update` (input) · `tool.progress` → in_progress · `tool.success` →
   completed (content+metadata) · `tool.failed` → failed (`error.message`)
-- `permission.asked` → ACP `requestPermission` (tool preview from cached input);
-  reply → `POST …/permission/{requestID}/reply {"decision":…}`
-- `form.created` → **auto-cancelled** (`session.form.cancel`) — 2.0.21 official
-  bridge cannot answer forms; elicitation support (#38121) is the gap
+- `permission.asked` → ACP `requestPermission`. The request is addressed to the
+  session the client attached (the PARENT for a child ask) with the toolCallId
+  namespaced `${child.id}:${toolCallId}` and the title prefixed
+  `${child.title}: …`; the reply is posted to the ask's own sessionID, so a
+  client that correlates by session/toolCallId sees the ask under the parent,
+  never under the child session that asked (#48232's failure mode persists in
+  this form). Previews are computed live on ask (metadata `files[]` hunks,
+  `Patch.derive` for patch hunks; title from input; locations fall back to
+  `resources` minus `*`).
+- `form.created` → capability-gated elicitation: when the client declares
+  `clientCapabilities.elicitation.form` and the form is representable
+  (`metadata.kind` question/websearch.provider; no credential-looking field
+  keys; no external/when/hidden-required-without-default fields; options
+  representable as oneOf), the adapter asks via `client/elicitation.create
+  {mode:"form", requestedSchema}` and answers through `session.form.reply`;
+  non-accept/invalid answers cancel. Non-declaring clients and unrepresentable
+  forms still auto-cancel (#38121 addressed for elicitation-capable clients).
 - `session.retry.scheduled` → `session_info_update` with retry `_meta`
 - `session.execution.succeeded|interrupted|failed` → stopReason: end_turn /
   cancelled / error (`provider.auth` → authRequired error)
-- usage: `tokens.{input,output,reasoning,cache.read,cache.write}` →
-  `{inputTokens, outputTokens, totalTokens, thoughtTokens, cachedRead/WriteTokens}`
+- usage: accumulated from `session.step.ended`, reported once in the
+  PromptResponse plus a post-turn `usage_update {used, size, cost}` — size
+  from the model catalog `limit.context`, cost from `session.get`.
+  `session.usage.updated` and `session.renamed` are ignored by the official
+  adapter (our incremental mappings are a superset — keep).
 - `newSession`: `session.create({location:{directory}})` — **no model passed**
   (model comes from catalog/config) · `listSessions`: `session.list({directory,
   order:desc, limit:100, cursor})` · config-option set failures reload the
   catalog and retry once (model/effort/mode switch race mitigation)
 - turn admission gate: the pump ignores session events until
   `session.inbox.delivered` whose `inboxID` matches the prompt's inbox entry
-  (guards against picking up earlier turns' events)
-- child sessions: `session.created` with `parentID` tracked; forwarded only when
-  the client advertises `opencode/child-session-updates` in `_meta`
-
-### v2.0.22 deltas vs the 2.0.21 binary above (surveyed 2026-10-02)
-
-The notes above describe the 2.0.21 binary we run; tag v2.0.22
-(`packages/cli/src/acp/`, 15 files) changed behavior:
-
-- **Forms are no longer unconditionally cancelled.** When the client declares
-  `clientCapabilities.elicitation.form` and the form is representable
-  (`metadata.kind` question/websearch.provider; no credential-looking field
-  keys; no external/when/hidden-required-without-default fields; options
-  representable as oneOf), the adapter asks via `client/elicitation.create
-  {mode:"form", requestedSchema}` and answers through `session.form.reply`;
-  non-accept/invalid answers cancel. Non-declaring clients and
-  unrepresentable forms still auto-cancel. → #38121 is addressed at v2.0.22
-  for elicitation-capable clients.
-- **Child sessions are always surfaced.** Capability declared →
+  (guards against picking up earlier turns' events). Prompt carries a
+  client-generated `id` + `delivery:"steer"`; permission asks, forms, and
+  child tracking are handled even pre-admission. Compaction is a separate
+  submit path (`session.compact` with a client minted message id).
+- Child sessions: when the client declares the child-updates capability,
   `opencode/session/child_update` notifications (update or status
-  created/running/completed/failed/interrupted); not declared → child events
-  projected into the parent stream with `_meta["opencode/child-session"]` and
-  `toolCallId = "${child.id}:${toolCallId}"` (title `"${child.title}: …"`).
-  Child permission asks carry the CHILD's sessionID — the reply must be
-  addressed there. → #48232 root cause is client-side correlation (filtering
-  asks to the main session, or matching non-prefixed toolCallIds), not server.
-- **Prompt carries a client-generated `id` + `delivery:"steer"`**; turn
-  admission gates on `session.inbox.delivered` whose `inboxID` matches that
-  id. Permission asks, forms, and child tracking are handled even
-  pre-admission (before the gate). Compaction is a separate submit path
-  (`session.compact` with a client minted message id).
-- **ACP v1 `_session/steering`** submits with `resume: false` while OpenCode
-  is active. A matching `session.inbox.delivered` confirms `injected`. If
-  execution ends first, the bridge withdraws that inbox item and waits for
-  its `session.inbox.cancelled` event before allowing a fallback. With
-  `idleBehavior: "promptRequired"` the client owns the fallback; otherwise,
-  the bridge starts and runs the next turn. Its output uses `session/update`;
-  completion is a `session_info_update` with `_meta["opencode/steering"]`
-  containing `result` (the usual prompt result) or `error` (the turn error).
-  If delivery or withdrawal cannot be confirmed after a disconnect, the
-  bridge reports `failed` without resubmitting the input.
-- **Permission previews are computed live on ask** (reads the file for
-  write/edit, `Patch.derive` for patch hunks; title from input; locations
-  fall back to `resources` minus `*`), not from cached input.
-- **Usage accumulates from `session.step.ended`** and is reported once in the
-  PromptResponse, plus a post-turn `usage_update {used, size, cost}` — size
-  from the model catalog `limit.context`, cost from `session.get`.
-  `session.usage.updated` and `session.renamed` are IGNORED by the official
-  adapter (our incremental mappings are a superset — keep).
-- **Compaction/retry markers**: `session.compaction.*` → session_info_update
+  created/running/completed/failed/interrupted); otherwise child events are
+  projected into the parent stream (`_meta["opencode/child-session"]`,
+  `toolCallId = "${child.id}:${toolCallId}"`). There is no native-subagent
+  card pairing (`_meta.subagent_session_info` / `subagent_update`).
+- Diffs on completed edits are rebuilt from result `metadata.files[]`
+  (`FileDiff.Info`) for core `edit`/`patch`. Core `write` still publishes no
+  result metadata, so a completed `write` gets no diff block, and plugin
+  payloads (`metadata.filediff`/`diff`, e.g. aft) are not read (#52636
+  partially addressed: edit/patch only). Our metadata-driven chain (files[] →
+  filediff → combined diff) remains the superset.
+- Plan updates: still never emitted — there is no `todowrite`/plan mapping in
+  the official adapter (#40745 open). Our completed-`todowrite` → ACP `plan`
+  projection has no official counterpart.
+- Compaction/retry markers: `session.compaction.*` → session_info_update
   `_meta["opencode/compaction"] {status,messageId,reason,error?}`;
   `session.retry.scheduled` → `_meta["opencode/retry"]
   {attempt,nextRetryAt,error}` (cleared on next step.started; pending retry
-  folds into PromptResponse `_meta`). Issue #3: a client advertising
+  folds into PromptResponse `_meta`). A client advertising
   `session.compaction` instead gets the NATIVE updates —
   `compaction_update` (started→in_progress, ended→completed with the ended
   event's `text` as the `summary` replacement, failed→failed with
@@ -303,58 +300,53 @@ The notes above describe the 2.0.21 binary we run; tag v2.0.22
   clients / markers for the rest; child sessions always keep the marker
   (official parity).
 
-On the live server, a manual compaction with `openai/gpt-6.2-sol` emitted
-`session.compaction.started` with `inputID`, `session.compaction.delta` with
-`text` fragments, and `session.compaction.ended` with the full `text` and no
-`inputID`. The completed message record used the original `inputID` as its
-`id`, and its `summary` matched the ended event's `text`.
-- **Cancel drain**: cancel → interrupt → forward wind-down ≤5 s → fail every
-  still-open tool with error "Cancelled" (abandonTools). `session/close`
-  interrupts even an idle session. Permission/form replies are
-  uninterruptible server-side.
-- **Config-option pushes**: `config_option_update` / `available_commands_update`
-  on catalog reload (`model.updated` / `agent.updated` / `command.updated`,
-  scoped by directory) and on selection changes from other clients
-  (`session.model.selected` / `session.agent.selected`). Set failures reload
-  the catalog once and retry; selection is updated before `switchModel` so the
-  echo diffs to no change.
-- **#52636 still present at v2.0.22**: result `content.diff` is built only
-  from `input.oldString/newString` (edit tool); write/apply_patch produce no
-  diff block; `metadata.filediff` passes through untouched inside
-  `rawOutput.metadata`. Our metadata.filediff-based diff remains the fix and
-  loses no information for official clients.
+  On a live server (capture recorded on a 2.0.x server), a manual compaction emitted `session.compaction.started`
+  with `inputID`, `session.compaction.delta` with `text` fragments, and
+  `session.compaction.ended` with the full `text` and no `inputID`. The
+  completed message record used the original `inputID` as its `id`, and its
+  `summary` matched the ended event's `text`.
+- Cancel drain: cancel → interrupt → forward wind-down ≤5 s → fail every
+  still-open tool with error "Cancelled" (abandonTools). Permission/form
+  replies are uninterruptible server-side.
+- Config-option pushes: `config_option_update` /
+  `available_commands_update` on catalog reload (`model.updated` /
+  `agent.updated` / `command.updated`, scoped by directory) and on selection
+  changes from other clients (`session.model.selected` /
+  `session.agent.selected`). Set failures reload the catalog once and retry;
+  selection is updated before `switchModel` so the echo diffs to no change.
 - Replay: `message.list` asc `limit:200` cursor-paginated; per-message
   translation failures are logged and skipped; any attach error detaches
   cleanly. Output ordering: post-response updates are buffered until the
   session/load|new|resume response has been written.
+- `_session/steering` submits with `resume: false` while OpenCode is active.
+  A matching `session.inbox.delivered` confirms `injected`. If execution ends
+  first, the bridge withdraws that inbox item and waits for its
+  `session.inbox.cancelled` event before allowing a fallback. With
+  `idleBehavior: "promptRequired"` the client owns the fallback; otherwise,
+  the bridge starts and runs the next turn. Completion is reported as a
+  `session_info_update` with `_meta["opencode/steering"]` containing `result`
+  or `error`.
 - initialize declares: `protocolVersion: 1`, loadSession, mcp http not sse,
-  prompt embeddedContext+image, sessionCapabilities close/delete/fork/list/
-  resume/additionalDirectories, `_meta` child-session-updates; authMethods
+  prompt embeddedContext+image, sessionCapabilities
+  close/delete/fork/list/resume/additionalDirectories, `_meta`
+  child-session-updates, `_meta.steering.supported`; authMethods
   `opencode-login` (terminal-auth `_meta` only for declaring clients). No
-  fs.writeTextFile capability.
-
-**Bridge backlog (Wave 4+, priority-ordered)**: 1. prompt `id` + inbox
-admission gate; 2. step.failed/execution.failed terminal + auth-error
-mapping (Wave 3); 3. child sessions + child permission asks; 4. usage
-size/cost from catalog + PromptResponse usage (done in v0.8.4);
-5. form elicitation (capability-gated, done in v0.8.5);
-6. compaction/retry markers; 7. config-option pushes;
-8. cancel drain + abandonTools; 9. error-taxonomy parity; 10. output-ordering
-buffer after session/load response; 11. prompt enrichment (audience
-annotations, images, files, slash-commands).
+  fs.writeTextFile capability. `session/close` interrupts the turn and
+  detaches; a session closed without ever being prompted is also deleted
+  server-side (`discard_unprompted`).
 
 ## Persisted message records (`GET …/message`)
 
 Heterogeneous array, discriminated by `type`, **newest first**:
 
 - `{"type":"user", "id":"msg_…", "text":…, "time":{…}}`
-- `{"type":"assistant", "id":"msg_…", "agent":"orchestrator", "model":ModelRef,
+- `{"type":"assistant", "id":"msg_…", "agent":"build", "model":ModelRef,
    "content":[Part…], "time":{created,streamed,completed}, "snapshot":{start,end,files},
    "finish":"tool-calls"|"stop"|…, "rawFinish", "cost", "tokens":Usage}`
 - `{"type": "<execution outcome>", "id", "outcome", "time"}` — outcome records
 - `{"type": "<model switch>", "id", "model", "previous"?, "time"}`
 
-**Decode tolerance (Release 0.8.8)**: the bridge decodes records ONE BY ONE —
+**Decode tolerance**: the bridge decodes records ONE BY ONE —
 a record it cannot map (dialect drift) is skipped with a warning carrying its
 `id`/`type` and the serde error, and the rest of the history still replays.
 Before this a single unmappable record aborted the whole response, so
@@ -392,13 +384,15 @@ Before this a single unmappable record aborted the whole response, so
 - `title` is a display title for the tool call (use for ACP tool_call title).
 - apply_patch: **no `filediff`**; emits `metadata.diff` (combined `Index:`-format
   string) + `metadata.files[]`, one entry per file. TWO entry dialects exist and
-  the bridge accepts both (Release 0.8.8):
+  the bridge accepts both:
   - **aft hoist**: `{filePath (absolute), relativePath, type, patch,
     additions, deletions}` — live-verified against an aft-active server.
-  - **core `FileDiff.Info`** (`packages/schema/src/file-diff.ts`, identical
-    2.0.21 → 2.0.27): `{file, patch, additions, deletions, status}` with
-    `status` ∈ added/deleted/modified — what core `edit`/`write`/`patch`
-    publish as `metadata: { files: [fileDiff(...)] }`. Core's `file` is
+  - **core `FileDiff.Info`** (`packages/schema/src/file-diff.ts`; in the
+    2.5.1 spec: `{file, patch, additions, deletions, status, more?}` with
+    `status` ∈ added/deleted/modified) — what core `edit`/`patch`
+    publish as `metadata: { files: [fileDiff(...)] }` (checked against
+    core 2.5.1 `edit.ts` / `patch.ts`; core `write` publishes no result
+    metadata). Core's `file` is
     **location-relative**, so the bridge resolves it against the session
     directory (official parity: `absolutePath(file.file, cwd)`).
   The bridge's diff priority chain is **`files[]` (structured) → combined
@@ -418,7 +412,7 @@ Before this a single unmappable record aborted the whole response, so
    session.execution.failed returns the ACP error immediately.
 4. `POST …/interrupt` maps to ACP `session/cancel` → stop reason cancelled.
 
-### ACP prompt block → prompt body mapping (Release 0.3.1, official-adapter semantics)
+### ACP prompt block → prompt body mapping (official-adapter semantics)
 
 The prompt body is `{text, files, agents, skills, metadata}`; `files[]` entries
 are `{type: "file", url, filename, name, mime}` — `name` is the openapi
@@ -443,7 +437,7 @@ rejected):
 | `Image` uri-only (`data:`/`http(s)://`) | files entry `url: uri`, filename = basename(uri) or "image" |
 | `Image` with any other uri scheme | dropped |
 | `ResourceLink` (mention when the client did not get `embeddedContext`) | files entry `url: link.uri` **verbatim** (the opencode server resolves `file://` locally), `filename: link.name or basename(uri) or "file"`, `mime: link.mime_type or "text/plain"` |
-| `Resource` text + `file://` uri (Zed @-mentions since v0.8.7) | appended to `text` as `[<pathname>[:<line>]] <text>`; the line comes from the START of the fragment (`?column=5#L10:20` → `10`, official `/^#L(\d+)/` parity) |
+| `Resource` text + `file://` uri (Zed @-mentions) | appended to `text` as `[<pathname>[:<line>]] <text>`; the line comes from the START of the fragment (`?column=5#L10:20` → `10`, official `/^#L(\d+)/` parity) |
 | `Resource` text + `data:` uri | files entry (`url: uri`, mime `text/plain` default) |
 | `Resource` blob + `file://`/`data:` uri | files entry (mime `application/octet-stream` default) |
 | `Resource` other uri schemes | dropped |
@@ -454,18 +448,19 @@ scheme removed); `data:` uris have no basename → the fallback name. The
 attachment echo in inbox payloads / persisted records is `{data(base64),
 mime, source:{type,uri|inline}, name?}` — `name` is optional on the wire
 (openapi `Prompt.FileAttachment`: required are only `data`/`mime`/`source`):
-the 2.4.6 server omits it for inline `data:` entries, and a server that
+a server may omit it for inline `data:` entries, and a server that
 derives the name from a `file://` path echoes it. The bridge DTO therefore
 treats `name` as optional and falls back to the uri basename when
 projecting chip labels.
 
-Since v0.8.7 `initialize` advertises `promptCapabilities {embeddedContext,
-image}` (official-adapter parity). Zed then sends a mention as a `Resource`
+`initialize` advertises `promptCapabilities {embeddedContext, image}`
+(official-adapter parity). Zed then sends a mention as a `Resource`
 carrying the selected lines (or the whole file) and sends pasted images at all;
-before that every mention degraded to a content-less `ResourceLink`, so the
-line/range Zed encodes in the URI fragment never reached the model.
+without the capability every mention degrades to a content-less
+`ResourceLink`, so the line/range Zed encodes in the URI fragment never
+reaches the model.
 
-## aft dialect (tool-call hoist, v0.58.0, wire-verified)
+## aft dialect (tool-call hoist, wire-verified)
 
 The cortexkit/aft plugin replaces the registered tool implementations
 (read/edit/write/apply_patch/bash/grep/glob) with its own — the SSE event
@@ -478,15 +473,15 @@ Verified against a live aft-enabled server (fixtures:
 live capture. Every capture so far ran with the aft plugin active
 (`sse-tool-turn.sse` carries `rpc.aft.statusInvalidated` /
 `rpc.aft.indexProgress` frames — proof the plugin was live); the core-side
-facts are source-level only (core 2.0.22 `write.ts` / `edit.ts` / `patch.ts` /
+facts are source-level only (core 2.5.1 `write.ts` / `edit.ts` / `patch.ts` /
 `read.ts`, `packages/schema/src/file-diff.ts`). See `tests/fixtures/README.md`.
 
-| shape | aft | core (2.0.22, source-verified) | bridge handling |
+| shape | aft | core (2.5.1, source-verified) | bridge handling |
 |---|---|---|---|
-| `tool.success.metadata.filediff` `{file, patch, additions, deletions}` | present for edit/write (`tools/hoisted.ts:623-640`) | **absent** — `filediff`/`diff` are NOT core products (aft dialect, or the v1 line); core `write` publishes NO result metadata at all (`write.ts:94` — its `fileDiff` exists only in the permission-preview metadata, `write.ts:77-82`) | primary diff source (unchanged) |
-| `tool.success.metadata.files[]` `FileDiff.Info{file, patch, additions, deletions, status}` | `apply_patch` only — `{filePath, relativePath, type, patch, additions, deletions, movePath?}` | **core `edit`/`patch` results** (`edit.ts:208-218`, `patch.ts:282-286`); `file` is a resource — project-relative, absolute for external paths | level ② structured source; the core `files[]` dialect is accepted (Release 0.8.8); relative `file` resolves against the session cwd |
+| `tool.success.metadata.filediff` `{file, patch, additions, deletions}` | present for edit/write (`tools/hoisted.ts:623-640`) | **absent** — `filediff`/`diff` are NOT core products (aft dialect, or the v1 line); core `write` publishes NO result metadata at all | primary diff source (unchanged) |
+| `tool.success.metadata.files[]` `FileDiff.Info{file, patch, additions, deletions, status}` | `apply_patch` only — `{filePath, relativePath, type, patch, additions, deletions, movePath?}` | **core `edit`/`patch` results** (`edit.ts`, `patch.ts` in 2.5.1 publish `metadata: { files: […] }`); `file` is a resource — project-relative, absolute for external paths | level ② structured source; the core `files[]` dialect is accepted; relative `file` resolves against the session cwd |
 | `tool.success.metadata.diff` (Index:-style string) | present for apply_patch (no `filediff`) | **absent** (aft-only) | level ③ fallback |
-| `tool.success.content[]` file part `{"type":"file","uri":"data:…;base64,…","mime":"image/png"}` | image reads (hoisted read) | **core `read` emits it for images AND PDFs** (`read.ts:175-185`; mime `image/*` or `application/pdf`) | mapped to ACP `ImageContent` (`data` = payload after the data-URI prefix, `mime_type` = `mime`, `uri` preserved). Only `image/*` mimes are mapped — the only verified scenario; non-image / non-data-URI file parts are skipped (logged since Release 0.8.9), never guessed |
+| `tool.success.content[]` file part `{"type":"file","uri":"data:…;base64,…","mime":"image/png"}` | image reads (hoisted read) | **core `read` emits it for images AND PDFs** (`read.ts` in 2.5.1; mime `image/*` or `application/pdf`) | mapped to ACP `ImageContent` (`data` = payload after the data-URI prefix, `mime_type` = `mime`, `uri` preserved). Only `image/*` mimes are mapped — the only verified scenario; non-image / non-data-URI file parts are skipped (logged), never guessed |
 | `tool.called.input` | model's raw args (canonicalization happens on a copy) | same | unchanged |
 
 The `mime` (not `mimeType`) field and the aft metadata fingerprint (`preview`,
@@ -496,9 +491,12 @@ The `mime` (not `mimeType`) field and the aft metadata fingerprint (`preview`,
 text+diff behavior); the diff extraction chain is NOT gated — `filediff`/`diff`
 are dialect-neutral and keep working under both.
 
-## Version drift: dev clone vs 2.0.21
+## Version drift: v1 (legacy) vs v2.5.1
 
-| dev clone (post-2.0.21) | 2.0.21 (target) |
+The bridge targets the v2 dialect only. The v1 line differs in mount point
+and event taxonomy:
+
+| v1 (legacy) | v2.5.1 (target) |
 |---|---|
 | root paths `/session/…` | `/api/session/…` |
 | `GET /global/event` | `GET /api/event` |
@@ -507,39 +505,40 @@ are dialect-neutral and keep working under both.
 | `POST /mcp` | `PUT /api/experimental/mcp/{server}` |
 | `POST …/message` (sync prompt) | `POST …/prompt` (async inbox) |
 | events `message.part.updated/delta` | `session.text.*` / `session.tool.*` / `session.reasoning.*` |
-| `metadata.files[]` (FileDiff.Info array — core `edit`/`patch` results) | `metadata.filediff`/`diff` (aft dialect, or the v1 line) |
-| `GET /doc` OpenAPI | `GET /openapi.json` |
+| `metadata.filediff`/`diff` (aft dialect, or the v1 line) | `metadata.files[]` (FileDiff.Info array — core `edit`/`patch` results) |
+| `GET /doc` / `GET /openapi.json` at root in older builds | OpenAPI at `GET /openapi.json`; `GET /doc` serves the web UI |
 
 ## Scratch server recipe (for tests)
 
-Currently running (started 2026-10-02, keep or restart freely — do NOT touch the
-production servers 44041 / `serve --service`):
+Start a throwaway server on any free port (the integration tests in
+`tests/bridge_integration.rs` expect `127.0.0.1:47779` with password
+`test123` and a model with working credentials configured):
 
-```bash
+```sh
+mkdir -p /tmp/opencode/acp-fixture-project   # any empty temp dir
 cd /tmp/opencode/acp-fixture-project
-(setsid env OPENCODE_PASSWORD=test123 nohup ~/.opencode/bin/opencode serve \
-   --hostname 127.0.0.1 --port 47779 > /tmp/opencode/serve-2021.log 2>&1 < /dev/null &)
+OPENCODE_PASSWORD=test123 opencode serve --hostname 127.0.0.1 --port 47779
 # auth: opencode:test123 — curl -u opencode:test123 http://127.0.0.1:47779/api/…
 ```
 
-Models with working credentials on the scratch: `astra/GLM-5.3-astra` (verified
-working). `cctq/*` gave `provider.no-route`. CodeBuddy lacks its token in scratch env.
+Do not touch production servers. Integration tests must be opt-in via env
+(`BRIDGE_IT=1`) so plain `cargo test` stays hermetic (fixtures only).
 
-Integration tests must be opt-in via env (`BRIDGE_IT=1`) so plain `cargo test` stays
-hermetic (fixtures only).
-
-## Modes (agent ↔ ACP mode mapping, wire-verified 2.0.21)
+## Modes (agent ↔ ACP mode mapping)
 
 1. **Agent catalog**: `GET /api/agent?location[directory]=<cwd>` — the
-   `location[directory]` deepObject query is MANDATORY; omitted, the endpoint
-   returns an empty list (Lane A `agents()` once hit this).
+   `location[directory]` deepObject query scopes the catalog to the session
+   directory. Omitted, the endpoint defaults to the SERVER PROCESS's
+   location (verified on 2.5.1: unfiltered returned the server-cwd agents,
+   while filtering to an unrelated empty directory returned `[]`), so the
+   filter is mandatory whenever the server's cwd differs from the session's.
    `{location, data: Agent.Info[]}`, fields `id, name, mode, hidden,
    description, color, model, request, system, steps, permissions`;
    `mode ∈ {subagent, primary, all}`.
 2. **Mode filtering**: an agent is a mode iff `mode ∈ {primary, all}` AND
-   `hidden == false`. On the scratch fixture (18 agents) that leaves
-   `orchestrator` + `build` (explorer/fixer are subagents; compaction/title/
-   dreamer-* are hidden internals).
+   `hidden == false`. Stock 2.5.1 agents — `build` (primary), `general` /
+   `explore` (subagent), `plan` (primary), and hidden internals
+   (`compaction` / `title` / `summary`) — leave `build` + `plan` as modes.
 3. **Switch**: `POST /api/session/{id}/agent` body `{"agent": "<id>"}` → 204
    no body (the ACP `session/set_mode` wire).
 4. **Switch event**: SSE `session.agent.selected` `{sessionID, agent}` — sent
@@ -547,15 +546,14 @@ hermetic (fixtures only).
    `current_mode_update` only on an actual tracked-value change: a remote
    switch updates, the own-switch echo diffs to zero and stays suppressed.
 5. **Default agent**: DERIVED, never hardcoded — the first visible
-   `primary` agent in wire order (stock 2.0.21 = `orchestrator`, cross-checked
-   against fixture step.started: parent sessions all run orchestrator), falling
+   `primary` agent in wire order (stock 2.5.1 = `build`), falling
    back to the first mode-eligible agent (`mode ∈ {primary, all}` &&
    `!hidden`) when the catalog has no primary. A catalog that yields no modes
    at all omits the `modes` payload from newSession/load/resume (an empty or
    failed agents fetch degrades the same way) so Zed renders no picker instead
    of an unmatched "Unknown" current mode.
 6. **Message records carry the agent**: assistant messages
-   `{"type":"assistant", ..., "agent":"orchestrator", "model":{...}}` —
+   `{"type":"assistant", ..., "agent":"build", "model":{...}}` —
    the load/resume `currentModeId` source (the LAST assistant message's
    agent; no assistant message → the derived default).
 7. **Schema**: `SessionModeState.current_mode_id` is REQUIRED (not Option);
@@ -565,7 +563,7 @@ Self-heal: a `step.started.agent` differing from the tracked value (e.g. the
 server config changed the default agent) updates the tracked mode and emits
 `current_mode_update` once.
 
-## Config options (model + agent + reasoning-effort pickers, Release 0.3.0, wire-verified)
+## Config options (model + agent + reasoning-effort pickers)
 
 Zed renders the model picker ONLY via ACP `configOptions`, and config options
 are UI-mutually-exclusive with the modes dropdown, so the bridge exposes BOTH
@@ -598,8 +596,9 @@ pickers as session config options (`session/set_config_option`):
    listed.
 5. **Reasoning-effort option**: id `"reasoning_effort"`, name
    `"Reasoning effort"`, category `thought_level`, ungrouped select built
-   STRICTLY from the CURRENT model's `variants[]` (`low` / `medium` / `high` /
-   `max` / `none` / `thinking` / …; catalog order is kept). A model with no
+   STRICTLY from the CURRENT model's `variants[]` — objects
+   `{id, settings}` in the 2.5.1 catalog (`low` / `medium` / `high` /
+   `xhigh` / `max` / …; catalog order is kept, the bridge reads `id`). A model with no
    variants and no selected variant omits the option. The synthetic
    `"__default__"` / `Default` entry clears the variant (provider default), so
    it is always listed first. The wire spells the provider default as the
@@ -647,10 +646,10 @@ pickers as session config options (`session/set_config_option`):
    NEVER emitted with an empty/blank current value that is not a listed
    option value.
 
-## Session lifecycle close + fork (Release 0.4.0, wire-verified 2.0.21)
+## Session lifecycle close + fork
 
 1. **`session/close` is bridge-local — opencode has NO close concept.** The
-   2.0.21 OpenAPI (`/openapi.json`, probed 2026-10-03) contains no close-like
+   2.5.1 OpenAPI (`/openapi.json`) contains no close-like
    endpoint; sessions live in the server store until deleted. The ACP
    contract (cancel ongoing work as if `session/cancel` was called, then free
    resources) therefore maps to: flag the in-flight turn loop + best-effort
@@ -681,17 +680,17 @@ pickers as session config options (`session/set_config_option`):
    Advertised via `sessionCapabilities.fork` (unstable, enabled by the
    `unstable_session_fork` umbrella feature the bridge pins).
 
-## Background listener: live sync of remote turns (Release 0.5.0)
+## Background listener: live sync of remote turns
 
 The per-turn SSE subscription (`event_stream(sessionID)`, opened inside the
 turn loop before each prompt POST) only covers turns the bridge itself
 started. Turns started in OTHER frontends on the same opencode server (the
 TUI, the web UI, a second ACP client) were invisible to the connected ACP
-client until a `session/load` replay. Release 0.5.0 adds a persistent
+client until a `session/load` replay. The bridge therefore keeps a persistent
 background listener: **one long-lived server-wide SSE subscription per ACP
 connection** (`event_stream_global` — the wire is `GET /api/event`, the same
-server broadcast the per-turn streams consume; the 2026-10-02 dual-subscriber
-probe confirmed the server fans every event out to all subscribers).
+server broadcast the per-turn streams consume; a dual-subscriber probe
+confirmed the server fans every event out to all subscribers).
 
 ### Lifecycle
 
@@ -766,23 +765,24 @@ still get synthesized declarations (introduce-on-first-sight).
 - Fixtures are read-only evidence; if a live probe contradicts a fixture, trust the
   live probe and update both.
 
-## Native subagent sessions (Release 0.6.0)
+## Native subagent sessions
 
 Zed's native subagent mechanism replaces the namespaced child-tool projection
 (the `#48232` fallback) with Zed's own subagent cards: the bridge attaches
 `_meta.subagent_session_info` to the PARENT's task tool call, Zed renders the
 card in subagent mode and routes child-session `session/update` notifications
-into the embedded transcript. Contract verified against Zed main 2026-08-16
-and against the live 2.0.21 wire.
+into the embedded transcript. Contract verified against Zed main and the
+live wire (captures below were recorded on a 2.0.21 server; the event types
+they rely on are unchanged in the 2.5.1 spec).
 
-### Empirical capture (live 2.0.21 server, 2026-10-03)
+### Empirical capture (live server)
 
 Full capture: `tests/fixtures/subagent-native.sse.jsonl` (fresh spawn +
 continuation). Wire facts the pairing relies on:
 
-- **The spawner tool is named `subagent`** on the bridge's production server
-  (`task` in stock 2.0.21 docs, `subagent` aliased) — matched by BOTH names
-  (`updates::is_spawner_name`).
+- **The spawner tool is named `subagent`** in stock 2.5.1
+  (`packages/core/src/tool/plugin/subagent.ts`); the aft plugin registers it
+  as `task` — matched by BOTH names (`updates::is_spawner_name`).
 - **Event order on a fresh spawn**: parent `tool.input.started` → `input.ended`
   → `called` (input `{agent, description, prompt}` — NO session id) →
   `session.created {parentID, title, agent}` (~17 ms later) → `tool.progress`
@@ -800,7 +800,7 @@ continuation). Wire facts the pairing relies on:
   event is published before the server validates the continuation (a
   rejected continuation must leave no pairing behind).
 - **The spawner card's title is the dispatch `description`** (Zed's own
-  `spawn_agent` cards label with it; Release 0.7.1). The declaration is
+  `spawn_agent` cards label with it). The declaration is
   DEFERRED from `input.started` to `input.ended` — the description only
   exists in the input — so the card's first sight carries it (no "subagent"
   flash, no retitle update). Fallback chain: the trimmed `description`
@@ -870,7 +870,7 @@ sending the idle `subagent_update` (end_turn / error / cancelled) followed
 by a settled `tool_call_update` (Completed/Failed + the closed
 `message_end_index = entry_count.saturating_sub(1)`, Zed's inclusive
 last-entry convention). Issue #18: the spawner's own tool terminal
-must NOT settle the card — on opencode 2.4.5 the spawner completes at
+must NOT settle the card — the spawner completes at
 DISPATCH while the child keeps working as a background job, so a premature
 settle painted the card green (completed) the moment it spawned; the
 dispatch-time terminal is instead held at `in_progress` until the child's
@@ -881,23 +881,23 @@ linked. Tool boundaries (`input.started` name, `called` name+first-string-arg)
 aggregate as title-prefixed content lines on the parent card, kept to the
 trailing 6, throttled at call boundaries only.
 
-### Background listener routing (the v0.5.0 gap fix)
+### Background listener routing
 
 `session.created {parentID, title}` is learned globally; a child's events
 resolve to its parent and gate on the PARENT's in-turn flag: a local parent
 turn → drop (the turn loop owns the child); otherwise → project to the
 child's own id (live child streaming after Zed loaded the child; background
-subagents outliving the parent turn stay visible — the exact v0.5.0 gap) +
+subagents outliving the parent turn stay visible) +
 drive the parent's task card while the spawner call is still declared. Remote
 (TUI) turns announce/pair/close exactly like local ones, including the
 capability-gated `subagent_update` announcement and the idle state on the
 spawner's terminal.
 
-### User-message attachments (`@`-files, Release 0.7.2)
+### User-message attachments (`@`-files)
 
 The server's user message records (`GET …/message`) and the remote
 `session.inbox.enqueued` payloads carry a `files[]` array — the `@`-mention
-chip entries (live-verified 2026-10-03: a `POST /api/session/{id}/prompt`
+chip entries (live-verified: a `POST /api/session/{id}/prompt`
 with a `files` body echoes them into the inbox event, same shape as the
 persisted records): `{data(base64), mime, source:{type,uri}, name}`. The
 bridge decodes ONLY the link fields (`name`, `source.uri`, `mime`) — `data`
@@ -934,15 +934,15 @@ last-entry convention) and the replay. A child-history fetch failure leaves
 the announced child empty rather than failing the load. Loading a CHILD id
 uses the existing generic load path.
 
-## Turn-scoped staging (--zed-git-add, Release 0.8.0)
+## Turn-scoped staging (--zed-git-add)
 
 The bridge-native port of the `opencode-git-add` plugin's v2 staging lane —
 gated behind the `--zed-git-add` CLI flag (default OFF; with the flag off NO
 tracking happens and NO git subprocess is ever spawned — every staging entry
 point returns before touching state).
 
-Release 0.8.0 replaced the data source: instead of collecting paths from
-tool-call results, the bridge consumes the server's NATIVE snapshot diff —
+The data source is the server's NATIVE snapshot diff (not tool-call
+results) —
 each finished `session.step.ended`'s `files` lane — so `write` / `edit` /
 `apply_patch` AND `bash` (any on-disk change within the session dir) are
 covered by construction, with zero tool-name bookkeeping.
@@ -967,7 +967,7 @@ covered by construction, with zero tool-name bookkeeping.
   `session/prompt` handler BEFORE the POST, and the background listener's
   first `session.inbox.delivered` of a remote execution when it belongs to an
   external user prompt.
-- **User-initiated guard (Release 0.8.0):** a prompt that is NOT user-
+- **User-initiated guard:** a prompt that is NOT user-
   initiated never stages. A CHILD session's own prompt never stages — its
   steps already accumulated under the ROOT's set — detected via EITHER the
   registry entry's `parent_id` (`session/load` of a child card captures
@@ -1011,34 +1011,19 @@ covered by construction, with zero tool-name bookkeeping.
   `SessionEntry` carries `git_add: Mutex<GitAddState>` (raw-string pending
   set) plus `parent_id`.
 
-### Verification (as shipped)
+Coverage: `git_add.rs` unit tests (top-relative resolution, `..` escape
+rejection, dedup, exact-path staging, pre-check retains, retry under
+`.git/index.lock`) and agent-level tests (previous-turn staging, interrupted
+step, child-under-parent, registered child never stages, flag OFF never
+stages, failure retains, remote prompt).
 
-- 6 `git_add.rs` unit tests (real temp git repos): top-relative resolution
-  (including from a session whose cwd is a worktree SUBDIR), `..` escape
-  rejection in both forms, raw-string dedup, exact-path staging (manual
-  edits untouched), pre-check retains (non-repo, missing path, outside-the-
-  session-dir path), retry-then-recover under `.git/index.lock`.
-- 8 agent-level tests (MockBackend + real git repos): previous-turn staging
-  at the next prompt with multi-step merge+dedup, interrupted step (no
-  files) stages nothing, child-step-under-parent, REGISTERED child +
-  continuation dispatch never stages (the parent_id guard; without it the
-  child's own diff would be staged), flag OFF never stages (identical
-  traffic, nothing staged), failure retains then recovers, remote prompt
-  stages the previous remote turn.
-- Live server check: see the scratch-server recipe — a session whose cwd is
-  a temp git project, prompted (including a BASH write) to edit a file,
-  stages the file at the SECOND prompt (visible in `git diff --cached`
-  from the temp project, and in the bridge's `zed-git-add: staged` info
-  log with RUST_LOG=info).
+## Synthetic inbox messages (--show-synthetic)
 
-
-## Synthetic inbox messages (--show-synthetic, Release 0.8.1)
-
-### The four inbox kinds (live-verified 2026-10-03 on 2.0.21)
+### The four inbox kinds
 
 opencode's inbox admits four item kinds, discriminated by `item.type` on the
-`session.inbox.enqueued` frame (the bridge decoded it as `kind` since Release
-0.5.0 — this release makes the contract explicit):
+`session.inbox.enqueued` frame (the four payload schemas are enumerated in
+the 2.5.1 spec):
 
 - `user` — a real prompt: `payload {text, files?}` (the `POST
   /api/session/{id}/prompt` / frontend prompt).
@@ -1061,9 +1046,7 @@ synthetic payload is `{text}` only, identical to a bare user prompt) — the
   `user_message_chunk` — the payload `text` (the notification body) on the
   item's inbox id — in the LIVE background listener AND on REPLAY
   (`kind: "synthetic"` message records; same flag, same semantics). OFF:
-  synthetic items are never rendered anywhere. Photos of the wire captured
-  during development: `tests/fixtures/openapi-2021.json` (endpoint schema)
-  plus the live probe recorded in this section.
+  synthetic items are never rendered anywhere.
 - **Staging guard (UNCONDITIONAL — deliberately NOT gated behind the flag):**
   synthetic / compaction / move items NEVER trigger `stage_pending`. Staging
   is user-initiated-only by definition; a synthetic completion notification
@@ -1079,21 +1062,9 @@ synthetic payload is `{text}` only, identical to a bare user prompt) — the
 free string); the replay mapping adds an explicit `"synthetic"` arm — flag on
 → user-chunk projection (text + any usable `files[]` links, same shape as
 user records via the shared `user_message_chunks` helper), flag off → skip
-(the pre-0.8.1 behavior, now explicit).
+.
 
-### Verification (as shipped)
-
-- 3 new tests (186 suite green): replay synthetic off/on projection;
-  agent-level — synthetic item with `--zed-git-add` on: flag off → nothing
-  rendered, nothing staged (proven by the delete-then-retain sequence: the
-  pending file deleted after the synthetic item survives to the next real
-  user prompt, whose pre-check failure retains the whole set — a staging
-  misfire would have left it in the index); flag on → synthetic renders as a
-  user chunk and compaction/move still render nothing, and the following
-  real user prompt stages normally.
-- `--show-synthetic` composes with `--zed-git-add` (args parse test).
-
-## Shell terminal cards (--shell-terminal, Release 0.8.5)
+## Shell terminal cards (--shell-terminal)
 
 bash/shell tool calls CAN mount a display-only terminal card: the first
 declaration carries `_meta.terminal_info` (snake_case, `{terminal_id, cwd}`)
@@ -1102,11 +1073,11 @@ running/failed title is the command (`input.command ?? input.cmd`), and a
 ~1s output poller (`GET /api/shell/{id}/output`, cursor-incremental) streams
 `_meta.terminal_output` ToolCallUpdates until the call ends — the completed
 update then carries `_meta.terminal_exit` from `metadata.exit`. Behind
-`--shell-terminal` (Release 0.8.6): OFF by default — the card takes vertical
+`--shell-terminal`: OFF by default — the card takes vertical
 space, so no terminal_info/terminal content is emitted and no poller starts
 without the flag.
 
-## ACP plan updates from `todowrite` (source-verified against upstream v2.4.5/v2.5.1)
+## ACP plan updates from `todowrite` (source-verified against upstream v2.5.1)
 
 The built-in `todowrite` tool was removed in early 2.x and restored in
 2.1.0 (anomalyco/opencode#56947) behind `"experimental": { "todo": true }`
@@ -1132,9 +1103,8 @@ everything else defaults to `medium`. An empty list emits empty entries
 `initialize` receive an identified `plan_update` (items, id
 `opencode-todo`); all others receive the plain `plan` checklist.
 
-Known limitation is upstream, not in the mapping: the prompt guidance
-that told models to use `todowrite` proactively was not restored with
-the tool (anomalyco/opencode#59259), so models may rarely call it even
-with the flag on. The bridge only projects calls that actually happen;
+When the flag is on, the tool registration carries the proactive-use
+guidance (`packages/core/src/tool/todowrite.txt`, passed as the tool
+description in 2.5.1). The bridge only projects calls that actually happen;
 with the flag off (or pre-2.1 servers without a todo plugin) the server
 never calls the tool and no plan update is emitted.

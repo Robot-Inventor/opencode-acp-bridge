@@ -144,7 +144,7 @@ fn remove_artifacts(dir: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
+#[ignore = "requires BRIDGE_IT=1 and the scratch server on 127.0.0.1:47779 (see docs/opencode-api.md)"]
 async fn lane_c_duplex_e2e() {
     if !it_enabled() {
         return;
@@ -272,7 +272,7 @@ async fn lane_c_duplex_e2e() {
 }
 
 #[tokio::test]
-#[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
+#[ignore = "requires BRIDGE_IT=1 and the scratch server on 127.0.0.1:47779 (see docs/opencode-api.md)"]
 async fn wave6a_session_management_e2e() {
     if !it_enabled() {
         return;
@@ -421,7 +421,7 @@ async fn wave6a_session_management_e2e() {
 }
 
 #[tokio::test]
-#[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
+#[ignore = "requires BRIDGE_IT=1 and the scratch server on 127.0.0.1:47779 (see docs/opencode-api.md)"]
 async fn wave6b_modes_e2e() {
     if !it_enabled() {
         return;
@@ -532,7 +532,7 @@ async fn wave6b_modes_e2e() {
 }
 
 #[tokio::test]
-#[ignore = "requires BRIDGE_IT=1 and the scratch 2.0.21 server on 127.0.0.1:47779"]
+#[ignore = "requires BRIDGE_IT=1 and the scratch server on 127.0.0.1:47779 (see docs/opencode-api.md)"]
 async fn binary_stdio_smoke() {
     if !it_enabled() {
         return;
@@ -923,10 +923,6 @@ const PIXEL_PNG: [u8; 70] = [
     133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
 
-/// Live aft-server coordinates come from the environment (never hardcode a
-/// personal path or a live password in the repo):
-/// `AFT_SERVER_URL`, `AFT_SERVER_PASSWORD`, `AFT_SERVER_DIR` (an aft-active
-/// project directory on that server).
 fn aft_server_env() -> Option<(String, String, String)> {
     let url = std::env::var("AFT_SERVER_URL").ok()?;
     let password = std::env::var("AFT_SERVER_PASSWORD").ok()?;
@@ -1038,8 +1034,6 @@ async fn wave5_aft_image_passthrough_e2e() {
     let (updates, outcome) = run_image_read_turn(Arc::clone(&svc), client.clone(), &dir).await;
     match &outcome {
         TurnOutcome::Ended(reason) => assert_eq!(*reason, StopReason::EndTurn),
-        // This relay rejects image input, so the turn fails AFTER the image
-        // block was delivered — the only acceptable failure mode here.
         TurnOutcome::Failed(err) => assert!(
             err.contains("text input") || err.contains("image_url"),
             "unexpected turn failure: {err}"

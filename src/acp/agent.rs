@@ -1,5 +1,3 @@
-//! Spawn prompt turns so the dispatch loop remains available for cancellation.
-
 mod background;
 mod configuration;
 mod sessions;
@@ -141,7 +139,6 @@ pub type SessionList = (Vec<dto::SessionInfo>, Option<String>);
 pub trait OpenCodeBackend: Send + Sync + 'static {
     fn create_session(&self, cwd: &str) -> BackendFuture<'_, String>;
 
-    /// Returns the inbox id used to suppress echoes of the local prompt.
     fn prompt(
         &self,
         session_id: &str,
@@ -1142,7 +1139,6 @@ impl AgentService {
                 notify(cx, parent_sid, decl)?;
             }
         }
-        // Zed needs the child announcement before the task card to open the thread.
         let mut fields = acp::ToolCallUpdateFields::new();
         if self.subagent_supported.load(Ordering::SeqCst) {
             fields.content = Some(vec![updates::subagent_reference(child_id)]);
@@ -1326,7 +1322,6 @@ impl AgentService {
         Ok(true)
     }
 
-    /// Reply to the originating session using the request id, not the tool call id.
     async fn forward_permission(
         self: &Arc<Self>,
         asked: &dto::PermissionAsked,
@@ -1654,9 +1649,6 @@ impl AgentService {
         response
     }
 
-    /// Appends the `--toks` / `--cache-rate` footer chunk to the finished turn.
-    /// A failed message fetch silently omits it — the footer is display-only
-    /// garnish, never worth delaying or failing a turn.
     async fn emit_footer(
         &self,
         turn_backend: &Arc<dyn OpenCodeBackend>,
@@ -1725,7 +1717,6 @@ impl AgentService {
         let commands = self.backend.list_commands(&entry.cwd).await;
         let skills = self.backend.list_skills(&entry.cwd).await;
         let argument_commands = self.backend.argument_commands(&entry.cwd).await;
-        // A missing skills endpoint must not hide the commands.
         let Some((commands, skills)) = (match (commands, skills) {
             (Some(c), Some(s)) => Some((c, s)),
             (Some(c), None) => Some((c, Vec::new())),
@@ -1981,7 +1972,6 @@ fn detect_slash_command(text: &str) -> Option<(String, String)> {
     Some((name.to_string(), tokens.collect::<Vec<_>>().join(" ")))
 }
 
-/// Built-in compact takes precedence over commands, and commands over skills.
 fn build_available_commands(
     commands: &[serde_json::Value],
     skills: &[serde_json::Value],
@@ -3258,7 +3248,6 @@ mod tests {
     #[tokio::test]
     async fn cache_rate_flag_reports_n_a_without_cache_data() {
         let backend = MockBackend::new();
-        // No step carries a cache field: the footer still renders, as N/A.
         backend.set_messages(vec![
             toks_record("idle", "msg_idle", 30_000),
             toks_step("msg_a2", 24_000, Some(25_000), Some(28_000), 30, 10),
@@ -3665,7 +3654,6 @@ mod tests {
             assert_eq!(supported, Some(true), "initialize advertises sessionRead");
 
             let resp = cx
-                // No cwd: the recorded session location is the fallback.
                 .send_request(SessionReadRequest {
                     cwd: None,
                     ..session_read_request("ses_mock_1")
@@ -4280,8 +4268,6 @@ mod tests {
 
     #[tokio::test]
     async fn permission_replied_echo_is_ignored() {
-        // The server echoes our own replies as `permission.replied`; the turn
-        // must not treat it as anything (no requestPermission to the client).
         let backend = MockBackend::new();
         let (client_side, agent_task) = spawn_agent(backend.service());
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
@@ -7106,8 +7092,6 @@ mod tests {
                 .unwrap_err();
                 assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
             }
-            // A cursor issued for the parent forks the forked copy at the same
-            // boundary — in both the current and the legacy ID format.
             request(
                 &cx,
                 acp::ForkSessionRequest::new("ses_fork_1", fixture_cwd())

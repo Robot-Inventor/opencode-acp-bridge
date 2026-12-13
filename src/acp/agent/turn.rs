@@ -774,7 +774,6 @@ impl AgentService {
                 continue;
             }
 
-            // The server waits indefinitely until the form is answered or cancelled.
             if let dto::SessionEvent::FormCreated(created) = &event {
                 let schema = crate::acp::form::requested_schema(
                     &created.form,

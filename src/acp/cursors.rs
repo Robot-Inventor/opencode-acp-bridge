@@ -47,9 +47,6 @@ pub(super) fn has_turn_start(records: &[MessageRecord], message: &str) -> bool {
 }
 
 pub(super) fn cursor_target(cursor: &acp::CursorId) -> Option<(&str, &str)> {
-    // IDs are session-independent (`{side}/{message}`), so a cursor issued
-    // for a session also forks its copies. The legacy
-    // `{session}/{side}/{message}` shape is still accepted.
     let (prefix, message) = cursor.0.rsplit_once('/')?;
     let side = prefix.rsplit_once('/').map_or(prefix, |(_, side)| side);
     (!side.is_empty() && !message.is_empty()).then_some((side, message))

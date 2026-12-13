@@ -68,8 +68,6 @@ impl HttpBackend {
         }
     }
 
-    /// Best-effort catalog fetch: no connection yet or any failure → `None`
-    /// (never triggers a daemon start).
     fn best_effort<'a, T, Fut>(
         &'a self,
         op: impl FnOnce(OpencodeClient) -> Fut + Send + 'a,
@@ -85,7 +83,6 @@ impl HttpBackend {
     }
 }
 
-/// The enqueued inbox id, when the server reported a non-empty one.
 fn inbox_id(inbox: dto::InboxUserMessage) -> Option<String> {
     (!inbox.id.is_empty()).then_some(inbox.id)
 }
@@ -113,11 +110,7 @@ impl ScanBudget {
     }
 }
 
-/// Command name → whether its template expands `$ARGUMENTS` or positional
-/// placeholders. Entries arrive in ascending precedence, so a later source
-/// overrides an earlier definition of the same name. Directory entries are
-/// only scanned on the local filesystem when `scan_local_directories` holds;
-/// a remote server's paths must not be read as local ones.
+// Later entries override earlier ones; never scan a remote server's paths as local files.
 fn configured_argument_commands(
     entries: &[serde_json::Value],
     scan_local_directories: bool,
