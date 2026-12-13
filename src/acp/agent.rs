@@ -302,6 +302,7 @@ pub struct AgentService {
     form_elicitation_supported: AtomicBool,
     subagent_supported: AtomicBool,
     compaction_supported: AtomicBool,
+    plan_supported: AtomicBool,
     cursors_supported: AtomicBool,
     reads: Mutex<HashSet<acp::SessionId>>,
 }
@@ -688,6 +689,7 @@ impl AgentService {
             .with_no_aft(self.no_aft)
             .with_cwd(entry.cwd.clone())
             .with_shell_terminal(self.shell_terminal)
+            .with_plan(self.plan_supported.load(Ordering::SeqCst))
     }
 
     fn full_state(
@@ -783,6 +785,7 @@ impl AgentService {
             form_elicitation_supported: AtomicBool::new(false),
             subagent_supported: AtomicBool::new(false),
             compaction_supported: AtomicBool::new(false),
+            plan_supported: AtomicBool::new(false),
             reads: Mutex::new(HashSet::new()),
         }
     }
@@ -1054,6 +1057,9 @@ impl AgentService {
         self.compaction_supported
             .store(compaction_supported, Ordering::SeqCst);
         tracing::debug!(compaction_supported, "initialize: compaction capability");
+        let plan_supported = req.client_capabilities.plan.is_some();
+        self.plan_supported.store(plan_supported, Ordering::SeqCst);
+        tracing::debug!(plan_supported, "initialize: plan capability");
         let info = acp::Implementation::new(
             "opencode-acp-bridge",
             concat!("opencode ", env!("CARGO_PKG_VERSION")),
@@ -3470,6 +3476,84 @@ mod tests {
             c.message_id.as_ref().map(|m| &*m.0),
             Some("msg_0fac22cb7001wso3ZZF1AWkVXt")
         );
+    }
+
+    #[tokio::test]
+    async fn load_replays_completed_todowrite_as_plan_per_capability() {
+        for opted_in in [false, true] {
+            let backend = MockBackend::new();
+            let records: Vec<dto::MessageRecord> = serde_json::from_value(serde_json::json!([{
+                "id": "msg_todo",
+                "type": "assistant",
+                "content": [{
+                    "type": "tool",
+                    "id": "call_todo",
+                    "name": "todowrite",
+                    "state": {
+                        "status": "completed",
+                        "input": {"todos": [
+                            {"content": "Analyze codebase", "status": "in_progress"},
+                            {"content": "Fix bug", "status": "pending", "priority": "high"}
+                        ]}
+                    }
+                }]
+            }]))
+            .expect("todowrite record decodes");
+            backend.set_messages(records);
+
+            let collected = run_client(&backend, async move |_, _, cx| {
+                let mut initialize = InitializeRequest::new(ProtocolVersion::V1);
+                if opted_in {
+                    initialize = initialize.client_capabilities(
+                        acp::ClientCapabilities::new().plan(acp::PlanCapabilities::new()),
+                    );
+                }
+                request(&cx, initialize).await?;
+                request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+                Ok(())
+            })
+            .await;
+
+            let expected = vec![
+                acp::PlanEntry::new(
+                    "Analyze codebase",
+                    acp::PlanEntryPriority::Medium,
+                    acp::PlanEntryStatus::InProgress,
+                ),
+                acp::PlanEntry::new(
+                    "Fix bug",
+                    acp::PlanEntryPriority::High,
+                    acp::PlanEntryStatus::Pending,
+                ),
+            ];
+            let notifications = collected.lock().expect("collected lock");
+            let plans: Vec<&acp::SessionUpdate> = notifications
+                .iter()
+                .map(|n| &n.update)
+                .filter(|u| {
+                    matches!(
+                        u,
+                        acp::SessionUpdate::Plan(_) | acp::SessionUpdate::PlanUpdate(_)
+                    )
+                })
+                .collect();
+            assert_eq!(
+                plans.len(),
+                1,
+                "exactly one plan update on replay: {plans:?}"
+            );
+            match (opted_in, plans[0]) {
+                (false, acp::SessionUpdate::Plan(plan)) => assert_eq!(plan.entries, expected),
+                (true, acp::SessionUpdate::PlanUpdate(update)) => {
+                    let acp::PlanUpdateContent::Items(items) = &update.plan else {
+                        panic!("expected items plan");
+                    };
+                    assert_eq!(items.plan_id.0.as_ref(), "opencode-todo");
+                    assert_eq!(items.entries, expected);
+                }
+                (opted_in, other) => panic!("opted_in={opted_in} got {other:?}"),
+            }
+        }
     }
 
     fn session_read_request(session_id: &str) -> SessionReadRequest {

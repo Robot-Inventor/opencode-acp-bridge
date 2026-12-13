@@ -199,6 +199,17 @@ All of these are off by default:
   `edit`/`write`/`apply_patch` → edit, `read` → read, `grep`/`glob` →
   search, `webfetch` → fetch, `task`/`subagent` → think), so Zed picks the
   right icon and layout per tool.
+- **Plan checklists** — a *completed* `todowrite` call is projected as a
+  standard ACP `plan` update (or an identified `plan_update`, id
+  `opencode-todo`, when the client advertises the `plan` capability),
+  live and on `session/load` replay. The input list is the authoritative
+  full list — plan state is never inferred from assistant prose. Requires
+  opencode ≥ 2.1.0 with `"experimental": { "todo": true }` (off by
+  default upstream), or any plugin that registers a completing
+  `todowrite`; with neither, the server emits no plan data and no plan
+  update is sent. Statuses map `pending`/`in_progress`/`completed`
+  directly; `cancelled` entries drop out (ACP has no equivalent), and a
+  missing `priority` defaults to `medium`.
 - **Native subagent cards** — the parent announces the child with ACP v1
   `subagent_update` (title, running/idle state) and its task call declares
   `_meta.subagent_session_info`, so Zed creates the subagent thread behind
@@ -252,10 +263,11 @@ behavior verified against a real server:
 | Subagent permission asks ([#48232](https://github.com/anomalyco/opencode/issues/48232)) | replies hang — they never reach the child session that asked | routed to the asking session (the client request targets the CHILD session in native subagent mode), round-trip verified |
 | Subagent (child) sessions | namespaced tool projections into the parent stream (`${child.id}:` cards, official #48232 fallback) | Zed's native subagent cards — v1 `subagent_update` announcement + `_meta.subagent_session_info` pairing, child-session streaming/replay, embedded transcript slices |
 | Session & mode surface | `session/list` / `resume` / `delete` / `fork`, `set_mode`, command pushes (present in source) | full parity, plus `current_mode_update` on remote switches and `session/close` (bridge-local; official has no close surface) |
+| Plan updates ([#40745](https://github.com/anomalyco/opencode/issues/40745)) | never emits `plan` | maps each completed `todowrite` call to a standard ACP `plan` / identified `plan_update`, live and on replay (needs opencode ≥ 2.1.0 with `experimental.todo`, or a plugin-registered `todowrite` — see *Plan checklists*) |
 
-Not mappable on either side: todo/plan outlines
-([#40745](https://github.com/anomalyco/opencode/issues/40745)) — the
-`todowrite` tool was removed from the 2.x core, so there is no wire data.
+Without that opt-in (or on pre-2.1 servers with no such plugin) there is
+still no plan wire data on either side, and none is inferred from
+assistant prose.
 
 ## Development
 

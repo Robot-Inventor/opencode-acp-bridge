@@ -1096,3 +1096,36 @@ update then carries `_meta.terminal_exit` from `metadata.exit`. Behind
 `--shell-terminal` (Release 0.8.6): OFF by default — the card takes vertical
 space, so no terminal_info/terminal content is emitted and no poller starts
 without the flag.
+
+## ACP plan updates from `todowrite` (source-verified against upstream v2.4.5/v2.5.1)
+
+The built-in `todowrite` tool was removed in early 2.x and restored in
+2.1.0 (anomalyco/opencode#56947) behind `"experimental": { "todo": true }`
+/ `OPENCODE_FLAGS=todo` — an opt-in-only flag, off by default in every
+build. Its input/output shape is
+`{todos: [{content, status: pending|in_progress|completed|cancelled}]}`;
+`priority` is dropped (ignored if a model still sends it), and nothing
+new is stored — the latest completed `todowrite` tool part *is* the
+list. There is no separate todo event/store in the restored
+implementation.
+
+Bridge mapping (issue #15): a *completed* tool call named `todowrite`
+(built-in or plugin-registered) projects its full input list as an ACP
+plan update immediately after the tool-call completion update — live
+(root, child, and background states), on `session/load`/`_session/read`
+replay, and in fork-boundary projection. Plan state is never inferred
+from assistant prose. `pending`/`in_progress`/`completed` map 1:1;
+`cancelled` entries drop out of the replacement checklist (ACP has no
+equivalent status), entries with an unknown status or no content are
+skipped, `high`/`low` priorities are preserved when present and
+everything else defaults to `medium`. An empty list emits empty entries
+(clears the plan). Clients that advertised the `plan` capability at
+`initialize` receive an identified `plan_update` (items, id
+`opencode-todo`); all others receive the plain `plan` checklist.
+
+Known limitation is upstream, not in the mapping: the prompt guidance
+that told models to use `todowrite` proactively was not restored with
+the tool (anomalyco/opencode#59259), so models may rarely call it even
+with the flag on. The bridge only projects calls that actually happen;
+with the flag off (or pre-2.1 servers without a todo plugin) the server
+never calls the tool and no plan update is emitted.

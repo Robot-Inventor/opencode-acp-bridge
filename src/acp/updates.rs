@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, Cost,
-    ImageContent, SessionInfoUpdate, SessionUpdate, Terminal, TerminalId, TextContent, ToolCall,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind, UsageUpdate,
+    ImageContent, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanUpdate,
+    PlanUpdateContent, SessionInfoUpdate, SessionUpdate, Terminal, TerminalId, TextContent,
+    ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use tokio::sync::oneshot;
 
@@ -36,6 +37,7 @@ pub struct MappingState {
     shell_terminal: bool,
     pub last_step_used: Option<u64>,
     compaction_supported: bool,
+    plan_supported: bool,
     pub(super) open_compaction: Arc<Mutex<Option<String>>>,
 }
 
@@ -155,6 +157,11 @@ impl MappingState {
 
     pub fn with_compaction(mut self, compaction_supported: bool) -> Self {
         self.compaction_supported = compaction_supported;
+        self
+    }
+
+    pub fn with_plan(mut self, plan_supported: bool) -> Self {
+        self.plan_supported = plan_supported;
         self
     }
 
@@ -650,6 +657,13 @@ fn to_tool_updates(
                 }
                 None => tool_update_meta(&id, fields, completion_meta),
             });
+            if let Some(plan) = plan_update_of(
+                state.tool_name(&id).unwrap_or_default(),
+                state.tool_input(&id),
+                state.plan_supported,
+            ) {
+                out.push(plan);
+            }
             out
         }
         dto::SessionEvent::ToolFailed(t) => {
@@ -670,6 +684,52 @@ fn to_tool_updates(
         }
         _ => vec![],
     }
+}
+
+/// A completed `todowrite` call is the authoritative plan source: its input
+/// carries the full list. `cancelled` has no ACP status, so those entries drop
+/// out of the replacement checklist; unknown statuses skip the entry and
+/// unknown priorities default to medium.
+pub(crate) fn plan_update_of(
+    name: &str,
+    input: Option<&serde_json::Value>,
+    identified: bool,
+) -> Option<SessionUpdate> {
+    if !name.eq_ignore_ascii_case("todowrite") {
+        return None;
+    }
+
+    let todos = input?.get("todos")?.as_array()?;
+    let entries = todos
+        .iter()
+        .filter_map(|todo| {
+            let content = todo.get("content")?.as_str()?;
+            if content.trim().is_empty() {
+                return None;
+            }
+            let status = match todo.get("status")?.as_str()? {
+                "pending" => PlanEntryStatus::Pending,
+                "in_progress" => PlanEntryStatus::InProgress,
+                "completed" => PlanEntryStatus::Completed,
+                _ => return None,
+            };
+            let priority = match todo.get("priority").and_then(|p| p.as_str()) {
+                Some("high") => PlanEntryPriority::High,
+                Some("low") => PlanEntryPriority::Low,
+                _ => PlanEntryPriority::Medium,
+            };
+            Some(PlanEntry::new(content.to_string(), priority, status))
+        })
+        .collect();
+
+    Some(if identified {
+        SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::items(
+            "opencode-todo",
+            entries,
+        )))
+    } else {
+        SessionUpdate::Plan(Plan::new(entries))
+    })
 }
 
 pub(super) fn failed_tool_fields(
@@ -1199,6 +1259,122 @@ mod tests {
             })
             .collect();
         assert_eq!(usage_values, vec![(31_365, 168_000), (31_395, 168_000)]);
+    }
+
+    #[test]
+    fn completed_todowrite_maps_to_acp_plan() {
+        fn todowrite_turn(
+            state: &mut MappingState,
+            id: &str,
+            input: serde_json::Value,
+        ) -> Vec<SessionUpdate> {
+            let base = dto::test_events::tool_ref("ses_x", "msg_x", id);
+            let events = [
+                dto::test_events::tool_started(base.clone(), "todowrite"),
+                dto::SessionEvent::ToolCalled(dto::ToolCalled {
+                    base: base.clone(),
+                    input,
+                    executed: None,
+                }),
+                dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
+                    base,
+                    content: None,
+                    metadata: None,
+                    executed: None,
+                }),
+            ];
+
+            let mut out = Vec::new();
+            for event in &events[..2] {
+                let updates = to_updates(event, state);
+                assert!(
+                    updates.iter().all(|u| !matches!(
+                        u,
+                        SessionUpdate::Plan(_) | SessionUpdate::PlanUpdate(_)
+                    )),
+                    "no plan before the call succeeds: {updates:?}"
+                );
+                out.extend(updates);
+            }
+            out.extend(to_updates(&events[2], state));
+            out
+        }
+
+        fn plan_entries(updates: &[SessionUpdate]) -> Vec<acp::PlanEntry> {
+            updates
+                .iter()
+                .filter_map(|u| match u {
+                    SessionUpdate::Plan(plan) => Some(plan.entries.clone()),
+                    SessionUpdate::PlanUpdate(update) => match &update.plan {
+                        acp::PlanUpdateContent::Items(items) => Some(items.entries.clone()),
+                        other => panic!("expected item plan, got {other:?}"),
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+
+        let input = serde_json::json!({
+            "todos": [
+                {"content": "Analyze codebase", "status": "in_progress"},
+                {"content": "Fix bug", "status": "pending", "priority": "high"},
+                {"content": "Add tests", "status": "completed", "priority": "low"},
+                {"content": "Abandoned idea", "status": "cancelled", "priority": "high"},
+                {"content": "Mystery", "status": "blocked"},
+                {"content": "  ", "status": "pending"}
+            ]
+        });
+        let expected = vec![
+            acp::PlanEntry::new(
+                "Analyze codebase",
+                acp::PlanEntryPriority::Medium,
+                acp::PlanEntryStatus::InProgress,
+            ),
+            acp::PlanEntry::new(
+                "Fix bug",
+                acp::PlanEntryPriority::High,
+                acp::PlanEntryStatus::Pending,
+            ),
+            acp::PlanEntry::new(
+                "Add tests",
+                acp::PlanEntryPriority::Low,
+                acp::PlanEntryStatus::Completed,
+            ),
+        ];
+
+        let mut state = MappingState::new();
+        let updates = todowrite_turn(&mut state, "call_todo_1", input.clone());
+        assert_eq!(
+            plan_entries(&updates),
+            expected,
+            "plain plan without the capability"
+        );
+        assert!(matches!(updates.last(), Some(SessionUpdate::Plan(_))));
+
+        let mut state = MappingState::new().with_plan(true);
+        let updates = todowrite_turn(&mut state, "call_todo_2", input);
+        assert_eq!(
+            plan_entries(&updates),
+            expected,
+            "identified plan with the capability"
+        );
+        let Some(SessionUpdate::PlanUpdate(update)) = updates.last() else {
+            panic!("expected plan_update last, got {:?}", updates.last());
+        };
+        let acp::PlanUpdateContent::Items(items) = &update.plan else {
+            panic!("expected items plan");
+        };
+        assert_eq!(items.plan_id.0.as_ref(), "opencode-todo");
+
+        let cleared = todowrite_turn(&mut state, "call_todo_3", serde_json::json!({"todos": []}));
+        assert!(
+            plan_entries(&cleared).is_empty(),
+            "an empty list clears the plan: {cleared:?}"
+        );
+        assert!(matches!(cleared.last(), Some(SessionUpdate::PlanUpdate(_))));
     }
 
     #[test]

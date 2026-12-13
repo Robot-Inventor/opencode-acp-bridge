@@ -26,6 +26,7 @@ pub fn replay_updates(
     records: &[MessageRecord],
     no_aft: bool,
     compaction_supported: bool,
+    plan_supported: bool,
     children: &[ReplayChildMeta],
     show_synthetic: bool,
     cwd: Option<&str>,
@@ -56,11 +57,20 @@ pub fn replay_updates(
                             &record.id,
                             reasoning_ordinal - 1,
                             no_aft,
+                            plan_supported,
                             children,
                             cwd,
                         ));
                     } else {
-                        out.extend(assistant_part(part, &record.id, 0, no_aft, children, cwd));
+                        out.extend(assistant_part(
+                            part,
+                            &record.id,
+                            0,
+                            no_aft,
+                            plan_supported,
+                            children,
+                            cwd,
+                        ));
                     }
                 }
             }
@@ -153,6 +163,7 @@ fn assistant_part(
     message_id: &str,
     reasoning_ordinal: u32,
     no_aft: bool,
+    plan_supported: bool,
     children: &[ReplayChildMeta],
     cwd: Option<&str>,
 ) -> Vec<SessionUpdate> {
@@ -170,7 +181,7 @@ fn assistant_part(
             id, name, state, ..
         } => {
             let child = children.iter().find(|c| c.call_id == *id);
-            tool_part(id, name, state, no_aft, child, cwd)
+            tool_part(id, name, state, no_aft, plan_supported, child, cwd)
         }
         Part::Unknown => vec![],
     }
@@ -181,6 +192,7 @@ fn tool_part(
     name: &str,
     state: &ToolState,
     no_aft: bool,
+    plan_supported: bool,
     child: Option<&ReplayChildMeta>,
     cwd: Option<&str>,
 ) -> Vec<SessionUpdate> {
@@ -221,7 +233,10 @@ fn tool_part(
         )),
 
         ToolState::Completed {
-            content, metadata, ..
+            input,
+            content,
+            metadata,
+            ..
         } => {
             let blocks = tool_result_blocks(
                 content.as_deref().unwrap_or_default(),
@@ -237,6 +252,9 @@ fn tool_part(
                 fields = fields.content(Some(blocks));
             }
             out.push(tool_update_for_child(id, fields, child));
+            if let Some(plan) = super::updates::plan_update_of(name, Some(input), plan_supported) {
+                out.push(plan);
+            }
         }
 
         ToolState::Error {
@@ -310,7 +328,7 @@ mod tests {
 
     #[test]
     fn replay_orders_history_and_maps_transcript() {
-        let updates = replay_updates(&fixture_records(), false, false, &[], false, None);
+        let updates = replay_updates(&fixture_records(), false, false, false, &[], false, None);
 
         let first = &updates[0];
         let SessionUpdate::UserMessageChunk(_c) = first else {
@@ -387,6 +405,7 @@ mod tests {
             })],
             false,
             false,
+            false,
             &[],
             false,
             None,
@@ -405,6 +424,7 @@ mod tests {
                 input: serde_json::json!({"x": 1}),
                 metadata: None,
             })],
+            false,
             false,
             false,
             &[],
@@ -494,7 +514,15 @@ mod tests {
                 content.clone(),
                 metadata.clone(),
             );
-            let updates = replay_updates(&[rec], false, false, &[], false, Some("/home/dev/proj"));
+            let updates = replay_updates(
+                &[rec],
+                false,
+                false,
+                false,
+                &[],
+                false,
+                Some("/home/dev/proj"),
+            );
             assert_eq!(updates.len(), 2, "declaration + failed update");
             let SessionUpdate::ToolCallUpdate(u) = &updates[1] else {
                 panic!("failed update expected")
@@ -604,7 +632,7 @@ mod tests {
 
     #[test]
     fn reasoning_gets_the_official_suffixed_message_id() {
-        let updates = replay_updates(&fixture_records(), false, false, &[], false, None);
+        let updates = replay_updates(&fixture_records(), false, false, false, &[], false, None);
         let ids: Vec<String> = updates
             .iter()
             .filter_map(|u| match u {
@@ -677,7 +705,7 @@ mod tests {
             entries: 5,
             include_session_reference: false,
         }];
-        let updates = replay_updates(&records, false, false, &children, false, None);
+        let updates = replay_updates(&records, false, false, false, &children, false, None);
         assert_eq!(updates.len(), 2, "declaration + terminal");
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")
@@ -729,14 +757,14 @@ mod tests {
         };
         let records = [synthetic, user];
 
-        let off = replay_updates(&records, false, false, &[], false, None);
+        let off = replay_updates(&records, false, false, false, &[], false, None);
         assert_eq!(off.len(), 1, "synthetic skipped with the flag off");
         let SessionUpdate::UserMessageChunk(chunk) = &off[0] else {
             panic!("the single update is the user text chunk");
         };
         assert!(matches!(&chunk.content, ContentBlock::Text(t) if t.text == "a real prompt"));
 
-        let on = replay_updates(&records, false, false, &[], true, None);
+        let on = replay_updates(&records, false, false, false, &[], true, None);
         assert_eq!(on.len(), 2, "synthetic renders with the flag on");
         let SessionUpdate::UserMessageChunk(user_chunk) = &on[0] else {
             panic!("first update is the user text chunk");
@@ -773,7 +801,7 @@ mod tests {
             text: Some("read these".into()),
             ..Default::default()
         };
-        let updates = replay_updates(&[record], false, false, &[], false, None);
+        let updates = replay_updates(&[record], false, false, false, &[], false, None);
 
         assert_eq!(updates.len(), 2, "text + one usable link");
         let SessionUpdate::UserMessageChunk(text_chunk) = &updates[0] else {
@@ -836,7 +864,7 @@ mod tests {
         }));
         let records = [user, completed, failed, running];
 
-        let updates = replay_updates(&records, false, true, &[], false, None);
+        let updates = replay_updates(&records, false, true, false, &[], false, None);
         assert_eq!(updates.len(), 3, "user + completed + failed (no running)");
         let positions: Vec<String> = updates
             .iter()
@@ -872,7 +900,7 @@ mod tests {
             Some("summary did not match")
         );
 
-        let updates = replay_updates(&records, false, false, &[], false, None);
+        let updates = replay_updates(&records, false, false, false, &[], false, None);
         assert_eq!(updates.len(), 3, "user + two markers (no running)");
         for update in [&updates[0], &updates[1]] {
             let SessionUpdate::SessionInfoUpdate(info) = update else {
@@ -929,7 +957,7 @@ mod tests {
             Some("file:///tmp/acr-attach/notes.txt")
         );
 
-        let updates = replay_updates(&[rec], false, false, &[], false, None);
+        let updates = replay_updates(&[rec], false, false, false, &[], false, None);
         assert_eq!(updates.len(), 2, "text chunk + resource link chunk");
         let SessionUpdate::UserMessageChunk(c) = &updates[1] else {
             panic!()
@@ -987,15 +1015,70 @@ mod tests {
             entries: 5,
             include_session_reference: false,
         }];
-        let updates = replay_updates(&records, false, false, &wrong, false, None);
+        let updates = replay_updates(&records, false, false, false, &wrong, false, None);
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")
         };
         assert!(call.meta.is_none(), "unmatched call stays plain");
-        let updates = replay_updates(&records, false, false, &[], false, None);
+        let updates = replay_updates(&records, false, false, false, &[], false, None);
         let SessionUpdate::ToolCall(call) = &updates[0] else {
             panic!("declaration expected")
         };
         assert!(call.meta.is_none());
+    }
+
+    #[test]
+    fn completed_todowrite_replays_as_acp_plan() {
+        fn todowrite_record() -> MessageRecord {
+            let mut record = record_with_tool(ToolState::Completed {
+                input: serde_json::json!({
+                    "todos": [
+                        {"content": "Analyze codebase", "status": "in_progress"},
+                        {"content": "Fix bug", "status": "pending", "priority": "high"},
+                        {"content": "Abandoned idea", "status": "cancelled"}
+                    ]
+                }),
+                content: None,
+                metadata: None,
+            });
+            if let Some(parts) = &mut record.content
+                && let Some(Part::Tool { name, .. }) = parts.first_mut()
+            {
+                *name = "todowrite".into();
+            }
+            record
+        }
+
+        let expected = vec![
+            acp::PlanEntry::new(
+                "Analyze codebase",
+                acp::PlanEntryPriority::Medium,
+                acp::PlanEntryStatus::InProgress,
+            ),
+            acp::PlanEntry::new(
+                "Fix bug",
+                acp::PlanEntryPriority::High,
+                acp::PlanEntryStatus::Pending,
+            ),
+        ];
+
+        let plain = replay_updates(&[todowrite_record()], false, false, false, &[], false, None);
+        assert_eq!(plain.len(), 3, "declaration + terminal + plan");
+        let SessionUpdate::Plan(plan) = &plain[2] else {
+            panic!("plain plan expected, got {:?}", plain[2]);
+        };
+        assert_eq!(plan.entries, expected);
+
+        let identified =
+            replay_updates(&[todowrite_record()], false, false, true, &[], false, None);
+        assert_eq!(identified.len(), 3, "declaration + terminal + plan");
+        let SessionUpdate::PlanUpdate(update) = &identified[2] else {
+            panic!("identified plan expected, got {:?}", identified[2]);
+        };
+        let acp::PlanUpdateContent::Items(items) = &update.plan else {
+            panic!("expected items plan");
+        };
+        assert_eq!(items.plan_id.0.as_ref(), "opencode-todo");
+        assert_eq!(items.entries, expected);
     }
 }
