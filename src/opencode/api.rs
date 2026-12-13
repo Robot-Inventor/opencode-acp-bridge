@@ -541,7 +541,7 @@ impl OpencodeClient {
             .time
             .as_ref()
             .and_then(|time| time.get("idle"))
-            .and_then(Value::as_number)
+            .and_then(Value::as_u64)
         else {
             return Ok(());
         };
@@ -556,12 +556,7 @@ impl OpencodeClient {
         if records.first().is_none_or(|record| {
             record.kind != "idle"
                 || record.id != message_id
-                || record
-                    .time
-                    .as_ref()
-                    .and_then(|time| time.get("created"))
-                    .and_then(Value::as_number)
-                    != Some(idle)
+                || record.time.as_ref().and_then(|time| time.created) != Some(idle)
         }) {
             return Ok(());
         }

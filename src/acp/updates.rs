@@ -2840,6 +2840,7 @@ mod tests {
             summary: None,
             reason: None,
             error: None,
+            tokens: None,
         };
         let records = vec![
             record("user", 0),

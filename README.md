@@ -123,6 +123,7 @@ All of these are off by default:
 | `--zed-git-add` | Turn-scoped staging: at each user prompt, `git add --` the paths the previous turn changed (see *Turn-scoped staging* under Features). |
 | `--show-synthetic` | Render server-injected `synthetic` inbox messages (background bash completions, subagent-completion notifications) as user chunks, live and on replay. Never affects staging. |
 | `--shell-terminal` | Stream bash/shell output into an embedded display-only terminal card (≈1 s polling until the call ends). The card takes vertical space, so it is opt-in. |
+| `--toks` | Append a footer to each completed turn — a horizontal rule and the OpenCode TUI-style rate (`*112.8 tok/s*`, one decimal, output + reasoning tokens over the provider-active time of the turn's steps). Display-only: the footer lives in the client view, not the server history, so session reloads do not show it. |
 | `--help` / `--version` | Usage / version. |
 
 ## Features

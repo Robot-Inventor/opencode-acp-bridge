@@ -587,7 +587,11 @@ impl Recovery {
         events: &mut Vec<(u64, SessionEvent)>,
     ) {
         let mut emit = |at, event| events.push((at, event));
-        let created = timestamp(record.time.as_ref(), "created");
+        let created = record
+            .time
+            .as_ref()
+            .and_then(|time| time.created)
+            .unwrap_or_default();
         let session_ref = dto::SessionRef {
             sessionID: session.to_owned(),
         };
@@ -640,8 +644,9 @@ impl Recovery {
                 );
             }
             "assistant" => {
-                let streamed = timestamp(record.time.as_ref(), "streamed");
-                let completed = timestamp(record.time.as_ref(), "completed");
+                let time = record.time.as_ref();
+                let streamed = time.and_then(|time| time.streamed).unwrap_or_default();
+                let completed = time.and_then(|time| time.completed).unwrap_or_default();
                 let mut text_ordinal = 0;
                 let mut reasoning_ordinal = 0;
                 let mut previous_part = created;

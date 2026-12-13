@@ -28,6 +28,12 @@ OPTIONS:
                      card in the client (display-only terminal + ~1s output
                      polling until the call ends). Off by default — the
                      card takes vertical space.
+    --toks           Append a footer to each completed turn: a horizontal rule
+                      and the OpenCode TUI-style tok/s rate (output + reasoning
+                      tokens over the provider-active time of the turn's steps,
+                      one decimal). Display-only — the footer lives in the
+                      client view, not in the server history, so session
+                      reloads do not show it. Off by default.
     --version        Print the version and exit.
     --help           Print this help and exit.
 
@@ -74,6 +80,7 @@ pub struct RunOptions {
     pub zed_git_add: bool,
     pub show_synthetic: bool,
     pub shell_terminal: bool,
+    pub toks: bool,
 }
 
 pub fn parse_args<I>(args: I) -> ParseOutcome
@@ -92,6 +99,7 @@ where
             "--zed-git-add" => &mut options.zed_git_add,
             "--show-synthetic" => &mut options.show_synthetic,
             "--shell-terminal" => &mut options.shell_terminal,
+            "--toks" => &mut options.toks,
             "--attach" => {
                 if attach.is_some() {
                     return ParseOutcome::Error(
@@ -212,6 +220,13 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "--toks",
+                RunOptions {
+                    toks: true,
+                    ..Default::default()
+                },
+            ),
         ] {
             assert_eq!(parse(&["prog", flag]), ParseOutcome::Run(options.clone()));
             assert_eq!(
@@ -231,14 +246,16 @@ mod tests {
                 "--no-aft",
                 "--zed-git-add",
                 "--show-synthetic",
-                "--shell-terminal"
+                "--shell-terminal",
+                "--toks"
             ]),
             ParseOutcome::Run(RunOptions {
                 mode: ConnectMode::Default,
                 no_aft: true,
                 zed_git_add: true,
                 show_synthetic: true,
-                shell_terminal: true
+                shell_terminal: true,
+                toks: true
             })
         );
     }
@@ -250,6 +267,7 @@ mod tests {
             "--zed-git-add",
             "--show-synthetic",
             "--shell-terminal",
+            "--toks",
             "--attach",
         ] {
             assert!(

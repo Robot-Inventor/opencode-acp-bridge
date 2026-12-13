@@ -349,6 +349,19 @@ pub struct PermissionReplyRequest {
     pub message: Option<String>,
 }
 
+/// Step timing in epoch ms. `firstToken`/`streamed` are set once the provider
+/// streams; steps recorded before those existed leave them unset, and the TUI
+/// tok/s formula falls back to the request window for them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MessageTime {
+    pub created: Option<u64>,
+    #[serde(rename = "firstToken")]
+    pub first_token: Option<u64>,
+    pub streamed: Option<u64>,
+    pub completed: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MessageRecord {
     #[serde(rename = "type")]
@@ -361,11 +374,12 @@ pub struct MessageRecord {
     pub model: Option<ModelRef>,
     pub content: Option<Vec<Part>>,
     pub finish: Option<String>,
-    pub time: Option<Value>,
+    pub time: Option<MessageTime>,
     pub status: Option<String>,
     pub summary: Option<String>,
     pub reason: Option<String>,
     pub error: Option<StructuredError>,
+    pub tokens: Option<Usage>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -37,7 +37,8 @@ async fn run(opts: RunOptions) -> ExitCode {
             .with_no_aft(opts.no_aft)
             .with_zed_git_add(opts.zed_git_add)
             .with_show_synthetic(opts.show_synthetic)
-            .with_shell_terminal(opts.shell_terminal),
+            .with_shell_terminal(opts.shell_terminal)
+            .with_toks(opts.toks),
     );
 
     match service.serve(Stdio::new()).await {

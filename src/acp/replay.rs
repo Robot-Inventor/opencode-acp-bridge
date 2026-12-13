@@ -647,6 +647,7 @@ mod tests {
             summary: None,
             reason: None,
             error: None,
+            tokens: None,
         }
     }
 
