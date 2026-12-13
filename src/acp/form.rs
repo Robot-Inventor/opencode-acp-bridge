@@ -11,25 +11,6 @@ use crate::dto::{FormField, FormFieldBase, FormInfo, FormOption};
 
 const ELICITED_KINDS: &[&str] = &["question", "websearch.provider"];
 
-fn looks_credential(haystack: &str) -> bool {
-    let haystack = haystack.to_ascii_lowercase();
-    [
-        "password",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "api-key",
-        "api_key",
-        "credential",
-        "privatekey",
-        "private-key",
-        "private_key",
-    ]
-    .iter()
-    .any(|pattern| haystack.contains(pattern))
-}
-
 impl FormField {
     fn base(&self) -> &FormFieldBase {
         match self {
@@ -124,8 +105,6 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
     for field in &form.fields {
         let base = field.base();
         if matches!(field, FormField::External(_))
-            || looks_credential(field.key())
-            || field.title().is_some_and(looks_credential)
             || base.when.as_ref().is_some_and(|w| !w.is_empty())
         {
             return None;
@@ -455,63 +434,6 @@ mod tests {
         assert_eq!(p["q1"]["default"], 2);
         assert_eq!(p["q2"]["type"], "boolean");
         assert_eq!(p["q2"]["default"], true);
-    }
-
-    #[test]
-    fn credential_keys_and_titles_are_rejected() {
-        for bad in [
-            json!({ "key": "api_key", "type": "string" }),
-            json!({ "key": "password", "type": "string" }),
-            json!({ "key": "q0", "title": "Private-Key", "type": "string" }),
-            json!({ "key": "my credential 2", "type": "string" }),
-            json!({ "key": "TOKEN", "type": "string" }),
-            json!({ "key": "q0", "title": "passphrase", "type": "string" }),
-        ] {
-            let form = one_field(bad.clone());
-            assert!(
-                requested_schema(&form, true).is_none(),
-                "credential-looking field must be rejected: {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn credential_check_matches_the_official_regex_exactly() {
-        for ok in [
-            json!({ "key": "api key", "type": "string" }),
-            json!({ "key": "q0", "title": "API key", "type": "string" }),
-            json!({ "key": "q0", "title": "private key", "type": "string" }),
-        ] {
-            let form = one_field(ok.clone());
-            assert!(
-                requested_schema(&form, true).is_some(),
-                "spaced credential spelling must elicit: {ok}"
-            );
-        }
-        for bad in [
-            "password",
-            "passphrase",
-            "secret",
-            "token",
-            "apikey",
-            "api-key",
-            "api_key",
-            "credential",
-            "privatekey",
-            "private-key",
-            "private_key",
-        ] {
-            let form = one_field(json!({ "key": bad, "type": "string" }));
-            assert!(
-                requested_schema(&form, true).is_none(),
-                "credential literal `{bad}` must be rejected"
-            );
-            let form = one_field(json!({ "key": "q0", "title": bad, "type": "string" }));
-            assert!(
-                requested_schema(&form, true).is_none(),
-                "credential title literal `{bad}` must be rejected"
-            );
-        }
     }
 
     #[test]
