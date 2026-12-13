@@ -792,9 +792,13 @@ continuation). Wire facts the pairing relies on:
   echoed on the spawner's `tool.success.metadata` as `status: "completed"`) —
   an authoritative call→child map that needs no ordering assumptions.
 - **Continuation calls carry `sessionID` inside the tool input** (`called` /
-  `input.ended`) and fire NO `session.created` — paired directly by the input
-  field (verified: second prompt on the same child, input
-  `{"agent": "explorer", "prompt": "...", "sessionID": "ses_..."}`).
+  `input.ended`) and fire NO `session.created` — the input field only
+  nominates a CANDIDATE pairing: the bridge pairs it once the child is
+  verified (an earlier `session.created` for this parent, the replay-time
+  server child list, or the running tool's `tool.progress`). Input alone
+  never enables child routing or permission forwarding, because the input
+  event is published before the server validates the continuation (a
+  rejected continuation must leave no pairing behind).
 - **The spawner card's title is the dispatch `description`** (Zed's own
   `spawn_agent` cards label with it; Release 0.7.1). The declaration is
   DEFERRED from `input.started` to `input.ended` — the description only
@@ -819,13 +823,18 @@ continuation). Wire facts the pairing relies on:
 The tracker lives on the parent's `SessionEntry` (shared, mutex-serialized):
 
 1. Spawner-call `input.started` (`subagent`/`task`) → joins an unpaired FIFO.
-2. `session.created {parentID == parent}` → pairs with the OLDEST unpaired
-   call; `_meta.subagent_session_info {session_id, message_start_index:
+2. `session.created {parentID == parent}` → pairs with the unpaired call
+   whose input nominated this child, else the oldest candidate-free unpaired
+   call (a call still nominating a different child is never consumed);
+   `_meta.subagent_session_info {session_id, message_start_index:
    <accumulated entry count>, message_end_index: null}` is announced on the
    parent's task call BEFORE any child traffic.
-3. Direct linkages pair immediately: input `sessionID` (continuation) and
-   `tool.progress.metadata.sessionID` (also the fallback when the FIFO is
-   empty). Re-announce suppressed when the values are unchanged.
+3. The input `sessionID` (continuation) is recorded as a candidate on its
+   observed spawner call only. It pairs immediately when the child is
+   already verified (tracked child / replay-proven child list); otherwise
+   the running tool's `tool.progress.metadata.sessionID` promotes the
+   candidate (and is the fallback pairing when no spawner call was
+   observed). Re-announce suppressed when the values are unchanged.
 4. A spawner call that terminates unpaired is retired (a later child creation
    never pairs with a dead call).
 5. Children with no observed spawner call buffer their events (cap 256,

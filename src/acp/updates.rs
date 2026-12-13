@@ -3092,6 +3092,11 @@ mod tests {
             .record_tool("call_c1");
         assert_eq!(tracker.child("ses_child").unwrap().entries, 2);
 
+        let _ = track_event(
+            &mut tracker,
+            &tool_started(tool_ref("ses_parent", "msg_p2", "call_task_2"), "subagent"),
+            "ses_parent",
+        );
         let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
             base: tool_ref("ses_parent", "msg_p2", "call_task_2"),
             input: serde_json::json!({
@@ -3182,6 +3187,230 @@ mod tests {
                 .announce
                 .is_none()
         );
+    }
+
+    #[test]
+    fn tracker_keeps_input_named_unverified_session_unpaired() {
+        let mut tracker = SubagentTracker::default();
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_task_1"), "subagent");
+        let _ = track_event(&mut tracker, &started, "ses_parent");
+        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
+            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
+            input: serde_json::json!({
+                "agent": "explorer",
+                "prompt": "continue the foreign session",
+                "sessionID": "ses_foreign"
+            }),
+            executed: None,
+        });
+        let out = track_event(&mut tracker, &called, "ses_parent");
+        assert!(out.announce.is_none(), "model input alone never pairs");
+        assert!(tracker.call_child("call_task_1").is_none());
+        assert!(
+            !tracker.is_child("ses_foreign"),
+            "unverified sessions get no event routing or permission forwarding"
+        );
+
+        let foreign_done = dto::SessionEvent::ExecutionSucceeded(dto::SessionRef {
+            sessionID: "ses_foreign".into(),
+        });
+        let out = track_event(&mut tracker, &foreign_done, "ses_parent");
+        assert!(out.settle.is_none());
+
+        let failed = dto::SessionEvent::ToolFailed(dto::ToolRefError {
+            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
+            error: dto::StructuredError {
+                kind: Some("tool.execution".into()),
+                message: Some("Session ses_foreign is not a child of the current session".into()),
+            },
+            content: None,
+            metadata: None,
+        });
+        let out = track_event(&mut tracker, &failed, "ses_parent");
+        assert!(out.announce.is_none() && out.complete.is_none());
+        assert!(tracker.call_child("call_task_1").is_none());
+        assert!(!tracker.is_child("ses_foreign"));
+
+        let foreign_created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
+            sessionID: Some("ses_foreign".into()),
+            parentID: Some("ses_someone_else".into()),
+            title: Some("Foreign".into()),
+        });
+        let out = track_event(&mut tracker, &foreign_created, "ses_parent");
+        assert!(
+            out.announce.is_none(),
+            "a created event for another parent never pairs"
+        );
+        assert!(!tracker.is_child("ses_foreign"));
+    }
+
+    #[test]
+    fn tracker_promotes_pending_candidate_on_progress() {
+        let mut tracker = SubagentTracker::default();
+        let started = tool_started(tool_ref("ses_parent", "msg_p", "call_task_1"), "subagent");
+        let _ = track_event(&mut tracker, &started, "ses_parent");
+        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
+            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
+            input: serde_json::json!({
+                "agent": "explorer",
+                "description": "Continue the child",
+                "prompt": "continue",
+                "sessionID": "ses_child"
+            }),
+            executed: None,
+        });
+        let out = track_event(&mut tracker, &called, "ses_parent");
+        assert!(out.announce.is_none(), "the input candidate stays pending");
+        assert!(!tracker.is_child("ses_child"));
+
+        let progress = dto::SessionEvent::ToolProgress(dto::ToolProgress {
+            base: tool_ref("ses_parent", "msg_p", "call_task_1"),
+            metadata: Some(dto::ToolProgressMeta {
+                sessionID: Some("ses_child".into()),
+                status: Some("running".into()),
+                shellID: None,
+            }),
+        });
+        let out = track_event(&mut tracker, &progress, "ses_parent");
+        let (child_id, call_id, _) = out.announce.expect("running progress verifies");
+        assert_eq!(
+            (child_id.as_str(), call_id.as_str()),
+            ("ses_child", "call_task_1")
+        );
+        assert!(tracker.is_child("ses_child"));
+        assert_eq!(
+            tracker.child_display_title("ses_child"),
+            "Continue the child",
+            "the pending candidate's title carries over"
+        );
+    }
+
+    #[test]
+    fn tracker_created_event_prefers_the_pending_candidate_call() {
+        let mut tracker = SubagentTracker::default();
+        let _ = track_event(
+            &mut tracker,
+            &tool_started(tool_ref("ses_parent", "msg_p", "call_older"), "subagent"),
+            "ses_parent",
+        );
+        let _ = track_event(
+            &mut tracker,
+            &tool_started(tool_ref("ses_parent", "msg_p", "call_real"), "subagent"),
+            "ses_parent",
+        );
+        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
+            base: tool_ref("ses_parent", "msg_p", "call_real"),
+            input: serde_json::json!({
+                "agent": "explorer",
+                "prompt": "go",
+                "sessionID": "ses_child"
+            }),
+            executed: None,
+        });
+        let out = track_event(&mut tracker, &called, "ses_parent");
+        assert!(out.announce.is_none());
+
+        let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
+            sessionID: Some("ses_child".into()),
+            parentID: Some("ses_parent".into()),
+            title: Some("Child".into()),
+        });
+        let out = track_event(&mut tracker, &created, "ses_parent");
+        let (_, call_id, _) = out.announce.expect("created verifies the candidate");
+        assert_eq!(call_id, "call_real", "the named call wins over the oldest");
+        assert_eq!(tracker.call_child("call_real"), Some("ses_child"));
+        assert!(tracker.call_child("call_older").is_none());
+    }
+
+    #[test]
+    fn tracker_created_does_not_consume_a_call_nominating_another_child() {
+        let mut tracker = SubagentTracker::default();
+        let _ = track_event(
+            &mut tracker,
+            &tool_started(tool_ref("ses_parent", "msg_p", "call_cont"), "subagent"),
+            "ses_parent",
+        );
+        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
+            base: tool_ref("ses_parent", "msg_p", "call_cont"),
+            input: serde_json::json!({
+                "agent": "explorer",
+                "prompt": "continue",
+                "sessionID": "ses_child"
+            }),
+            executed: None,
+        });
+        let out = track_event(&mut tracker, &called, "ses_parent");
+        assert!(out.announce.is_none(), "the continuation stays a candidate");
+        let _ = track_event(
+            &mut tracker,
+            &tool_started(tool_ref("ses_parent", "msg_p", "call_fresh"), "subagent"),
+            "ses_parent",
+        );
+
+        let created = dto::SessionEvent::SessionCreated(dto::SessionCreated {
+            sessionID: Some("ses_newchild".into()),
+            parentID: Some("ses_parent".into()),
+            title: Some("New child".into()),
+        });
+        let out = track_event(&mut tracker, &created, "ses_parent");
+        let (child_id, call_id, _) = out.announce.expect("the fresh child announces");
+        assert_eq!(
+            (child_id.as_str(), call_id.as_str()),
+            ("ses_newchild", "call_fresh"),
+            "the fresh call pairs, not the call nominating another child"
+        );
+        assert!(tracker.call_child("call_cont").is_none());
+
+        let progress = dto::SessionEvent::ToolProgress(dto::ToolProgress {
+            base: tool_ref("ses_parent", "msg_p", "call_cont"),
+            metadata: Some(dto::ToolProgressMeta {
+                sessionID: Some("ses_child".into()),
+                status: Some("running".into()),
+                shellID: None,
+            }),
+        });
+        let out = track_event(&mut tracker, &progress, "ses_parent");
+        let (child_id, call_id, _) = out.announce.expect("its own progress promotes it");
+        assert_eq!(
+            (child_id.as_str(), call_id.as_str()),
+            ("ses_child", "call_cont")
+        );
+        assert_eq!(tracker.call_child("call_fresh"), Some("ses_newchild"));
+        assert_eq!(tracker.call_child("call_cont"), Some("ses_child"));
+    }
+
+    #[test]
+    fn tracker_pairs_input_naming_a_replayed_server_child() {
+        let mut tracker = SubagentTracker::with_replayed_links(
+            [("call_old".to_string(), "ses_replayed_child".to_string())].into_iter(),
+        );
+        assert!(
+            !tracker.is_child("ses_replayed_child"),
+            "replay alone does not enable routing before a live pairing"
+        );
+        let _ = track_event(
+            &mut tracker,
+            &tool_started(tool_ref("ses_parent", "msg_p", "call_new"), "subagent"),
+            "ses_parent",
+        );
+        let called = dto::SessionEvent::ToolCalled(dto::ToolCalled {
+            base: tool_ref("ses_parent", "msg_p", "call_new"),
+            input: serde_json::json!({
+                "agent": "explorer",
+                "prompt": "continue",
+                "sessionID": "ses_replayed_child"
+            }),
+            executed: None,
+        });
+        let out = track_event(&mut tracker, &called, "ses_parent");
+        let (child_id, call_id, _) = out
+            .announce
+            .expect("a server-listed child is already verified");
+        assert_eq!(
+            (child_id.as_str(), call_id.as_str()),
+            ("ses_replayed_child", "call_new")
+        );
+        assert!(tracker.is_child("ses_replayed_child"));
     }
 
     #[test]

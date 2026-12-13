@@ -12,7 +12,8 @@ use super::{
     MappingState, compaction_marker, event_session_id, text_chunk, to_updates, to_updates_annotated,
 };
 
-// Continuations identify the child in tool input and emit no session.created.
+// Continuations emit no session.created, so tool input only nominates a
+// candidate child until the pairing is verified (see pair_from_input).
 
 pub const SUBAGENT_META_KEY: &str = "subagent_session_info";
 
@@ -233,20 +234,35 @@ impl ChildTrack {
     }
 }
 
+#[derive(Debug)]
+struct UnpairedCall {
+    call_id: String,
+    candidate: Option<(String, String)>,
+}
+
 #[derive(Debug, Default)]
 pub struct SubagentTracker {
     replayed_links: HashMap<String, String>,
-    unpaired_calls: VecDeque<String>,
+    known_children: HashSet<String>,
+    unpaired_calls: VecDeque<UnpairedCall>,
     children: HashMap<String, ChildTrack>,
     call_to_child: HashMap<String, String>,
 }
 
 impl SubagentTracker {
     pub fn with_replayed_links(links: impl Iterator<Item = (String, String)>) -> Self {
+        let replayed_links: HashMap<String, String> = links.collect();
+        let known_children = replayed_links.values().cloned().collect();
+
         Self {
-            replayed_links: links.collect(),
+            replayed_links,
+            known_children,
             ..Self::default()
         }
+    }
+
+    fn is_verified_child(&self, session_id: &str) -> bool {
+        self.children.contains_key(session_id) || self.known_children.contains(session_id)
     }
 
     pub fn linked_child(&self, call_id: &str) -> Option<&str> {
@@ -256,11 +272,14 @@ impl SubagentTracker {
 
     pub fn note_spawner_call(&mut self, call_id: &str) {
         if self.call_to_child.contains_key(call_id)
-            || self.unpaired_calls.iter().any(|c| c == call_id)
+            || self.unpaired_calls.iter().any(|c| c.call_id == call_id)
         {
             return;
         }
-        self.unpaired_calls.push_back(call_id.to_string());
+        self.unpaired_calls.push_back(UnpairedCall {
+            call_id: call_id.to_string(),
+            candidate: None,
+        });
     }
 
     pub fn call_child(&self, call_id: &str) -> Option<&str> {
@@ -291,7 +310,7 @@ impl SubagentTracker {
     }
 
     fn retire_unpaired(&mut self, call_id: &str) {
-        self.unpaired_calls.retain(|c| c != call_id);
+        self.unpaired_calls.retain(|c| c.call_id != call_id);
     }
 
     pub fn mark_child_finished(&mut self, child_id: &str, end: ChildEnd) -> Option<Settle> {
@@ -318,7 +337,7 @@ impl SubagentTracker {
         child_id: &str,
         title: &str,
     ) -> (Option<(String, String)>, Option<Settle>) {
-        self.unpaired_calls.retain(|c| c != call_id);
+        self.retire_unpaired(call_id);
         self.call_to_child
             .insert(call_id.to_string(), child_id.to_string());
         let track = self
@@ -372,7 +391,37 @@ impl SubagentTracker {
         if track.title.is_empty() {
             track.title = title.to_string();
         }
-        match self.unpaired_calls.pop_front() {
+        let candidate_call = self
+            .unpaired_calls
+            .iter()
+            .position(|c| {
+                c.candidate
+                    .as_ref()
+                    .is_some_and(|(child, _)| child == child_id)
+            })
+            .map(|index| {
+                self.unpaired_calls
+                    .remove(index)
+                    .expect("indexed entry")
+                    .call_id
+            });
+        let matched_call = match candidate_call {
+            Some(call_id) => Some(call_id),
+            // A call still nominating a different child must not be consumed
+            // by this child's creation; it may pair when its own child is
+            // verified. Only candidate-free calls are fresh-spawn fallback.
+            None => self
+                .unpaired_calls
+                .iter()
+                .position(|c| c.candidate.is_none())
+                .map(|index| {
+                    self.unpaired_calls
+                        .remove(index)
+                        .expect("indexed entry")
+                        .call_id
+                }),
+        };
+        match matched_call {
             Some(call_id) => {
                 self.call_to_child
                     .insert(call_id.clone(), child_id.to_string());
@@ -505,7 +554,16 @@ pub fn track_event(
             if tracker.call_child(&p.base.id) == Some(child) {
                 return TrackerOutcome::default();
             }
-            pair_announce(tracker, &p.base.id, child, None)
+            // Progress is emitted by the executing tool itself, so the server
+            // has already accepted the child by the time it arrives.
+            let title = tracker
+                .unpaired_calls
+                .iter()
+                .find(|c| c.call_id == p.base.id)
+                .and_then(|c| c.candidate.as_ref())
+                .filter(|(candidate, _)| candidate == child)
+                .map(|(_, title)| title.clone());
+            pair_announce(tracker, &p.base.id, child, title.as_deref())
         }
         dto::SessionEvent::ToolSuccess(t) => terminal_call(tracker, &t.base.id),
         dto::SessionEvent::ToolFailed(t) => terminal_call(tracker, &t.base.id),
@@ -542,11 +600,30 @@ fn pair_from_input(
     if tracker.call_child(call_id).is_some() {
         return TrackerOutcome::default();
     }
-    if let Some(child) = input_session_id(input)
-        && links_child(parent_id, child)
-    {
-        let title = spawner_display_title("subagent", Some(input));
+    let Some(child) = input_session_id(input)
+        .filter(|candidate| !candidate.is_empty() && links_child(parent_id, candidate))
+    else {
+        return TrackerOutcome::default();
+    };
+    let title = spawner_display_title("subagent", Some(input));
+    let observed_spawner = tracker
+        .unpaired_calls
+        .iter()
+        .any(|c| c.call_id == call_id);
+    if observed_spawner && tracker.is_verified_child(child) {
         return pair_announce(tracker, call_id, child, Some(&title));
+    }
+    // Tool input is model-authored and published before the server validates
+    // the continuation, so it only registers a candidate on the observed
+    // spawner call: routing and permission forwarding stay disabled until a
+    // verified origin (a session.created for this parent, a replayed server
+    // child list, or the running tool's own progress) confirms the pairing.
+    if let Some(entry) = tracker
+        .unpaired_calls
+        .iter_mut()
+        .find(|c| c.call_id == call_id)
+    {
+        entry.candidate = Some((child.to_string(), title));
     }
     TrackerOutcome::default()
 }

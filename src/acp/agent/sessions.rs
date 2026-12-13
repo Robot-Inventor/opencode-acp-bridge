@@ -792,6 +792,14 @@ impl AgentService {
             tracing::debug!(parent = %parent_id, "replay: children discovery unavailable/failed — parent-only replay");
             return Vec::new();
         };
+        // The query is server-filtered by parent; tolerate an absent parentID
+        // but never a child whose parentID names another session.
+        children.retain(|child| {
+            child
+                .parentID
+                .as_deref()
+                .is_none_or(|parent| parent == parent_id)
+        });
         if children.is_empty() {
             return Vec::new();
         }
