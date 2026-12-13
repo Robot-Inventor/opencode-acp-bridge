@@ -58,21 +58,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn transport_error_is_unreachable() {
-        let rt = tokio::runtime::Runtime::new().expect("rt");
-        let err: ApiError = rt.block_on(async {
-            let e = reqwest::Client::new()
-                .get("http://127.0.0.1:1/")
-                .send()
-                .await
-                .expect_err("nothing listens on port 1");
-            ApiError::Transport {
-                method: "GET".into(),
-                path: "/api/config".into(),
-                source: e,
-            }
-        });
+    #[tokio::test]
+    async fn transport_error_is_unreachable() {
+        let err = ApiError::Transport {
+            method: "GET".into(),
+            path: "/api/config".into(),
+            source: crate::opencode::api::tests::connect_error().await,
+        };
         let e = classify_probe_error("http://127.0.0.1:1", &err);
         match e {
             ProbeError::Unreachable { url, .. } => assert_eq!(url, "http://127.0.0.1:1"),

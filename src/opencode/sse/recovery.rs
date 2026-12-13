@@ -18,6 +18,7 @@ pub(super) struct Recovery {
     failed_since: Option<u64>,
     reconnected: bool,
     recover_permissions: bool,
+    backoff_base: Duration,
     text: HashMap<(String, bool, u32), Text>,
     tools: HashMap<String, u8>,
     delivered: HashSet<String>,
@@ -38,10 +39,15 @@ struct Text {
 }
 
 impl Recovery {
-    pub(super) fn new(connected_at: Option<u64>, recover_permissions: bool) -> Self {
+    pub(super) fn new(
+        connected_at: Option<u64>,
+        recover_permissions: bool,
+        backoff_base: Duration,
+    ) -> Self {
         Self {
             connected_at,
             recover_permissions,
+            backoff_base,
             ..Self::default()
         }
     }
@@ -142,7 +148,7 @@ impl Recovery {
             && self.recover_permissions
             && let SessionEvent::PermissionAsked(asked) = &event
         {
-            return match pending_permissions(client, &asked.sessionID).await {
+            return match pending_permissions(client, &asked.sessionID, self.backoff_base).await {
                 Some(pending) => pending
                     .iter()
                     .any(|request| request["id"].as_str() == Some(&asked.id))
@@ -360,10 +366,12 @@ impl Recovery {
             .await;
 
         let recover_permissions = self.recover_permissions;
+        let backoff_base = self.backoff_base;
         let results = stream::iter(targets.into_iter().map(|(session, floor)| async move {
-            let records = Self::records(client, &session, since, floor.as_ref()).await;
+            let records =
+                Self::records(client, &session, since, floor.as_ref(), backoff_base).await;
             let permissions = if recover_permissions {
-                pending_permissions(client, &session).await
+                pending_permissions(client, &session, backoff_base).await
             } else {
                 Some(Vec::new())
             };
@@ -466,12 +474,13 @@ impl Recovery {
         session: &str,
         since: u64,
         floor: Option<&RecoveryFloor>,
+        backoff_base: Duration,
     ) -> Option<Vec<(dto::MessageRecord, Option<String>)>> {
         let mut records = Vec::new();
         let mut cursor = None;
         let mut seen = HashSet::new();
         'pages: loop {
-            let page = retry("messages", session, || async {
+            let page = retry("messages", session, backoff_base, || async {
                 Ok(client.message_page(session, cursor.as_deref()).await?)
             })
             .await?;
@@ -539,7 +548,7 @@ impl Recovery {
     ) {
         let mut parents: Vec<_> = targets.keys().cloned().collect();
         while let Some(parent) = parents.pop() {
-            let Some(children) = retry("child sessions", &parent, || async {
+            let Some(children) = retry("child sessions", &parent, self.backoff_base, || async {
                 Ok(client.list_children(&parent).await?)
             })
             .await
@@ -778,8 +787,12 @@ fn session_id(event: &SessionEvent) -> Option<&str> {
     }
 }
 
-async fn pending_permissions(client: &OpencodeClient, session: &str) -> Option<Vec<Value>> {
-    retry("permissions", session, || async {
+async fn pending_permissions(
+    client: &OpencodeClient,
+    session: &str,
+    backoff_base: Duration,
+) -> Option<Vec<Value>> {
+    retry("permissions", session, backoff_base, || async {
         Ok(client.list_permissions(session).await?)
     })
     .await
@@ -790,7 +803,12 @@ fn timestamp(time: Option<&Value>, field: &str) -> u64 {
         .unwrap_or_default()
 }
 
-async fn retry<T, F, Fut>(operation: &str, session: &str, mut request: F) -> Option<T>
+async fn retry<T, F, Fut>(
+    operation: &str,
+    session: &str,
+    backoff_base: Duration,
+    mut request: F,
+) -> Option<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
@@ -810,7 +828,7 @@ where
             Err(_) => tracing::warn!(%operation, %session, "session recovery request timed out"),
         }
         if attempt == 1 {
-            tokio::time::sleep(super::backoff(attempt)).await;
+            tokio::time::sleep(super::backoff_with_base(attempt, backoff_base)).await;
         }
     }
     None

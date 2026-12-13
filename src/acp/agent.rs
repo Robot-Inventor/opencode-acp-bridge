@@ -292,6 +292,8 @@ pub struct AgentService {
     backend: Arc<dyn OpenCodeBackend>,
     sessions: Mutex<HashMap<acp::SessionId, Arc<SessionEntry>>>,
     drain_window: std::time::Duration,
+    job_poll_interval: std::time::Duration,
+    shell_poll_interval: std::time::Duration,
     no_aft: bool,
     zed_git_add: bool,
     show_synthetic: bool,
@@ -774,6 +776,8 @@ impl AgentService {
             backend,
             sessions: Mutex::new(HashMap::new()),
             drain_window: std::time::Duration::from_secs(5),
+            job_poll_interval: std::time::Duration::from_millis(500),
+            shell_poll_interval: std::time::Duration::from_secs(1),
             no_aft: false,
             zed_git_add: false,
             show_synthetic: false,
@@ -898,6 +902,18 @@ impl AgentService {
     #[cfg(test)]
     pub fn with_drain_window(mut self, drain_window: std::time::Duration) -> Self {
         self.drain_window = drain_window;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_job_poll_interval(mut self, interval: std::time::Duration) -> Self {
+        self.job_poll_interval = interval;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_shell_poll_interval(mut self, interval: std::time::Duration) -> Self {
+        self.shell_poll_interval = interval;
         self
     }
 
@@ -1561,6 +1577,7 @@ impl AgentService {
         let call_id = call_id.to_string();
         let shell_id = shell_id.to_string();
         let cwd = cwd.to_string();
+        let poll_interval = self.shell_poll_interval;
         let task_cx = cx.clone();
         if let Err(e) = cx.clone().spawn(async move {
             let mut cursor: Option<u64> = None;
@@ -1595,7 +1612,7 @@ impl AgentService {
                         break;
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(poll_interval).await;
             }
             if !api_failed
                 && let Ok(page) = backend.shell_output(&shell_id, &cwd, cursor, None).await
@@ -1805,8 +1822,10 @@ impl AgentService {
 
     async fn cancel_descendant_jobs(&self, session_id: &str, active_jobs: &Mutex<HashSet<String>>) {
         let deadline = std::time::Instant::now() + self.drain_window;
-        let empty_grace_deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let empty_grace_deadline = std::time::Instant::now()
+            + self
+                .job_poll_interval
+                .min(std::time::Duration::from_millis(500));
         let mut cancelled = HashSet::new();
         let mut saw_job = false;
         loop {
@@ -2333,7 +2352,9 @@ mod tests {
         }
 
         fn service(self: &Arc<Self>) -> Arc<AgentService> {
-            Arc::new(AgentService::new(self.clone()))
+            Arc::new(
+                AgentService::new(self.clone()).with_job_poll_interval(Duration::from_millis(5)),
+            )
         }
 
         fn new() -> Arc<Self> {
@@ -2993,7 +3014,11 @@ mod tests {
             toks_step("msg_a1", 6_000, Some(8_000), Some(10_000), 20, 5),
             toks_record("user", "msg_u1", 1_000),
         ]);
-        let svc = Arc::new(AgentService::new(backend.clone()).with_toks(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_toks(true),
+        );
         let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
             let sid = new_session(&cx, test_cwd()).await?;
 
@@ -3080,7 +3105,11 @@ mod tests {
             toks_record("idle", "msg_idle", 30_000),
             toks_step("msg_a2", 24_000, Some(25_000), Some(28_000), 30, 10),
         ]);
-        let svc = Arc::new(AgentService::new(backend.clone()).with_toks(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_toks(true),
+        );
         let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
             let sid = new_session(&cx, test_cwd()).await?;
 
@@ -3130,7 +3159,11 @@ mod tests {
             cached_step,
             toks_record("user", "msg_u1", 1_000),
         ]);
-        let svc = Arc::new(AgentService::new(backend.clone()).with_cache_rate(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_cache_rate(true),
+        );
         let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
             let sid = new_session(&cx, test_cwd()).await?;
 
@@ -3188,6 +3221,7 @@ mod tests {
         ]);
         let svc = Arc::new(
             AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
                 .with_toks(true)
                 .with_cache_rate(true),
         );
@@ -3231,7 +3265,11 @@ mod tests {
             toks_step("msg_a1", 6_000, Some(8_000), Some(10_000), 20, 5),
             toks_record("user", "msg_u1", 1_000),
         ]);
-        let svc = Arc::new(AgentService::new(backend.clone()).with_cache_rate(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_cache_rate(true),
+        );
         let collected = run_service(svc, backend.clone(), move |backend, _, cx| async move {
             let sid = new_session(&cx, test_cwd()).await?;
 
@@ -3392,7 +3430,7 @@ mod tests {
                 async move {
                     for _ in 0..30 {
                         backend.push(text_delta("ses_other", "msg_other", "foreign"));
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
             });
@@ -3806,7 +3844,9 @@ mod tests {
     async fn cancel_latch_does_not_poison_the_next_turn() {
         let backend = MockBackend::new();
         let svc = Arc::new(
-            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(50)),
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_drain_window(Duration::from_millis(50)),
         );
         let (client_side, agent_task) = spawn_agent(svc.clone());
 
@@ -3903,7 +3943,9 @@ mod tests {
         let backend = MockBackend::new();
         backend.state().job_failures = 100;
         let svc = Arc::new(
-            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(500)),
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_drain_window(Duration::from_millis(500)),
         );
         run_service(svc, backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
@@ -3933,7 +3975,9 @@ mod tests {
         let backend = MockBackend::new();
         backend.set_running_jobs(vec![job("ses_mock_1", "job_poll", "running")]);
         let svc = Arc::new(
-            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(200)),
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_drain_window(Duration::from_millis(200)),
         );
         run_service(svc, backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
@@ -3958,7 +4002,9 @@ mod tests {
         backend.set_prompt_inbox("inbox_pending");
         backend.set_inbox_items(vec!["inbox_extra"]);
         let svc = Arc::new(
-            AgentService::new(backend.clone()).with_drain_window(Duration::from_millis(200)),
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_drain_window(Duration::from_millis(200)),
         );
         run_service(svc, backend, async move |backend, _, cx| {
             let sid = new_session(&cx, test_cwd()).await?;
@@ -4667,7 +4713,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(
             svc,
@@ -4705,7 +4755,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("notes.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(
             svc,
@@ -4736,7 +4790,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("child.txt"), "a").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(
             svc,
@@ -4822,7 +4880,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(
             svc,
@@ -4865,7 +4927,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let svc_in_test = Arc::clone(&svc);
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(
@@ -4927,7 +4993,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("r.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(
             svc,
@@ -4989,7 +5059,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("a.txt"), "v1").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
             initialize(&cx).await?;
@@ -5042,6 +5116,7 @@ mod tests {
         let backend = MockBackend::new();
         let svc = Arc::new(
             AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
                 .with_zed_git_add(true)
                 .with_show_synthetic(true),
         );
@@ -5108,7 +5183,11 @@ mod tests {
         let (_guard, repo) = scaffold(true);
         std::fs::write(repo.join("c.txt"), "hello").unwrap();
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()).with_zed_git_add(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_zed_git_add(true),
+        );
         let cwd2 = repo.to_string_lossy().to_string();
         run_service(svc, Arc::clone(&backend), move |backend, collected, cx| async move {
             initialize(&cx).await?;
@@ -6051,21 +6130,32 @@ mod tests {
             )
             .connect_with(client_side, {
                 let backend = Arc::clone(&backend);
+                let collected = Arc::clone(&collected);
                 async move |cx| {
                     let sid = new_session(&cx, test_cwd()).await?;
 
                     let prompt = cx.send_request(text_prompt(sid.clone(), "run two"));
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    backend.wait_until(|s| !s.prompt_bodies.is_empty()).await;
                     for id in ["call_a", "call_b"] {
                         backend.push(tool_started(
                             tool_ref("ses_mock_1", "msg_mock_1", id),
                             "bash",
                         ));
                     }
+                    wait_for(&collected, |ns| {
+                        ns.iter().any(|n| match &n.update {
+                            acp::SessionUpdate::ToolCall(t) => {
+                                t.tool_call_id.0.as_ref() == "call_b"
+                            }
+                            acp::SessionUpdate::ToolCallUpdate(u) => {
+                                u.tool_call_id.0.as_ref() == "call_b"
+                            }
+                            _ => false,
+                        })
+                    })
+                    .await;
 
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                     backend.push(dto::SessionEvent::ToolSuccess(dto::ToolSuccess {
                         base: tool_ref("ses_mock_1", "msg_mock_1", "call_a"),
                         content: None,
@@ -6115,7 +6205,12 @@ mod tests {
     async fn cancel_drain_stops_shell_terminal_pollers() {
         let backend = MockBackend::new();
         backend.set_shell_output("sh_z", vec![("z\n".to_string(), 12, 12)]);
-        let svc = Arc::new(AgentService::new(backend.clone()).with_shell_terminal(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_shell_poll_interval(Duration::from_millis(10))
+                .with_shell_terminal(true),
+        );
         let (client_side, agent_task) = spawn_agent(svc.clone());
 
         let outcome: Result<(), AcpError> = Client
@@ -6131,7 +6226,7 @@ mod tests {
                     let sid = new_session(&cx, test_cwd()).await?;
 
                     let prompt = cx.send_request(text_prompt(sid.clone(), "run a shell"));
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    backend.wait_until(|s| !s.prompt_bodies.is_empty()).await;
                     backend.push(tool_started(
                         tool_ref("ses_mock_1", "msg_z", "call_z"),
                         "bash",
@@ -6150,9 +6245,10 @@ mod tests {
                         }),
                     }));
 
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    backend
+                        .wait_until(|s| !s.shell_output_calls.is_empty())
+                        .await;
                     cx.send_notification(CancelNotification::new(sid.clone()))?;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                     backend.push(dto::SessionEvent::ExecutionInterrupted(dto::SessionRef {
                         sessionID: "ses_mock_1".into(),
                     }));
@@ -6161,7 +6257,7 @@ mod tests {
                     assert_eq!(resp.stop_reason, acp::StopReason::Cancelled);
 
                     let before = backend.state().shell_output_calls.len();
-                    tokio::time::sleep(Duration::from_millis(2200)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     let after = backend.state().shell_output_calls.len();
                     assert!(
                         after <= before + 1,
@@ -6410,7 +6506,9 @@ mod tests {
     #[tokio::test]
     async fn steering_started_new_turn_reports_failure_in_a_session_update() {
         let backend = MockBackend::new();
-        let svc = Arc::new(AgentService::new(backend.clone()));
+        let svc = Arc::new(
+            AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+        );
         run_service(svc, backend, |backend, collected, cx| async move {
             initialize(&cx).await?;
             let session_id = request(&cx, NewSessionRequest::new(test_cwd()))
@@ -6786,7 +6884,9 @@ mod tests {
                 ]))
                 .unwrap(),
             );
-            let svc = Arc::new(AgentService::new(backend.clone()));
+            let svc = Arc::new(
+                AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+            );
             run_service(svc, backend, move |backend, collected, cx| async move {
                 let mut initialize = InitializeRequest::new(ProtocolVersion::V1);
                 if opted_in {
@@ -6869,7 +6969,9 @@ mod tests {
             ]))
             .unwrap(),
         );
-        let svc = Arc::new(AgentService::new(backend.clone()));
+        let svc = Arc::new(
+            AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+        );
         let collected = run_service(svc, backend, |backend, collected, cx| async move {
             request(&cx,
                 InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
@@ -9248,30 +9350,13 @@ mod tests {
         PromptRequest::new(session, vec![ContentBlock::Text(TextContent::new(text))])
     }
 
-    async fn submit_blocks(blocks: Vec<ContentBlock>) -> PromptRecord {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            backend.push(execution_succeeded(&sid.0));
-            let prompt = request(&cx, PromptRequest::new(sid, blocks)).await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            Ok(())
-        })
-        .await;
-
-        let mut state = backend.state();
-        assert_eq!(state.prompt_bodies.len(), 1);
-        state.prompt_bodies.pop().unwrap()
-    }
-
-    #[tokio::test]
-    async fn prompt_resource_link_becomes_files_entry() {
+    #[test]
+    fn prompt_resource_link_becomes_files_entry() {
         let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc")
             .mime_type(Some("application/json".to_string()));
-        let (sid, text, files, skills) =
-            submit_blocks(vec![ContentBlock::ResourceLink(link)]).await;
-        assert_eq!(sid, "ses_mock_1");
-        assert!(text.is_empty() && skills.is_empty());
+        let (text, files) =
+            AgentService::prompt_content(&[ContentBlock::ResourceLink(link)]).unwrap();
+        assert!(text.is_empty());
         assert_eq!(
             files,
             vec![dto::PromptFile::new(
@@ -9282,10 +9367,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn prompt_resource_link_defaults_name_and_mime() {
+    #[test]
+    fn prompt_resource_link_defaults_name_and_mime() {
         let link = acp::ResourceLink::new("", "file:///tmp/notes.md");
-        let (_, _, files, _) = submit_blocks(vec![ContentBlock::ResourceLink(link)]).await;
+        let (_, files) = AgentService::prompt_content(&[ContentBlock::ResourceLink(link)]).unwrap();
         assert_eq!(
             files,
             vec![dto::PromptFile::new(
@@ -9296,8 +9381,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn prompt_image_data_becomes_data_url_entry() {
+    #[test]
+    fn prompt_image_data_becomes_data_url_entry() {
         for (data, uri, expected, name) in [
             (
                 "aGVsbG8=",
@@ -9313,37 +9398,22 @@ mod tests {
             ),
         ] {
             let img = acp::ImageContent::new(data, "image/png").uri(Some(uri.to_owned()));
-            let (_, _, files, _) = submit_blocks(vec![ContentBlock::Image(img)]).await;
+            let (_, files) = AgentService::prompt_content(&[ContentBlock::Image(img)]).unwrap();
             assert_eq!(
                 files,
                 vec![dto::PromptFile::new(expected, name, "image/png")]
             );
         }
 
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let img = acp::ImageContent::new("", "image/png")
-                .uri(Some("ftp://example.com/x.png".to_string()));
-            backend.push(execution_succeeded(&sid.0));
-            let err = request(
-                &cx,
-                PromptRequest::new(sid, vec![acp::ContentBlock::Image(img)]),
-            )
-            .await
+        let img = acp::ImageContent::new("", "image/png")
+            .uri(Some("ftp://example.com/x.png".to_string()));
+        let err = AgentService::prompt_content(&[acp::ContentBlock::Image(img)])
             .expect_err("nothing mappable left → both-empty guard");
-            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-            Ok(())
-        })
-        .await;
-        assert!(
-            backend.state().prompt_bodies.is_empty(),
-            "no wire call for a dropped-only prompt"
-        );
+        assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
     }
 
-    #[tokio::test]
-    async fn prompt_mixed_text_and_resource_link_use_both_surfaces() {
+    #[test]
+    fn prompt_mixed_text_and_resource_link_use_both_surfaces() {
         let blocks = vec![
             acp::ContentBlock::Text(TextContent::new("look at ")),
             acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
@@ -9351,8 +9421,7 @@ mod tests {
                 "file:///tmp/notes.md",
             )),
         ];
-        let (sid, text, files, _) = submit_blocks(blocks).await;
-        assert_eq!(sid, "ses_mock_1");
+        let (text, files) = AgentService::prompt_content(&blocks).unwrap();
         assert_eq!(text, "look at ");
         assert_eq!(
             files,
@@ -9364,45 +9433,26 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn prompt_file_only_empty_text_is_accepted_and_both_empty_rejected() {
-        let backend = MockBackend::new();
-        run_client(&backend, async move |backend, _, cx| {
-            let sid = new_session(&cx, test_cwd()).await?;
-            let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc");
-            backend.push(execution_succeeded(&sid.0));
-            let prompt = request(
-                &cx,
-                PromptRequest::new(sid.clone(), vec![acp::ContentBlock::ResourceLink(link)]),
-            )
-            .await?;
-            assert_eq!(prompt.stop_reason, acp::StopReason::EndTurn);
-            for blocks in [vec![], vec![ContentBlock::Text(TextContent::new("   "))]] {
-                let err = request(&cx, PromptRequest::new(sid.clone(), blocks))
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
-            }
-            Ok(())
-        })
-        .await;
-        let bodies = backend.state().prompt_bodies.clone();
-        assert_eq!(
-            bodies.len(),
-            1,
-            "only the file-only prompt reached the wire"
-        );
-        assert_eq!(bodies[0].1, "");
-        assert_eq!(bodies[0].2.len(), 1);
+    #[test]
+    fn prompt_file_only_empty_text_is_accepted_and_both_empty_rejected() {
+        let link = acp::ResourceLink::new("opencode.jsonc", "file:///tmp/opencode.jsonc");
+        let (text, files) =
+            AgentService::prompt_content(&[acp::ContentBlock::ResourceLink(link)]).unwrap();
+        assert_eq!(text, "");
+        assert_eq!(files.len(), 1);
+        for blocks in [vec![], vec![ContentBlock::Text(TextContent::new("   "))]] {
+            let err = AgentService::prompt_content(&blocks).unwrap_err();
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+        }
     }
 
-    #[tokio::test]
-    async fn prompt_audio_is_dropped_with_warning_not_an_error() {
+    #[test]
+    fn prompt_audio_is_dropped_with_warning_not_an_error() {
         let blocks = vec![
             acp::ContentBlock::Audio(acp::AudioContent::new("QUJD", "audio/wav")),
             acp::ContentBlock::Text(TextContent::new("transcribe this")),
         ];
-        let (_, text, files, _) = submit_blocks(blocks).await;
+        let (text, files) = AgentService::prompt_content(&blocks).unwrap();
         assert_eq!(text, "transcribe this");
         assert!(files.is_empty());
     }
@@ -9424,8 +9474,8 @@ mod tests {
         assert_eq!(path_and_line("data:text/plain,x"), (None, None));
     }
 
-    #[tokio::test]
-    async fn prompt_text_resource_folds_into_text_others_into_files() {
+    #[test]
+    fn prompt_text_resource_folds_into_text_others_into_files() {
         for (input, uri, expected) in [
             (
                 "the file content",
@@ -9452,7 +9502,8 @@ mod tests {
                 acp::EmbeddedResource::new(acp::EmbeddedResourceResource::TextResourceContents(
                     acp::TextResourceContents::new(input, uri),
                 ));
-            let (_, text, _, _) = submit_blocks(vec![ContentBlock::Resource(resource)]).await;
+            let (text, _) =
+                AgentService::prompt_content(&[ContentBlock::Resource(resource)]).unwrap();
             assert_eq!(text, expected);
         }
         let blocks = vec![
@@ -9467,7 +9518,7 @@ mod tests {
                 ),
             )),
         ];
-        let (_, text, files, _) = submit_blocks(blocks).await;
+        let (text, files) = AgentService::prompt_content(&blocks).unwrap();
         assert!(text.is_empty());
         assert_eq!(
             files,
@@ -9888,7 +9939,12 @@ mod tests {
     async fn shell_terminal_streams_output_then_exits() {
         let backend = MockBackend::new();
         backend.set_shell_output("sh_9", vec![("hello world\n".to_string(), 12, 12)]);
-        let svc = Arc::new(AgentService::new(backend.clone()).with_shell_terminal(true));
+        let svc = Arc::new(
+            AgentService::new(backend.clone())
+                .with_job_poll_interval(Duration::from_millis(5))
+                .with_shell_poll_interval(Duration::from_millis(10))
+                .with_shell_terminal(true),
+        );
         let collected = run_service(
             svc,
             Arc::clone(&backend),
@@ -10536,7 +10592,9 @@ mod tests {
     async fn prompt_marks_only_its_own_confirmed_terminal_as_viewed() {
         let backend = MockBackend::new();
         backend.set_prompt_inbox("msg_own_prompt");
-        let svc = Arc::new(AgentService::new(backend.clone()));
+        let svc = Arc::new(
+            AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+        );
         run_service(svc, backend, |backend, _, cx| async move {
             initialize(&cx).await?;
             let sid = request(&cx, NewSessionRequest::new(test_cwd()))

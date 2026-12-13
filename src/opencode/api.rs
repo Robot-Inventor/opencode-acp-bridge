@@ -750,6 +750,18 @@ pub(crate) mod tests {
         OpencodeClient::new("http://127.0.0.1:44041", "test123").expect("valid base url")
     }
 
+    pub(crate) async fn connect_error() -> reqwest::Error {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(50))
+            .build()
+            .expect("client builds")
+            .get("http://10.255.255.1/")
+            .send()
+            .await
+            .expect_err("unroutable address fails connecting")
+    }
+
     #[test]
     fn rejects_malformed_base_url() {
         let err = OpencodeClient::new("not a url", "x").unwrap_err();

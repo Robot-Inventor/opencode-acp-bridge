@@ -161,7 +161,7 @@ impl AgentService {
         }
     }
 
-    fn prompt_content(
+    pub(super) fn prompt_content(
         blocks: &[acp::ContentBlock],
     ) -> Result<(String, Vec<dto::PromptFile>), AcpError> {
         let mut text = String::new();
@@ -412,10 +412,8 @@ impl AgentService {
                                 let Some(probe) = probe else {
                                     tracing::warn!(session = %req.session_id, "completion probe timed out");
                                     previously_quiet = false;
-                                    job_poll_deadline = Some(
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_millis(500),
-                                    );
+                                    job_poll_deadline =
+                                        Some(std::time::Instant::now() + self.job_poll_interval);
                                     continue;
                                 };
                                 if let Ok(jobs) = &probe.jobs {
@@ -439,10 +437,8 @@ impl AgentService {
                                  let quiet = probe.is_quiet(&relevant_sessions);
                                  if !quiet || !previously_quiet {
                                      previously_quiet = quiet;
-                                    job_poll_deadline = Some(
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_millis(500),
-                                     );
+                                    job_poll_deadline =
+                                        Some(std::time::Instant::now() + self.job_poll_interval);
                                      continue;
                                  }
                                  if let Ok(Some(event)) = tokio::time::timeout(
@@ -498,8 +494,7 @@ impl AgentService {
                 waiting_for_recovery = true;
                 if !draining && state.has_open_compaction() {
                     previously_quiet = false;
-                    job_poll_deadline =
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                    job_poll_deadline = Some(std::time::Instant::now() + self.job_poll_interval);
                 }
                 continue;
             }

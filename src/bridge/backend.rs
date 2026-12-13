@@ -396,6 +396,7 @@ impl OpenCodeBackend for HttpBackend {
                 attached,
                 move || conn.client().expect("OpenCode connection was initialized"),
                 false,
+                std::time::Duration::from_secs(1),
             )
             .await?)
         })
@@ -966,12 +967,13 @@ mod tests {
     fn flaky_op(
         calls: Arc<AtomicUsize>,
     ) -> impl AsyncFn(OpencodeClient) -> Result<(), anyhow::Error> {
-        async move |client: OpencodeClient| match calls.fetch_add(1, Ordering::SeqCst) {
-            0 => Err(client
-                .pending_jobs("ses_x")
-                .await
-                .expect_err("the dead-port call fails to connect")
-                .into()),
+        async move |_client: OpencodeClient| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(ApiError::Transport {
+                method: "GET".into(),
+                path: "/api/x".into(),
+                source: crate::opencode::api::tests::connect_error().await,
+            }
+            .into()),
             _ => Ok(()),
         }
     }

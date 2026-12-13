@@ -99,10 +99,15 @@ async fn event_response(client: &OpencodeClient) -> Result<reqwest::Response, Ap
 }
 
 pub(crate) fn backoff(attempt: u32) -> Duration {
-    let secs = 2u64
+    backoff_with_base(attempt, Duration::from_secs(1))
+}
+
+pub(crate) fn backoff_with_base(attempt: u32, base: Duration) -> Duration {
+    let factor = 2u32
         .saturating_pow(attempt.saturating_sub(1))
-        .min(BACKOFF_CAP_SECS);
-    Duration::from_secs(secs.max(1))
+        .min(BACKOFF_CAP_SECS as u32)
+        .max(1);
+    base * factor
 }
 
 enum State {
@@ -125,6 +130,7 @@ pub async fn event_stream(
         Arc::new(move |_| vec![(session_id.clone(), None)]),
         move || client.clone(),
         true,
+        Duration::from_secs(1),
     )
     .await
 }
@@ -134,6 +140,7 @@ pub(crate) async fn event_stream_with(
     attached: crate::acp::agent::AttachedSessions,
     current_client: impl Fn() -> OpencodeClient + Send + 'static,
     recover_permissions: bool,
+    backoff_base: Duration,
 ) -> Result<Pin<Box<dyn Stream<Item = SessionEvent> + Send>>, ApiError> {
     let inner = open_event_stream(&client).await?;
     let connected_at = SystemTime::now()
@@ -145,7 +152,7 @@ pub(crate) async fn event_stream_with(
         stream::unfold(
             (
                 State::Streaming { inner },
-                recovery::Recovery::new(connected_at, recover_permissions),
+                recovery::Recovery::new(connected_at, recover_permissions, backoff_base),
                 VecDeque::new(),
                 Instant::now(),
                 None,
@@ -161,7 +168,7 @@ pub(crate) async fn event_stream_with(
                     let (next_state, item) = match state {
                         State::Connect { attempt } => {
                             if attempt > 0 {
-                                let delay = backoff(attempt);
+                                let delay = backoff_with_base(attempt, backoff_base);
                                 warn!(
                                     attempt,
                                     delay_ms = delay.as_millis(),
@@ -379,6 +386,7 @@ mod tests {
                 }),
                 move || client.clone(),
                 true,
+                Duration::from_millis(1),
             )
             .await
             .unwrap();

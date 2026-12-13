@@ -88,6 +88,14 @@ fn worktree_top(cwd: &Path) -> Option<PathBuf> {
 }
 
 pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome {
+    stage_paths_with_retry_delay(cwd, files, STAGING_RETRY_DELAY).await
+}
+
+async fn stage_paths_with_retry_delay(
+    cwd: &Path,
+    files: &HashSet<String>,
+    retry_delay: std::time::Duration,
+) -> StagingOutcome {
     let Some(top) = worktree_top(cwd) else {
         tracing::warn!(cwd = %cwd.display(), "zed-git-add: pre-check failed — cwd is not inside a git work tree");
         return StagingOutcome::PrecheckFailed;
@@ -168,7 +176,7 @@ pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome 
             }
         }
         if attempt < STAGING_ATTEMPTS {
-            tokio::time::sleep(STAGING_RETRY_DELAY).await;
+            tokio::time::sleep(retry_delay).await;
         }
     }
     StagingOutcome::Failed
@@ -344,11 +352,12 @@ pub(crate) mod tests {
         let mut state = GitAddState::default();
         state.add("a.txt");
         std::fs::write(repo.join(".git/index.lock"), "held by another process").unwrap();
+        let retry_delay = std::time::Duration::from_millis(10);
         let started = std::time::Instant::now();
-        let outcome = stage_paths(&repo, state.pending()).await;
+        let outcome = stage_paths_with_retry_delay(&repo, state.pending(), retry_delay).await;
         assert_eq!(outcome, StagingOutcome::Failed);
         assert!(
-            started.elapsed() >= STAGING_RETRY_DELAY * (STAGING_ATTEMPTS as u32 - 1),
+            started.elapsed() >= retry_delay * (STAGING_ATTEMPTS as u32 - 1),
             "retried with the configured delay"
         );
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
