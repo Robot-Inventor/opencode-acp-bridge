@@ -20,13 +20,21 @@ pub(super) struct HttpRelay {
     client: reqwest::Client,
     url: String,
     headers: Vec<(String, String)>,
+    name: String,
     state: Mutex<State>,
+    handshake: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct State {
     session: Option<String>,
     protocol: Option<String>,
+    /// The last `initialize` the MCP client sent, replayed to open a fresh
+    /// remote session once the old one expires.
+    initialize: Option<String>,
+    /// Set when the remote forgot the session (404); the next request
+    /// re-initializes before it is sent.
+    needs_handshake: bool,
 }
 
 impl HttpRelay {
@@ -42,8 +50,34 @@ impl HttpRelay {
                 .expect("reqwest ClientBuilder::build only fails on malformed TLS config"),
             url: server.url.clone(),
             headers: server.headers.clone(),
+            name: server.name.clone(),
             state: Mutex::default(),
+            handshake: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn post(
+        &self,
+        message: &str,
+        session: Option<&str>,
+        protocol: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(message.to_owned());
+        for (name, value) in &self.headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        if let Some(protocol) = protocol {
+            request = request.header("MCP-Protocol-Version", protocol);
+        }
+        request
     }
 
     /// POSTs one JSON-RPC message and returns the messages the server produced
@@ -59,37 +93,124 @@ impl HttpRelay {
         // response opencode sends for a server-initiated request is relayed
         // like a notification.
         let request_id = parsed.get("method").and_then(|_| parsed.get("id")).cloned();
-        let (session, protocol) = {
-            let state = self.state.lock().expect("relay state lock");
-            (state.session.clone(), state.protocol.clone())
+        let mut messages = if method == "initialize" {
+            self.state.lock().expect("relay state lock").initialize = Some(message.to_owned());
+            Vec::new()
+        } else {
+            self.ensure_handshake().await?
         };
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .body(message.to_owned());
-        for (name, value) in &self.headers {
-            request = request.header(name.as_str(), value.as_str());
+        let (session, protocol) = self.session_state();
+        let response = self
+            .post(message, session.as_deref(), protocol.as_deref())
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+
+            if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+                // The remote restarted or forgot the session: open a fresh one
+                // before the next request instead of failing it forever. A
+                // late 404 must not clobber a session another request already
+                // re-established.
+                let mut state = self.state.lock().expect("relay state lock");
+                if state.session == session {
+                    state.session = None;
+                    state.protocol = None;
+                    state.needs_handshake = true;
+                    drop(state);
+                    tracing::info!(
+                        server = %self.name,
+                        "the remote MCP session expired; re-initializing on the next request"
+                    );
+                }
+            }
+            return Err(anyhow::anyhow!(
+                "the MCP server answered {}",
+                describe_failure(status, &body)
+            ));
         }
-        if let Some(session) = &session {
-            request = request.header("Mcp-Session-Id", session.as_str());
-        }
-        if let Some(protocol) = &protocol {
-            request = request.header("MCP-Protocol-Version", protocol.as_str());
-        }
-        let response = request.send().await?;
         if let Some(session) = response.headers().get("Mcp-Session-Id")
             && let Some(session) = session.to_str().ok()
         {
             self.state.lock().expect("relay state lock").session = Some(session.to_owned());
         }
+        messages.extend(self.answer(response, &method, &request_id).await?);
+        if method == "initialize" {
+            self.state.lock().expect("relay state lock").needs_handshake = false;
+        }
+        Ok(messages)
+    }
+
+    fn session_state(&self) -> (Option<String>, Option<String>) {
+        let state = self.state.lock().expect("relay state lock");
+        (state.session.clone(), state.protocol.clone())
+    }
+
+    /// Replays the cached `initialize` (and `notifications/initialized`) to
+    /// open a fresh remote session after the old session id expired, returning
+    /// the messages the server put on the initialize reply stream.
+    async fn ensure_handshake(&self) -> anyhow::Result<Vec<String>> {
+        let _guard = self.handshake.lock().await;
+        let (needed, initialize) = {
+            let state = self.state.lock().expect("relay state lock");
+            (state.needs_handshake, state.initialize.clone())
+        };
+        if !needed {
+            return Ok(Vec::new());
+        }
+        let Some(initialize) = initialize else {
+            return Ok(Vec::new());
+        };
+        let id = serde_json::from_str::<Value>(&initialize)
+            .ok()
+            .and_then(|value| value.get("id").cloned());
+        let response = self.post(&initialize, None, None).send().await?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            let body: String = body.trim().chars().take(500).collect();
-            return Err(anyhow::anyhow!("the MCP server answered {status}: {body}"));
+
+            anyhow::bail!(
+                "re-initializing the MCP session failed: {}",
+                describe_failure(status, &body)
+            );
         }
+        if let Some(session) = response.headers().get("Mcp-Session-Id")
+            && let Some(session) = session.to_str().ok()
+        {
+            self.state.lock().expect("relay state lock").session = Some(session.to_owned());
+        }
+        let messages = self.answer(response, "initialize", &id).await?;
+        let (session, protocol) = self.session_state();
+        let initialized =
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                .to_string();
+        let response = self
+            .post(&initialized, session.as_deref(), protocol.as_deref())
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+
+            anyhow::bail!(
+                "re-initializing the MCP session failed: {}",
+                describe_failure(status, &body)
+            );
+        }
+        self.state.lock().expect("relay state lock").needs_handshake = false;
+        tracing::info!(server = %self.name, "the remote MCP session was re-initialized");
+        Ok(messages)
+    }
+
+    /// Reads the reply to a successful POST: SSE events or a JSON body, with
+    /// the reply's shape checked against the request.
+    async fn answer(
+        &self,
+        response: reqwest::Response,
+        method: &str,
+        request_id: &Option<Value>,
+    ) -> anyhow::Result<Vec<String>> {
         let streaming = response
             .headers()
             .get("Content-Type")
@@ -122,7 +243,7 @@ impl HttpRelay {
                 }
                 let answered = answer
                     .as_ref()
-                    .is_some_and(|value| answers(value, &request_id));
+                    .is_some_and(|value| answers(value, request_id));
                 messages.push(event.data);
                 if answered {
                     return Ok(messages);
@@ -148,7 +269,7 @@ impl HttpRelay {
             self.remember_protocol(value);
         }
         match &reply {
-            Ok(value) if request_id.is_none() || answers(value, &request_id) => {}
+            Ok(value) if request_id.is_none() || answers(value, request_id) => {}
             Ok(_) => {
                 return Err(anyhow::anyhow!(
                     "the MCP server answered a request with another message"
@@ -177,6 +298,12 @@ impl HttpRelay {
             state.protocol = Some(protocol.to_owned());
         }
     }
+}
+
+/// A failed response rendered for an error message, body truncated.
+fn describe_failure(status: reqwest::StatusCode, body: &str) -> String {
+    let body: String = body.trim().chars().take(500).collect();
+    format!("{status}: {body}")
 }
 
 /// Whether `value` is this request's response: same id and no method (a

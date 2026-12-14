@@ -305,19 +305,43 @@ impl ClientMcpRegistry {
     }
 
     /// Connects the first client MCP socket and starts hosting `server` behind
-    /// it; the returned task owns everything, and aborting it detaches.
+    /// it; the returned task owns everything, and aborting it detaches. A
+    /// failed first connect is retried by the pump within the same budget as a
+    /// dropped socket, so a briefly unreachable opencode does not leave the
+    /// tools out until the next session setup.
     async fn spawn_pump(
         &self,
         target: &Target,
         server: &ClientServer,
         sender: Arc<dyn McpMessageSender>,
     ) -> anyhow::Result<JoinHandle<()>> {
-        let socket = connect_socket(target).await?;
+        // A URL/scheme error can never succeed; fail it here instead of
+        // retrying it like a transient connection failure.
+        ws_endpoint(&target.base_url, &target.name, &target.directory)?;
+        let socket = match connect_socket(target).await {
+            Ok(socket) => Some(socket),
+            Err(error) => {
+                tracing::warn!(
+                    server = %target.name,
+                    %error,
+                    "the first client MCP connect failed; retrying in the background"
+                );
+                None
+            }
+        };
         Ok(match server {
             ClientServer::Stdio(server) => {
-                let child = McpChild::spawn(server, &target.directory).map_err(|error| {
-                    anyhow::anyhow!("spawning {}: {error}", server.command.display())
-                })?;
+                // The child is only spawned once a socket exists, so an
+                // unreachable opencode never leaves it running with undrained
+                // pipes; a broken command then fails inside the pump.
+                let child = match &socket {
+                    Some(_) => {
+                        Some(McpChild::spawn(server, &target.directory).map_err(|error| {
+                            anyhow::anyhow!("spawning {}: {error}", server.command.display())
+                        })?)
+                    }
+                    None => None,
+                };
                 tokio::spawn(pump_stdio(target.clone(), server.clone(), socket, child))
             }
             ClientServer::Http(server) => {
@@ -385,53 +409,71 @@ fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<re
     Ok(url)
 }
 
-/// Keeps one stdio server and one socket paired, reopening the socket with a
-/// fresh child for as long as the budget lasts.
-async fn pump_stdio(target: Target, server: StdioServer, mut socket: Socket, mut child: McpChild) {
+/// Keeps one stdio server and one socket paired, reopening the socket for as
+/// long as the budget lasts. A missing socket (the first connect failed) is
+/// opened the same way; a reconnect spawns a fresh child only once its socket
+/// exists, so an orphaned child never waits or blocks on its pipes.
+async fn pump_stdio(
+    target: Target,
+    server: StdioServer,
+    mut socket: Option<Socket>,
+    mut child: Option<McpChild>,
+) {
     let mut reconnects_left = RECONNECT_ATTEMPTS;
     loop {
+        if socket.is_none() {
+            match reopen(&target, &mut reconnects_left).await {
+                Some(opened) => socket = Some(opened),
+                None => break,
+            }
+        }
+        if child.is_none() {
+            child = match McpChild::spawn(&server, &target.directory) {
+                Ok(fresh) => Some(fresh),
+                Err(error) => {
+                    tracing::warn!(
+                        server = %target.name,
+                        error = %error,
+                        command = %server.command.display(),
+                        "respawning the client MCP server failed"
+                    );
+                    break;
+                }
+            };
+        }
+        let mut current = socket.take().expect("socket is present");
+        let mut current_child = child.take().expect("child is present");
         let opened = tokio::time::Instant::now();
-        match stdio::pipe(&target.name, &mut child, &mut socket).await {
+        let end = stdio::pipe(&target.name, &mut current_child, &mut current).await;
+        match end {
             PipeEnd::Child => break,
             PipeEnd::Socket => {}
         }
         if opened.elapsed() >= HEALTHY_SOCKET {
             reconnects_left = RECONNECT_ATTEMPTS;
         }
-        let Some(reconnected) = reopen(&target, &mut reconnects_left).await else {
-            break;
-        };
-        socket = reconnected;
-        child = match McpChild::spawn(&server, &target.directory) {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                tracing::warn!(
-                    server = %target.name,
-                    error = %error,
-                    command = %server.command.display(),
-                    "respawning the client MCP server failed"
-                );
-                break;
-            }
-        };
     }
 }
 
 /// Reopens the socket behind a remote HTTP server after it dropped; the remote
-/// session starts over on the next initialize.
-async fn pump_http(target: Target, server: HttpServer, mut socket: Socket) {
+/// session starts over on the next initialize. A missing socket (the first
+/// connect failed) is opened the same way.
+async fn pump_http(target: Target, server: HttpServer, mut socket: Option<Socket>) {
     let mut reconnects_left = RECONNECT_ATTEMPTS;
     loop {
+        if socket.is_none() {
+            match reopen(&target, &mut reconnects_left).await {
+                Some(opened) => socket = Some(opened),
+                None => break,
+            }
+        }
+        let mut current = socket.take().expect("socket is present");
         let opened = tokio::time::Instant::now();
         let relay = Arc::new(HttpRelay::new(&server));
-        http::relay(&target.name, relay, &mut socket).await;
+        http::relay(&target.name, relay, &mut current).await;
         if opened.elapsed() >= HEALTHY_SOCKET {
             reconnects_left = RECONNECT_ATTEMPTS;
         }
-        let Some(reconnected) = reopen(&target, &mut reconnects_left).await else {
-            break;
-        };
-        socket = reconnected;
     }
 }
 
@@ -446,7 +488,7 @@ async fn reopen(target: &Target, reconnects_left: &mut u32) -> Option<Socket> {
                     server = %target.name,
                     %error,
                     remaining = *reconnects_left,
-                    "reopening the client MCP socket failed; retrying"
+                    "opening the client MCP socket failed; retrying"
                 );
             }
         }
@@ -463,26 +505,29 @@ async fn reopen(target: &Target, reconnects_left: &mut u32) -> Option<Socket> {
 async fn pump_acp(
     target: Target,
     server: AcpServer,
-    mut socket: Socket,
+    mut socket: Option<Socket>,
     transport: AcpTransport,
     mut notifications: tokio::sync::mpsc::UnboundedReceiver<acp_schema::MessageMcpNotification>,
 ) {
     let mut reconnects_left = RECONNECT_ATTEMPTS;
     loop {
+        if socket.is_none() {
+            match reopen(&target, &mut reconnects_left).await {
+                Some(opened) => socket = Some(opened),
+                None => break,
+            }
+        }
+        let mut current = socket.take().expect("socket is present");
         let opened = tokio::time::Instant::now();
         let relay = Arc::new(acp::AcpRelay::new(
             server.server_id.clone(),
             server.name.clone(),
             transport.clone(),
         ));
-        let _ = acp::relay(&target.name, relay, &mut socket, &mut notifications).await;
+        let _ = acp::relay(&target.name, relay, &mut current, &mut notifications).await;
         if opened.elapsed() >= HEALTHY_SOCKET {
             reconnects_left = RECONNECT_ATTEMPTS;
         }
-        let Some(reconnected) = reopen(&target, &mut reconnects_left).await else {
-            break;
-        };
-        socket = reconnected;
     }
 }
 

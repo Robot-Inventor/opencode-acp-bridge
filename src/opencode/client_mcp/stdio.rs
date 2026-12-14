@@ -11,12 +11,14 @@ use super::{PipeEnd, Socket, StdioServer};
 
 /// A spawned MCP server. On Windows the direct child can be a batch shim that
 /// hosts the real server as a grandchild, so the whole process tree is put in
-/// a job object that kills it when the handle drops. On Unix only the direct
-/// child is killed; wrapper grandchildren (`npx`) rely on stdin EOF.
+/// a job object that kills it when the handle drops. On Unix the child leads
+/// its own process group, so dropping it kills the wrapper's whole tree too.
 pub(super) struct McpChild {
     child: Child,
     #[cfg(windows)]
     _job: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(unix)]
+    group: Option<i32>,
 }
 
 impl McpChild {
@@ -42,6 +44,8 @@ impl McpChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let child = cmd.spawn()?;
         #[cfg(windows)]
         let _job = match job_kill_on_close(&child) {
@@ -55,11 +59,29 @@ impl McpChild {
                 None
             }
         };
+        #[cfg(unix)]
+        let group = child.id().map(|pid| pid as i32);
         Ok(Self {
             child,
             #[cfg(windows)]
             _job,
+            #[cfg(unix)]
+            group,
         })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for McpChild {
+    fn drop(&mut self) {
+        if let Some(group) = self.group {
+            // The child leads its own process group; kill the wrapper's whole
+            // tree, matching the Windows job object. An already-empty group
+            // just reports ESRCH.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
     }
 }
 

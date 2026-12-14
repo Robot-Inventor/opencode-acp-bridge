@@ -340,8 +340,9 @@ impl McpMessageSender for TestProvider {
 /// A minimal Streamable HTTP MCP server: JSON-RPC in the POST body, JSON or
 /// SSE back, an `Mcp-Session-Id` and the negotiated protocol version that
 /// later requests must repeat, and the `x-api-key` header the declaration
-/// carries. Tools named `explode`, `dropped`, and `redirect` exercise the
-/// failure paths; the redirect target counts the requests it receives.
+/// carries. Tools named `explode`, `dropped`, `redirect`, `empty`, `mismatch`,
+/// `garbage`, and `expire` exercise the failure paths; the redirect target
+/// counts the requests it receives.
 async fn serve_fake_http_mcp(
     events: Events,
     api_key: &str,
@@ -365,20 +366,40 @@ async fn serve_fake_http_mcp(
     }
     let api_key = api_key.to_string();
     let redirect_url = format!("http://127.0.0.1:{target_port}/elsewhere");
+    let session = Arc::new(Mutex::new(SessionState {
+        current: String::new(),
+        next: 1,
+    }));
     tokio::spawn(async move {
         while let Ok((mut stream, _addr)) = listener.accept().await {
             let events = events.clone();
             let api_key = api_key.clone();
             let redirect_url = redirect_url.clone();
+            let session = Arc::clone(&session);
             tokio::spawn(async move {
                 let Some(request) = read_http_request(&mut stream).await else {
                     return;
                 };
-                answer_mcp(&mut stream, request, &events, &api_key, &redirect_url).await;
+                answer_mcp(
+                    &mut stream,
+                    request,
+                    &events,
+                    &api_key,
+                    &redirect_url,
+                    &session,
+                )
+                .await;
             });
         }
     });
     (port, redirect_hits)
+}
+
+/// The fake server's session bookkeeping: every initialize issues a fresh id,
+/// and `expire` makes the old one unknown.
+struct SessionState {
+    current: String,
+    next: u32,
 }
 
 struct HttpRequest {
@@ -464,8 +485,8 @@ async fn answer_mcp(
     events: &Events,
     api_key: &str,
     redirect_url: &str,
+    session: &Mutex<SessionState>,
 ) {
-    const SESSION: &str = "fake-session";
     if request.method != "POST" {
         respond_http(stream, "405 Method Not Allowed", None, &[], "").await;
         return;
@@ -498,6 +519,13 @@ async fn answer_mcp(
                 "initialize-new-session"
             },
         );
+        let issued = {
+            let mut session = session.lock().expect("session lock");
+            let issued = format!("fake-session-{}", session.next);
+            session.next += 1;
+            session.current = issued.clone();
+            issued
+        };
         let body = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -512,13 +540,14 @@ async fn answer_mcp(
             stream,
             "200 OK",
             Some("application/json"),
-            &[("Mcp-Session-Id", SESSION)],
+            &[("Mcp-Session-Id", &issued)],
             &body,
         )
         .await;
         return;
     }
-    if request.header("mcp-session-id") != Some(SESSION)
+    let current = session.lock().expect("session lock").current.clone();
+    if request.header("mcp-session-id") != Some(current.as_str())
         || request.header("mcp-protocol-version") != Some("2025-06-18")
     {
         respond_http(stream, "404 Not Found", None, &[], "").await;
@@ -553,6 +582,19 @@ async fn answer_mcp(
                         Some("text/plain"),
                         &[],
                         "the tool failed",
+                    )
+                    .await;
+                }
+                "expire" => {
+                    push(events, "http", "expire");
+                    // Simulate a restart: the old session id is unknown from now on.
+                    session.lock().expect("session lock").current = String::new();
+                    respond_http(
+                        stream,
+                        "404 Not Found",
+                        Some("text/plain"),
+                        &[],
+                        "session expired",
                     )
                     .await;
                 }
@@ -611,6 +653,8 @@ enum Script {
     Failures,
     /// One successful call, one inner MCP error, then idle for notifications.
     Acp,
+    /// A successful call, a session-expiry call, then a recovered call.
+    HttpExpire,
 }
 
 struct FakeOpencode {
@@ -624,9 +668,12 @@ struct FakeOpencode {
 
 impl FakeOpencode {
     /// Stops accepting connections, like an opencode server that went down.
-    fn pause(&self) {
-        if let Some(acceptor) = self.acceptor.lock().expect("acceptor lock").take() {
+    /// Stops accepting connections, like an opencode server that went down.
+    async fn pause(&self) {
+        let pending = self.acceptor.lock().expect("acceptor lock").take();
+        if let Some(acceptor) = pending {
             acceptor.abort();
+            let _ = acceptor.await;
         }
     }
 
@@ -974,6 +1021,70 @@ async fn run_mcp_client(
                 _ => return,
             }
         }
+        Script::HttpExpire => {
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({"name": "ping", "arguments": {}}),
+                ),
+            )
+            .await;
+            match wait_for_result(&mut ws, next_id, &events, &name, "tools/call").await {
+                Some(result)
+                    if result
+                        .pointer("/content/0/text")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pong") =>
+                {
+                    push(&events, &name, "call-ok");
+                }
+                _ => return,
+            }
+            next_id += 1;
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({"name": "expire", "arguments": {}}),
+                ),
+            )
+            .await;
+            let code = wait_for_reply(&mut ws, next_id, &events, &name, "expire")
+                .await
+                .and_then(|reply| {
+                    reply
+                        .pointer("/error/code")
+                        .and_then(serde_json::Value::as_i64)
+                });
+            if code != Some(-32603) {
+                return;
+            }
+            push(&events, &name, "expired-error-ok");
+            next_id += 1;
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({"name": "ping", "arguments": {}}),
+                ),
+            )
+            .await;
+            match wait_for_result(&mut ws, next_id, &events, &name, "recovered").await {
+                Some(result)
+                    if result
+                        .pointer("/content/0/text")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pong") =>
+                {
+                    push(&events, &name, "recovered-call-ok");
+                }
+                _ => return,
+            }
+        }
     }
 
     loop {
@@ -1181,7 +1292,7 @@ async fn client_mcp_pump_reconnects_across_a_server_outage() {
 
     // The outage: the socket drops while nothing is listening, and the server
     // comes back after at least one refused reconnect attempt.
-    server.pause();
+    server.pause().await;
     closes.send(()).expect("close signal has receivers");
     wait_for(&events, "fake-one", "closed-by-opencode", 1).await;
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -1372,6 +1483,91 @@ async fn client_mcp_reports_http_failures_as_jsonrpc_errors() {
         .await;
     wait_for(&events, "web", "peer-closed", 1).await;
 
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_reinitializes_after_the_remote_forgets_the_session() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("http-expire");
+    let opencode = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::HttpExpire,
+    )
+    .await;
+    let (http_port, _redirect_hits) = serve_fake_http_mcp(events.clone(), "secret").await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", opencode.port);
+    let server = ClientServer::Http(HttpServer {
+        name: "web".into(),
+        url: format!("http://127.0.0.1:{http_port}/mcp"),
+        headers: vec![("x-api-key".into(), "secret".into())],
+    });
+
+    registry
+        .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
+        .await;
+    wait_for(&events, "web", "call-ok", 1).await;
+    // The remote forgot the session; the failing call reports an error and the
+    // next one succeeds on a fresh session.
+    wait_for(&events, "web", "expired-error-ok", 1).await;
+    wait_for(&events, "web", "recovered-call-ok", 1).await;
+    assert_eq!(
+        event_count(&events, "http", "initialize"),
+        2,
+        "the session is re-initialized once"
+    );
+    assert_eq!(event_count(&events, "http", "initialize-new-session"), 2);
+
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
+        .await;
+    wait_for(&events, "web", "peer-closed", 1).await;
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_retries_the_first_connect() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("retry");
+    let opencode = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", opencode.port);
+    let server = fake_stdio_server("fake-one", "retry");
+
+    // Nothing is listening when the attach starts; the pump must retry until
+    // the server comes back instead of giving up.
+    opencode.pause().await;
+    registry
+        .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !port_file("retry").exists(),
+        "no stdio child may run while the first connect is still pending"
+    );
+    opencode.resume().await;
+
+    wait_for(&events, "fake-one", "call-ok", 1).await;
+    let port = wait_for_child_port("retry").await;
+
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
+        .await;
+    wait_until_child_dead("fake-one", port).await;
+
+    let _ = std::fs::remove_file(port_file("retry"));
     let _ = std::fs::remove_dir_all(&directory);
 }
 

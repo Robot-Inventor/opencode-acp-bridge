@@ -11,7 +11,7 @@ agent-client-protocol = { version = "=5.8.0", features = ["unstable", "stdio"] }
 
 tokio = { version = "1", features = ["full"] }
 
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "rustls-tls", "rustls-tls-native-roots"] }
 eventsource-stream = "0.2"
 percent-encoding = "2"
 futures-util = "0.3"
@@ -29,6 +29,9 @@ base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.dev]
 debug = false
