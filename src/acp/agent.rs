@@ -17,6 +17,7 @@ use agent_client_protocol::{
 use futures_util::StreamExt;
 
 use crate::dto;
+use crate::opencode::client_mcp::{self, StdioServer};
 
 use super::{cursors, replay, toks, updates};
 use configuration::{SessionModelDefaults, build_config_options, default_mode_id};
@@ -327,6 +328,13 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     fn list_children(&self, _parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>>;
 
     fn set_model(&self, _session_id: &str, _model: &dto::ModelRef) -> BackendFuture<'_, ()>;
+
+    /// Base URL and password of the opencode connection, for features that
+    /// open their own transport (the client MCP WebSocket). `None` on backends
+    /// without a live connection.
+    fn connection_info(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 pub struct AgentService {
@@ -348,6 +356,7 @@ pub struct AgentService {
     plan_supported: AtomicBool,
     cursors_supported: AtomicBool,
     reads: Mutex<HashSet<acp::SessionId>>,
+    client_mcp: Arc<client_mcp::ClientMcpRegistry>,
 }
 
 struct DiscoveredChild {
@@ -853,6 +862,7 @@ impl AgentService {
             compaction_supported: AtomicBool::new(false),
             plan_supported: AtomicBool::new(false),
             reads: Mutex::new(HashSet::new()),
+            client_mcp: Arc::new(client_mcp::ClientMcpRegistry::default()),
         }
     }
 

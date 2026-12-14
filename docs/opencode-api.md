@@ -53,6 +53,7 @@ Official `opencode acp` behavior was source-checked against the v2.5.1 tag
 | Providers | `GET /api/provider` | → `{data: [{id, name, activation, package, settings}…]}` |
 | Config | `GET /api/config` | → config documents array |
 | MCP add | `PUT /api/experimental/mcp/{server}` | (dev calls this `POST /mcp`) |
+| Client MCP attach | `GET /api/experimental/client-mcp?name=…&location[directory]=…` | WebSocket upgrade; one JSON-RPC message per text frame; the client hosts the server's tools while the socket stays open; `name` must match `^[a-zA-Z0-9_-]+$`; Basic auth. The bridge captures these coordinates at attach time (a supervisor restart on another port/password re-attaches at the next session setup) and speaks plain `ws://` only — `https` attach gets no client MCP tools yet |
 | Instruction entry put | `PUT /api/experimental/session/{id}/instructions/entries/{key}` | `{value}` (any JSON, ≤256 KiB serialized, else 413) → 204; durable per-session, renders as `<context key="{key}">…</context>` in the system-level instruction sources; changes announce at the next step boundary. Bridge use: ACP `systemPrompt` (append) under key `acp-system-prompt` |
 | VCS diff | `GET /api/session/{id}/diff` | |
 | Cancel inbox item | `DELETE /api/session/{id}/inbox/{inboxID}` | |
@@ -708,8 +709,9 @@ pickers as session config options (`session/set_config_option`):
 4. **Bridge-side only fields**: `ForkSessionRequest.cwd` is used for the
    agent-catalog fetch / mode derivation and the tracked entry — opencode
    has no fork-into-directory support, the server session keeps the parent's
-   location. `additional_directories` and `mcp_servers` are not modeled on
-   the wire and are ignored.
+   location. `additional_directories` is not modeled on the wire and is
+   ignored; `mcp_servers` is forwarded through the client MCP WebSocket
+   (`GET /api/experimental/client-mcp`) instead of the fork request.
 5. **Error path**: an empty parent (no messages) → the 400
    `empty_session` above, surfaced by the bridge as an internal error (the
    request itself was valid — the parent just has no history to fork).

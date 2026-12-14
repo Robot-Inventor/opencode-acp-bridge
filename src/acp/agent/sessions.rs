@@ -100,6 +100,74 @@ impl AgentService {
         }
     }
 
+    /// Reconciles opencode's client MCP servers for the session's directory
+    /// with the stdio servers the client declared, in the background so a slow
+    /// or broken server never blocks the session. An empty declaration detaches
+    /// what an earlier setup of this connection attached to that directory.
+    /// HTTP, SSE and MCP-over-ACP declarations are ignored for now.
+    fn sync_client_mcp(&self, servers: &[acp::McpServer], cwd: &str) {
+        let mut sanitized: HashMap<String, String> = HashMap::new();
+        for server in servers {
+            if let acp::McpServer::Stdio(stdio) = server {
+                let name = client_mcp::sanitized_server_name(&stdio.name);
+                if let Some(previous) = sanitized.insert(name.clone(), stdio.name.clone())
+                    && previous != stdio.name
+                {
+                    tracing::warn!(
+                        %name,
+                        previous = %previous,
+                        declared = %stdio.name,
+                        "two declared MCP servers sanitize to the same opencode name; the later one wins"
+                    );
+                }
+            }
+        }
+        let stdio: Vec<StdioServer> = servers
+            .iter()
+            .filter_map(|server| match server {
+                acp::McpServer::Stdio(stdio) => {
+                    let mut env: Vec<(String, String)> = stdio
+                        .env
+                        .iter()
+                        .map(|env| (env.name.clone(), env.value.clone()))
+                        .collect();
+                    env.sort();
+                    Some(StdioServer {
+                        name: client_mcp::sanitized_server_name(&stdio.name),
+                        command: stdio.command.clone(),
+                        args: stdio.args.clone(),
+                        env,
+                    })
+                }
+                acp::McpServer::Http(server) => {
+                    tracing::info!(name = %server.name, "http MCP servers are not supported yet; ignored");
+                    None
+                }
+                acp::McpServer::Sse(server) => {
+                    tracing::info!(name = %server.name, "sse MCP servers are not supported; ignored");
+                    None
+                }
+                acp::McpServer::Acp(server) => {
+                    tracing::info!(name = %server.name, "MCP-over-ACP servers are not supported yet; ignored");
+                    None
+                }
+                _ => {
+                    tracing::info!("an unsupported MCP transport was declared; ignored");
+                    None
+                }
+            })
+            .collect();
+        let Some((base_url, password)) = self.backend.connection_info() else {
+            tracing::debug!("client MCP sync skipped: no opencode connection coordinates");
+            return;
+        };
+        let registry = Arc::clone(&self.client_mcp);
+        let directory = cwd.to_string();
+        tokio::spawn(async move {
+            registry.sync(&directory, stdio, &base_url, &password).await;
+        });
+    }
+
     pub(super) async fn new_session(
         self: &Arc<Self>,
         req: acp::NewSessionRequest,
@@ -132,6 +200,7 @@ impl AgentService {
             }
             return responder.respond_with_error(error);
         }
+        self.sync_client_mcp(&req.mcp_servers, &cwd);
         let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
@@ -228,6 +297,7 @@ impl AgentService {
             }
         };
         let cwd = req.cwd.to_string_lossy().into_owned();
+        self.sync_client_mcp(&req.mcp_servers, &cwd);
         let agents = self.fetch_agents(&cwd).await;
         let session_info = match self.backend.get_session(&req.session_id.0).await {
             Ok(info) => Some(info),
@@ -418,6 +488,7 @@ impl AgentService {
         }
         let new_id = acp::SessionId::from(info.id.clone());
         let cwd = req.cwd.to_string_lossy().to_string();
+        self.sync_client_mcp(&req.mcp_servers, &cwd);
         let agents = self.fetch_agents(&cwd).await;
         let current = info.agent.clone().or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
@@ -510,6 +581,7 @@ impl AgentService {
             .flat_map(|child| child.metas.iter().cloned())
             .collect();
         let cwd = req.cwd.to_string_lossy();
+        self.sync_client_mcp(&req.mcp_servers, cwd.as_ref());
         let project = |records: &[dto::MessageRecord]| {
             replay::replay_updates(
                 records,

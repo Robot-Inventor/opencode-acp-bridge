@@ -258,6 +258,12 @@ impl OpenCodeBackend for HttpBackend {
         Some(Arc::new(Self::new(self.client()?)))
     }
 
+    fn connection_info(&self) -> Option<(String, String)> {
+        self.conn
+            .client()
+            .map(|client| (client.base_url().to_owned(), client.password().to_owned()))
+    }
+
     fn recover_turn(&self, error: &anyhow::Error) -> BackendFuture<'_, bool> {
         let reconnect = is_connect_failure(error);
         Box::pin(async move {

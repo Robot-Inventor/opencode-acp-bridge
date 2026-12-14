@@ -185,6 +185,16 @@ All of these are off by default:
 - **Streaming turns** — text, reasoning (one chunk per part, official-parity
   message ids), and tool calls; cancel maps to `interrupt` with a bounded
   drain of in-flight tools.
+- **Client MCP servers** — the stdio MCP servers Zed declares for a project
+  (`mcpServers` on `session/new`/`load`/`resume`/`fork`) are spawned by the
+  bridge and hosted over opencode's experimental client MCP WebSocket; the
+  socket's lifetime is the registration's lifetime, so closing the window or
+  removing the server withdraws the tools, and a dropped socket is reopened
+  (with a fresh child) while the server restarts. opencode exposes the tools
+  to every session of that project directory for as long as the window stays
+  open — the TUI and other windows included — which Phase 1 accepts as the
+  cost of sharing one server. HTTP, SSE, and MCP-over-ACP declarations are
+  ignored for now.
 - **Live sync of other frontends** — a persistent background listener streams
   turns started elsewhere (the TUI, or any client of the same server) into
   the connected editor: user messages, text/reasoning, tool calls, usage, and

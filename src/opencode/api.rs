@@ -15,7 +15,7 @@ use thiserror::Error;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const AUTH_USER: &str = "opencode";
+pub(crate) const AUTH_USER: &str = "opencode";
 
 #[derive(Debug, Error)]
 pub enum ApiError {

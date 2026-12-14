@@ -1,0 +1,677 @@
+//! End-to-end coverage of the client MCP proxy without a real opencode
+//! server: a fake opencode speaks MCP over the WebSocket the registry opens,
+//! and a fake stdio MCP server (this test binary re-executed with
+//! `BRIDGE_FAKE_MCP_SERVER=1`) answers behind it.
+
+use std::io::BufRead;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use opencode_acp_bridge::opencode::client_mcp::{ClientMcpRegistry, StdioServer};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
+
+const FAKE_ENV: &str = "BRIDGE_FAKE_MCP_SERVER";
+const FAKE_PORT_ENV: &str = "BRIDGE_FAKE_MCP_PORT_FILE";
+const SESSION_LIFETIME: Duration = Duration::from_secs(120);
+const EVENT_DEADLINE: Duration = Duration::from_secs(15);
+const PASSWORD: &str = "pw";
+
+type Events = Arc<Mutex<Vec<(String, String)>>>;
+type Socket = WebSocketStream<tokio::net::TcpStream>;
+
+/// A real session directory: the bridge spawns the child with it as the
+/// working directory, and the fake server checks the location it was opened
+/// for.
+fn session_directory(label: &str) -> String {
+    let dir = std::env::temp_dir().join(format!(
+        "bridge-mcp-location-{}-{label}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("session directory");
+    dir.to_string_lossy().into_owned()
+}
+
+/// The fake stdio MCP server the registry spawns; only acts when re-executed
+/// with the marker env var, so a plain `cargo test` run of this entry is a
+/// no-op. While it runs it holds a loopback port that the tests can probe to
+/// observe that a detach really ended the process.
+#[test]
+fn fake_mcp_stdio_entry() {
+    if std::env::var(FAKE_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    let liveness = std::net::TcpListener::bind("127.0.0.1:0").ok();
+    if let Some(listener) = &liveness
+        && let (Ok(path), Ok(address)) = (std::env::var(FAKE_PORT_ENV), listener.local_addr())
+    {
+        let cwd = std::env::current_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default();
+        let _ = std::fs::write(path, format!("{}\n{cwd}\n", address.port()));
+    }
+    let stdin = std::io::stdin().lock();
+    for line in stdin.lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(id) = message.get("id").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let result = match message.get("method").and_then(serde_json::Value::as_str) {
+            Some("initialize") => json!({
+                "protocolVersion": message.pointer("/params/protocolVersion").cloned().unwrap_or(json!("")),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake", "version": "0.0.0"},
+            }),
+            Some("tools/list") => json!({
+                "tools": [{"name": "ping", "description": "Answers pong", "inputSchema": {"type": "object"}}]
+            }),
+            Some("tools/call") => json!({"content": [{"type": "text", "text": "pong"}]}),
+            _ => json!({}),
+        };
+        println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+    // Stay alive past stdin EOF so a detach test cannot pass on EOF alone: the
+    // bridge has to kill the process (on Windows, the job object kills the
+    // tree behind a batch shim).
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+fn port_file(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "bridge-mcp-proxy-{}-{label}.port",
+        std::process::id()
+    ))
+}
+
+fn fake_stdio_server(name: &str, label: &str) -> StdioServer {
+    let path = port_file(label);
+    let _ = std::fs::remove_file(&path);
+    StdioServer {
+        name: name.to_string(),
+        command: std::env::current_exe().expect("the test binary exists"),
+        args: vec![
+            "fake_mcp_stdio_entry".into(),
+            "--exact".into(),
+            "--nocapture".into(),
+        ],
+        env: vec![
+            (FAKE_ENV.to_string(), "1".to_string()),
+            (FAKE_PORT_ENV.to_string(), path.display().to_string()),
+        ],
+    }
+}
+
+fn child_alive(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(250),
+    )
+    .is_ok()
+}
+
+async fn wait_for_child_port(label: &str) -> u16 {
+    let path = port_file(label);
+    let deadline = tokio::time::Instant::now() + EVENT_DEADLINE;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(port) = text
+                .lines()
+                .next()
+                .and_then(|line| line.trim().parse::<u16>().ok())
+        {
+            return port;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("{label} never announced its liveness port at {path:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_child_cwd(label: &str) -> String {
+    let path = port_file(label);
+    let deadline = tokio::time::Instant::now() + EVENT_DEADLINE;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(cwd) = text.lines().nth(1)
+            && !cwd.is_empty()
+        {
+            return cwd.to_owned();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("{label} never announced its working directory at {path:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_until_child_dead(name: &str, port: u16) {
+    let deadline = tokio::time::Instant::now() + EVENT_DEADLINE;
+    loop {
+        if !child_alive(port) {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("{name} still serves port {port} after its detach");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn push(events: &Events, name: &str, event: &str) {
+    events
+        .lock()
+        .expect("events lock")
+        .push((name.to_string(), event.to_string()));
+}
+
+async fn wait_for(events: &Events, name: &str, event: &str, minimum: usize) {
+    let deadline = tokio::time::Instant::now() + EVENT_DEADLINE;
+    loop {
+        let count = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|(n, e)| n == name && e == event)
+            .count();
+        if count >= minimum {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let recorded = events.lock().expect("events lock").clone();
+            panic!("{name} never reached {minimum} {event} events: {recorded:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn connect_count(events: &Events, name: &str) -> usize {
+    events
+        .lock()
+        .expect("events lock")
+        .iter()
+        .filter(|(n, e)| n == name && e == "connect")
+        .count()
+}
+
+/// Serves `GET /api/experimental/client-mcp` upgrades and plays opencode's
+/// role on each accepted socket: a full MCP client handshake against whatever
+/// answers behind the proxy, then it stays idle until the test closes it.
+struct FakeOpencode {
+    port: u16,
+    events: Events,
+    closes: broadcast::Sender<()>,
+    directory: String,
+    acceptor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl FakeOpencode {
+    /// Stops accepting connections, like an opencode server that went down.
+    fn pause(&self) {
+        if let Some(acceptor) = self.acceptor.lock().expect("acceptor lock").take() {
+            acceptor.abort();
+        }
+    }
+
+    /// Brings the server back up on the same port.
+    async fn resume(&self) {
+        let running = self.acceptor.lock().expect("acceptor lock").is_some();
+        if running {
+            return;
+        }
+        let listener = retry_bind(self.port)
+            .await
+            .unwrap_or_else(|error| panic!("could not rebind the fake server: {error}"));
+        let mut acceptor = self.acceptor.lock().expect("acceptor lock");
+        if acceptor.is_none() {
+            *acceptor = Some(spawn_acceptor(
+                listener,
+                self.events.clone(),
+                self.closes.clone(),
+                self.directory.clone(),
+                self.port,
+            ));
+        }
+    }
+}
+
+async fn serve_fake_opencode(
+    events: Events,
+    closes: broadcast::Sender<()>,
+    directory: String,
+) -> FakeOpencode {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("bound listener").port();
+    let acceptor = spawn_acceptor(
+        listener,
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        port,
+    );
+    FakeOpencode {
+        port,
+        events,
+        closes,
+        directory,
+        acceptor: Mutex::new(Some(acceptor)),
+    }
+}
+
+/// Rebinds a port the paused acceptor just released.
+async fn retry_bind(port: u16) -> std::io::Result<TcpListener> {
+    for _ in 0..20 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            return Ok(listener);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    TcpListener::bind(("127.0.0.1", port)).await
+}
+
+fn spawn_acceptor(
+    listener: TcpListener,
+    events: Events,
+    closes: broadcast::Sender<()>,
+    directory: String,
+    port: u16,
+) -> tokio::task::JoinHandle<()> {
+    #[allow(clippy::result_large_err)]
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _addr)) = listener.accept().await else {
+                break;
+            };
+            let events = events.clone();
+            let closes = closes.clone();
+            let directory = directory.clone();
+            tokio::spawn(async move {
+                let name = Arc::new(Mutex::new(None::<String>));
+                let Ok(ws) = accept_hdr_async(stream, {
+                    let events = events.clone();
+                    let name = name.clone();
+                    move |request: &Request, response: Response| {
+                        let expected = format!(
+                            "Basic {}",
+                            base64::engine::general_purpose::STANDARD
+                                .encode(format!("opencode:{PASSWORD}"))
+                        );
+                        let authorized = request
+                            .headers()
+                            .get("Authorization")
+                            .and_then(|value| value.to_str().ok())
+                            == Some(expected.as_str());
+                        let query = request.uri().query().unwrap_or_default();
+                        let located = reqwest::Url::parse(&format!("http://fake/?{query}"))
+                            .map(|url| {
+                                url.query_pairs().any(|(key, value)| {
+                                    key == "location[directory]" && value == directory
+                                })
+                            })
+                            .unwrap_or(false);
+                        let server = query
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix("name="))
+                            .unwrap_or_default()
+                            .to_string();
+                        if !authorized || !located {
+                            push(&events, &server, "connect-invalid");
+                            return Err(Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Some("invalid client MCP request".to_owned()))
+                                .expect("static error response"));
+                        }
+                        push(&events, &server, "connect");
+                        push(&events, &server, &format!("connect-{port}"));
+                        *name.lock().expect("name slot") = Some(server);
+                        Ok(response)
+                    }
+                })
+                .await
+                else {
+                    return;
+                };
+                let Some(name) = name.lock().expect("name slot").take() else {
+                    return;
+                };
+                run_mcp_client(name, ws, events, closes).await;
+            });
+        }
+    })
+}
+
+async fn run_mcp_client(
+    name: String,
+    mut ws: Socket,
+    events: Events,
+    closes: broadcast::Sender<()>,
+) {
+    // Subscribe before reporting any progress so a close signalled right after
+    // the handshake cannot be missed.
+    let mut close_rx = closes.subscribe();
+    let mut next_id = 1u64;
+    let request = |id: u64, method: &str, params: serde_json::Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+
+    send(
+        &mut ws,
+        request(
+            next_id,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "fake-opencode", "version": "0"},
+            }),
+        ),
+    )
+    .await;
+    match wait_for_result(&mut ws, next_id, &events, &name, "initialize").await {
+        Some(result)
+            if result
+                .get("protocolVersion")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|v| !v.is_empty()) =>
+        {
+            push(&events, &name, "initialize-ok");
+        }
+        _ => return,
+    }
+    next_id += 1;
+
+    send(
+        &mut ws,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    send(&mut ws, request(next_id, "tools/list", json!({}))).await;
+    match wait_for_result(&mut ws, next_id, &events, &name, "tools/list").await {
+        Some(result)
+            if result
+                .pointer("/tools/0/name")
+                .and_then(serde_json::Value::as_str)
+                == Some("ping") =>
+        {
+            push(&events, &name, "tools-list-ok");
+        }
+        _ => return,
+    }
+    next_id += 1;
+
+    send(
+        &mut ws,
+        request(
+            next_id,
+            "tools/call",
+            json!({
+                "name": "ping",
+                "arguments": {},
+                "_meta": {"ai.opencode/sessionID": "ses_fake"},
+            }),
+        ),
+    )
+    .await;
+    match wait_for_result(&mut ws, next_id, &events, &name, "tools/call").await {
+        Some(result)
+            if result
+                .pointer("/content/0/text")
+                .and_then(serde_json::Value::as_str)
+                == Some("pong") =>
+        {
+            push(&events, &name, "call-ok");
+        }
+        _ => return,
+    }
+
+    tokio::select! {
+        _ = close_rx.recv() => {}
+        _ = tokio::time::sleep(SESSION_LIFETIME) => {}
+    }
+    let _ = ws.close(None).await;
+    push(&events, &name, "closed-by-opencode");
+}
+
+async fn send(ws: &mut Socket, message: serde_json::Value) {
+    use futures_util::SinkExt;
+    let _ = ws.send(Message::text(message.to_string())).await;
+}
+
+/// Reads frames until the JSON-RPC reply for `id` arrives; non-JSON frames
+/// (the re-executed test harness chats on stdout) and other ids are ignored.
+async fn wait_for_result(
+    ws: &mut Socket,
+    id: u64,
+    events: &Events,
+    name: &str,
+    stage: &str,
+) -> Option<serde_json::Value> {
+    use futures_util::StreamExt;
+    let deadline = tokio::time::Instant::now() + EVENT_DEADLINE;
+    loop {
+        let frame = match tokio::time::timeout_at(deadline, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => text,
+            _ => {
+                push(events, name, &format!("{stage}-no-result"));
+                return None;
+            }
+        };
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(frame.as_str()) else {
+            continue;
+        };
+        if message.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
+            continue;
+        }
+        return message.get("result").cloned();
+    }
+}
+
+#[tokio::test]
+async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("relay");
+    let server = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", server.port);
+    let server = fake_stdio_server("fake-one", "one");
+
+    registry
+        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "fake-one", "call-ok", 1).await;
+
+    registry
+        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        connect_count(&events, "fake-one"),
+        1,
+        "equal config must not attach twice"
+    );
+
+    closes.send(()).expect("close signal has receivers");
+    wait_for(&events, "fake-one", "closed-by-opencode", 1).await;
+    wait_for(&events, "fake-one", "call-ok", 2).await;
+
+    registry
+        .sync(&directory, vec![server], &base_url, PASSWORD)
+        .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        connect_count(&events, "fake-one"),
+        2,
+        "a live attach must not attach twice"
+    );
+
+    let child_port = wait_for_child_port("one").await;
+    assert!(
+        child_alive(child_port),
+        "the reconnected MCP server must be running"
+    );
+    let expected_cwd = std::fs::canonicalize(&directory).expect("canonical session directory");
+    let child_cwd = std::fs::canonicalize(wait_for_child_cwd("one").await)
+        .expect("canonical child working directory");
+    assert_eq!(
+        child_cwd, expected_cwd,
+        "the child must run in the session directory"
+    );
+
+    let renamed = fake_stdio_server("fake-two", "two");
+    registry
+        .sync(&directory, vec![renamed], &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "fake-two", "call-ok", 1).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        connect_count(&events, "fake-one"),
+        2,
+        "pruned servers must not reconnect"
+    );
+    assert_eq!(connect_count(&events, "fake-two"), 1);
+    wait_until_child_dead("fake-one", child_port).await;
+
+    let last_port = wait_for_child_port("two").await;
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .await;
+    wait_until_child_dead("fake-two", last_port).await;
+
+    let _ = std::fs::remove_file(port_file("one"));
+    let _ = std::fs::remove_file(port_file("two"));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_pump_reconnects_across_a_server_outage() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("outage");
+    let server = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", server.port);
+    let server_config = fake_stdio_server("fake-one", "outage");
+
+    registry
+        .sync(&directory, vec![server_config.clone()], &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "fake-one", "call-ok", 1).await;
+
+    // The outage: the socket drops while nothing is listening, and the server
+    // comes back after at least one refused reconnect attempt.
+    server.pause();
+    closes.send(()).expect("close signal has receivers");
+    wait_for(&events, "fake-one", "closed-by-opencode", 1).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    server.resume().await;
+
+    wait_for(&events, "fake-one", "call-ok", 2).await;
+    assert_eq!(connect_count(&events, "fake-one"), 2);
+
+    let last_port = wait_for_child_port("outage").await;
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .await;
+    wait_until_child_dead("fake-one", last_port).await;
+
+    let _ = std::fs::remove_file(port_file("outage"));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_reattaches_when_the_opencode_coordinates_change() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("moved");
+    let first = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let second = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let server = fake_stdio_server("fake-one", "moved");
+
+    let first_url = format!("http://127.0.0.1:{}", first.port);
+    registry
+        .sync(&directory, vec![server.clone()], &first_url, PASSWORD)
+        .await;
+    wait_for(&events, "fake-one", "call-ok", 1).await;
+
+    // A session setup carrying fresh coordinates (a supervisor restart on
+    // another port) must re-attach instead of keeping the stale pump.
+    let second_url = format!("http://127.0.0.1:{}", second.port);
+    registry
+        .sync(&directory, vec![server], &second_url, PASSWORD)
+        .await;
+    wait_for(&events, "fake-one", &format!("connect-{}", second.port), 1).await;
+    wait_for(&events, "fake-one", "call-ok", 2).await;
+
+    let port = wait_for_child_port("moved").await;
+    registry
+        .sync(&directory, Vec::new(), &second_url, PASSWORD)
+        .await;
+    wait_until_child_dead("fake-one", port).await;
+
+    let _ = std::fs::remove_file(port_file("moved"));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn client_mcp_spawns_a_cmd_shim_from_a_path_with_spaces() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("shim");
+    let server = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", server.port);
+
+    // `which` resolves npx-style shims to a `.cmd` under "C:\Program Files\…";
+    // spawn that exact shape.
+    let dir = std::env::temp_dir().join(format!("bridge mcp shim {}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("shim directory");
+    let shim = dir.join("fake server.cmd");
+    let exe = std::env::current_exe().expect("the test binary exists");
+    std::fs::write(
+        &shim,
+        format!(
+            "@echo off\r\n\"{}\" fake_mcp_stdio_entry --exact --nocapture\r\n",
+            exe.display()
+        ),
+    )
+    .expect("write the shim");
+
+    let path = port_file("shim");
+    let _ = std::fs::remove_file(&path);
+    let config = StdioServer {
+        name: "shim-one".to_string(),
+        command: shim,
+        args: Vec::new(),
+        env: vec![
+            (FAKE_ENV.to_string(), "1".to_string()),
+            (FAKE_PORT_ENV.to_string(), path.display().to_string()),
+        ],
+    };
+
+    registry
+        .sync(&directory, vec![config], &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "shim-one", "call-ok", 1).await;
+    let port = wait_for_child_port("shim").await;
+
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .await;
+    wait_until_child_dead("shim-one", port).await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&directory);
+}
