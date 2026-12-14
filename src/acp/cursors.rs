@@ -52,6 +52,16 @@ pub(super) fn cursor_target(cursor: &acp::CursorId) -> Option<(&str, &str)> {
     (!side.is_empty() && !message.is_empty()).then_some((side, message))
 }
 
+pub(super) fn rewind_target(target: (&str, &str), records: &[MessageRecord]) -> Option<String> {
+    let (side, message) = target;
+    if side != "before" {
+        return None;
+    }
+    let index = records.iter().position(|record| record.id == message)?;
+    let record = &records[index];
+    starts_turn(record, &records[index + 1..]).then(|| record.id.clone())
+}
+
 pub(super) fn fork_boundary(
     target: (&str, &str),
     records: &[MessageRecord],

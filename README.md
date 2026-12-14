@@ -155,6 +155,33 @@ All of these are off by default:
   part of their parent). Incremental read cursors are not issued: a
   `cursor` `replayFrom` origin fails `invalid_cursor`, while a `start`
   origin performs the same full read.
+- **History-only message rewind** (`_session/rewind`) — the Codex ACP
+  AIR-extensions request shape (`{sessionId, cursorId}` → `{rewound}` /
+  `{rewound:false, reason}`), advertised as the bridge's own top-level
+  `_meta.sessionRewind` like `_meta.sessionRead`: requests cut the session at
+  a `before/<user message>` cursor and commit it, so same session id, no
+  fork, and the working tree stays exactly as the removed turns left it
+  (`files:false` on OpenCode's revert API never restores a file). AIR clients
+  still will not offer it — the bridge does not emit `_meta.jetbrains.air` or
+  the cursor `rewind` flag (the pinned ACP schema has no such field), so a
+  client has to call the method explicitly. A running turn or a session the
+  server still reports active is refused with `busy`, running background jobs
+  with `backgroundWork`, and a revert another frontend has left staged with
+  `revertPending` (re-staging there would restore that snapshot's files) —
+  nothing is cut in any of those cases. The pending-revert guard is
+  best-effort: OpenCode's revert API has no compare-and-swap, so a stage that
+  races in from another client is caught by checking the returned boundary
+  and abandoned instead of committed. Subagent child sessions, the first
+  turn, `after` cursors, and the boundary's own assistant messages are
+  rejected with `invalid_params`. On success the bridge drops the session's
+  cursor timeline, the `--zed-git-add` pending paths collected from removed
+  turns, and undelivered remote prompts. A rewind committed by another
+  frontend (TUI `/undo`) resets the same state through
+  `session.revert.committed` — immediately, or when the running turn ends if
+  it lands mid-turn — and `session/load` / `_session/read` hide the range
+  behind a staged revert. ACP has no transcript-truncation update, so an
+  editor that did not initiate the rewind keeps its rendered history until it
+  reloads.
 - **Streaming turns** — text, reasoning (one chunk per part, official-parity
   message ids), and tool calls; cancel maps to `interrupt` with a bounded
   drain of in-flight tools.

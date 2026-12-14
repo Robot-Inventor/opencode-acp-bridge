@@ -66,6 +66,42 @@ enum SessionReadOrigin {
     Cursor { cursor_id: String },
 }
 
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(method = "_session/rewind", response = RewindResponse)]
+#[serde(rename_all = "camelCase")]
+struct RewindRequest {
+    session_id: acp::SessionId,
+    cursor_id: acp::CursorId,
+}
+
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
+#[serde(rename_all = "camelCase")]
+struct RewindResponse {
+    rewound: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl RewindResponse {
+    fn rewound() -> Self {
+        Self {
+            rewound: true,
+            reason: None,
+        }
+    }
+
+    fn refused(reason: &str) -> Self {
+        Self {
+            rewound: false,
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
 enum PromptResponder {
     Client {
         responder: Responder<acp::PromptResponse>,
@@ -257,6 +293,14 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         self.messages(session_id)
     }
 
+    fn rewind_session(&self, _session_id: &str, _message_id: &str) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(anyhow::anyhow!(
+                "rewind_session not available on this backend"
+            ))
+        })
+    }
+
     fn agents(&self, _directory: &str) -> BackendFuture<'_, Vec<dto::AgentInfo>>;
 
     fn set_agent(&self, _session_id: &str, _agent: &str) -> BackendFuture<'_, ()>;
@@ -362,6 +406,7 @@ struct SessionEntry {
     catalog_reload: tokio::sync::Mutex<()>,
     git_add: Mutex<crate::git_add::GitAddState>,
     cursors: Option<Mutex<cursors::Timeline>>,
+    rewind_reset_pending: AtomicBool,
 }
 
 impl SessionEntry {
@@ -421,6 +466,18 @@ impl SessionEntry {
     fn reset_cursor_timeline(&self) {
         if let Some(timeline) = &self.cursors {
             *timeline.lock().expect("cursor timeline lock") = cursors::Timeline::default();
+        }
+    }
+
+    fn reset_after_rewind(&self) {
+        self.reset_cursor_timeline();
+        self.git_add.lock().expect("git add lock").clear();
+        self.remote_inbox.lock().expect("remote inbox lock").reset();
+    }
+
+    fn settle_deferred_rewind_reset(&self) {
+        if self.rewind_reset_pending.swap(false, Ordering::AcqRel) {
+            self.reset_after_rewind();
         }
     }
 
@@ -542,6 +599,11 @@ impl RemoteInbox {
         }
     }
 
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.delivered.clear();
+    }
+
     fn take_delivered(&mut self, id: &str) -> Option<dto::InboxPayload> {
         if !self.is_delivered(id) {
             return None;
@@ -654,11 +716,14 @@ impl<'a> InTurnGuard<'a> {
 
 impl Drop for InTurnGuard<'_> {
     fn drop(&mut self) {
-        let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
-        *self.entry.last_local_turn.lock().expect("local turn lock") =
-            Some(std::time::Instant::now());
-        self.entry.in_turn.store(false, Ordering::Release);
-        let _ = inbox.publish_ready(&self.entry, self.session_id, self.cx);
+        {
+            let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
+            *self.entry.last_local_turn.lock().expect("local turn lock") =
+                Some(std::time::Instant::now());
+            self.entry.in_turn.store(false, Ordering::Release);
+            let _ = inbox.publish_ready(&self.entry, self.session_id, self.cx);
+        }
+        self.entry.settle_deferred_rewind_reset();
     }
 }
 
@@ -946,6 +1011,7 @@ impl AgentService {
             acp::SetSessionConfigOptionRequest => |cx| set_config_option(cx),
             acp::LoadSessionRequest => |cx| load_session(cx),
             SessionReadRequest => |cx| session_read(cx),
+            RewindRequest => |_cx| rewind_session(),
         )
         .on_receive_request(
             {
@@ -1090,6 +1156,10 @@ impl AgentService {
             .meta(serde_json::Map::from_iter([
                 ("steering".into(), serde_json::json!({"supported": true})),
                 ("sessionRead".into(), serde_json::json!({"supported": true})),
+                (
+                    "sessionRewind".into(),
+                    serde_json::json!({"supported": true}),
+                ),
             ]));
         responder.respond(response)
     }
@@ -2201,6 +2271,10 @@ mod tests {
         fork_out: Option<dto::SessionInfo>,
         forked: Vec<String>,
         fork_boundaries: Vec<Option<dto::ForkBoundary>>,
+        rewind_calls: Vec<(String, String)>,
+        rewind_busy: bool,
+        rewind_pending: bool,
+        rewind_fail: bool,
         ensure_ready_error: Option<String>,
         fork_fail: bool,
         fork_not_found: bool,
@@ -2873,6 +2947,34 @@ mod tests {
                 .viewed_terminals
                 .push((session_id.to_owned(), message_id.to_owned()));
             Box::pin(async { Ok(()) })
+        }
+
+        fn rewind_session(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
+            let (busy, pending, fail) = {
+                let mut state = self.state();
+                state
+                    .rewind_calls
+                    .push((session_id.to_string(), message_id.to_string()));
+                (state.rewind_busy, state.rewind_pending, state.rewind_fail)
+            };
+            let path = format!("/session/{session_id}/revert/stage");
+            Box::pin(async move {
+                if pending {
+                    return Err(dto::RevertPending.into());
+                }
+                if busy {
+                    return Err(anyhow::Error::new(crate::opencode::api::ApiError::Http {
+                        status: 409,
+                        method: "POST".to_string(),
+                        path,
+                        body: String::new(),
+                    }));
+                }
+                if fail {
+                    return Err(anyhow::anyhow!("mock rewind failure"));
+                }
+                Ok(())
+            })
         }
 
         fn get_session(&self, session_id: &str) -> BackendFuture<'_, dto::SessionInfo> {
@@ -6312,6 +6414,7 @@ mod tests {
             }),
             agent: None,
             model: None,
+            revert: None,
             time: updated_ms.map(|ms| {
                 serde_json::json!({
                     "created": ms,
@@ -7021,6 +7124,488 @@ mod tests {
                     && anchor.position == acp::CursorAnchorPosition::After
             )
         )));
+    }
+
+    fn revert_history() -> Vec<dto::MessageRecord> {
+        serde_json::from_value(serde_json::json!([
+            {"id":"msg_end_2","type":"idle"},
+            {"id":"msg_turn_2","type":"user","text":"Second"},
+            {"id":"msg_end_1","type":"idle"},
+            {"id":"msg_turn_1","type":"user","text":"First"}
+        ]))
+        .unwrap()
+    }
+
+    async fn rewind_attempt(
+        cursor: &str,
+        seed: impl FnOnce(&Arc<MockBackend>, &Arc<SessionEntry>) + Send + 'static,
+    ) -> (Result<RewindResponse, AcpError>, Vec<(String, String)>) {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let svc = backend.service();
+        let probe = Arc::clone(&svc);
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&captured);
+        let cursor = cursor.to_string();
+        run_service(
+            svc,
+            backend.clone(),
+            move |backend, _collected, cx| async move {
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let session = request(&cx, NewSessionRequest::new(test_cwd()))
+                    .await?
+                    .session_id;
+                let entry = probe.session_entry(&session).expect("session registered");
+                seed(&backend, &entry);
+                let outcome = request(
+                    &cx,
+                    RewindRequest {
+                        session_id: session,
+                        cursor_id: acp::CursorId::new(cursor),
+                    },
+                )
+                .await;
+                *sink.lock().unwrap() = Some(outcome);
+                Ok(())
+            },
+        )
+        .await;
+        let outcome = captured.lock().unwrap().take().expect("rewind ran");
+        (outcome, backend.state().rewind_calls.clone())
+    }
+
+    #[tokio::test]
+    async fn rewind_cuts_history_only_and_resets_derived_session_state() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let svc = backend.service();
+        let probe = Arc::clone(&svc);
+        run_service(
+            svc,
+            backend.clone(),
+            move |backend, _collected, cx| async move {
+                request(
+                    &cx,
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        acp::ClientCapabilities::new().session(
+                            acp::ClientSessionCapabilities::new()
+                                .cursors(acp::SessionCursorsCapabilities::new()),
+                        ),
+                    ),
+                )
+                .await?;
+                let session = request(&cx, NewSessionRequest::new(test_cwd()))
+                    .await?
+                    .session_id;
+                let entry = probe.session_entry(&session).expect("session registered");
+                entry.git_add.lock().unwrap().add("src/stale.rs");
+                entry.remote_inbox.lock().unwrap().pending.push_back((
+                    "inbox_stale".into(),
+                    dto::InboxPayload {
+                        text: Some("stale".into()),
+                        files: None,
+                    },
+                ));
+                {
+                    let mut timeline = entry.cursors.as_ref().unwrap().lock().unwrap();
+                    timeline.observe(&acp::SessionUpdate::UserMessageChunk(updates::text_chunk(
+                        "hi", "msg_live",
+                    )));
+                    timeline.end("msg_end_live");
+                }
+                assert!(
+                    entry.cursors.as_ref().unwrap().lock().unwrap().can_start(),
+                    "a completed live turn leaves the timeline at a cursor boundary"
+                );
+
+                let response: RewindResponse = request(
+                    &cx,
+                    RewindRequest {
+                        session_id: session,
+                        cursor_id: acp::CursorId::new("before/msg_turn_2"),
+                    },
+                )
+                .await?;
+
+                assert!(response.rewound);
+                assert_eq!(response.reason, None);
+                assert_eq!(
+                    backend.state().rewind_calls,
+                    vec![("ses_mock_1".to_string(), "msg_turn_2".to_string())]
+                );
+                assert!(entry.git_add.lock().unwrap().is_empty());
+                assert!(entry.remote_inbox.lock().unwrap().pending.is_empty());
+                assert!(
+                    !entry.cursors.as_ref().unwrap().lock().unwrap().can_start(),
+                    "cursors past the cut are no longer announced"
+                );
+                Ok(())
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_a_locally_running_turn() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let svc = backend.service();
+        let probe = Arc::clone(&svc);
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&captured);
+        run_service(
+            svc,
+            backend.clone(),
+            move |_backend, _collected, cx| async move {
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let session = request(&cx, NewSessionRequest::new(test_cwd()))
+                    .await?
+                    .session_id;
+                let entry = probe.session_entry(&session).expect("session registered");
+                let _turn_slot = entry
+                    .turn_lock
+                    .try_lock()
+                    .expect("a running turn holds the slot");
+                let outcome = request(
+                    &cx,
+                    RewindRequest {
+                        session_id: session,
+                        cursor_id: acp::CursorId::new("before/msg_turn_2"),
+                    },
+                )
+                .await;
+                *sink.lock().unwrap() = Some(outcome);
+                Ok(())
+            },
+        )
+        .await;
+        let response = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("rewind ran")
+            .expect("busy is reported, not an error");
+        assert!(!response.rewound);
+        assert_eq!(response.reason.as_deref(), Some("busy"));
+        assert!(backend.state().rewind_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_a_session_the_server_still_reports_running() {
+        let (outcome, calls) = rewind_attempt("before/msg_turn_2", |backend, _| {
+            backend.state().active_sessions.insert("ses_mock_1".into());
+        })
+        .await;
+        let response = outcome.expect("server busy is reported, not an error");
+        assert!(!response.rewound);
+        assert_eq!(response.reason.as_deref(), Some("busy"));
+        assert!(calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_background_work() {
+        let (outcome, calls) = rewind_attempt("before/msg_turn_2", |backend, _| {
+            backend.set_running_jobs(vec![dto::JobInfo {
+                id: "job_1".into(),
+                sessionID: "ses_mock_1".into(),
+                status: "running".into(),
+                childSessionID: None,
+            }]);
+        })
+        .await;
+        let response = outcome.expect("background work is reported, not an error");
+        assert!(!response.rewound);
+        assert_eq!(response.reason.as_deref(), Some("backgroundWork"));
+        assert!(calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_while_another_frontend_has_a_revert_staged() {
+        let (outcome, calls) = rewind_attempt("before/msg_turn_2", |backend, _| {
+            backend.state().rewind_pending = true;
+        })
+        .await;
+        let response = outcome.expect("a pending revert is reported, not an error");
+        assert!(!response.rewound);
+        assert_eq!(response.reason.as_deref(), Some("revertPending"));
+        assert_eq!(calls.len(), 1, "the guard runs after the cursor resolves");
+    }
+
+    #[tokio::test]
+    async fn rewind_maps_a_server_conflict_to_busy() {
+        let (outcome, calls) = rewind_attempt("before/msg_turn_2", |backend, _| {
+            backend.state().rewind_busy = true;
+        })
+        .await;
+        let response = outcome.expect("a 409 is reported, not an error");
+        assert!(!response.rewound);
+        assert_eq!(response.reason.as_deref(), Some("busy"));
+        assert_eq!(
+            calls.len(),
+            1,
+            "the refused attempt still reached the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_rejects_cursors_that_do_not_start_a_later_turn() {
+        for cursor in [
+            "before/msg_turn_1",
+            "before/msg_end_1",
+            "after/msg_end_2",
+            "before/msg_missing",
+            "not-a-cursor",
+        ] {
+            let (outcome, calls) = rewind_attempt(cursor, |_, _| {}).await;
+            let error = outcome.expect_err(cursor);
+            assert_eq!(
+                error.code,
+                agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                "{cursor}"
+            );
+            assert!(calls.is_empty(), "{cursor}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rewind_rejects_subagent_child_sessions() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let mut info = wire_session("ses_child_1", None, None, None);
+        info.parentID = Some("ses_parent".into());
+        backend.set_session(info);
+        let svc = backend.service();
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&captured);
+        run_service(
+            svc,
+            backend.clone(),
+            move |_backend, _collected, cx| async move {
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let session = acp::SessionId::new("ses_child_1");
+                request(
+                    &cx,
+                    acp::LoadSessionRequest::new(session.clone(), fixture_cwd()),
+                )
+                .await?;
+                let outcome = request(
+                    &cx,
+                    RewindRequest {
+                        session_id: session,
+                        cursor_id: acp::CursorId::new("before/msg_turn_2"),
+                    },
+                )
+                .await;
+                *sink.lock().unwrap() = Some(outcome);
+                Ok(())
+            },
+        )
+        .await;
+        let error = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("rewind ran")
+            .expect_err("a subagent child has no rewindable history");
+        assert_eq!(error.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+        assert!(backend.state().rewind_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_rewind_commit_resets_the_attached_session() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let svc = backend.service();
+        let probe = Arc::clone(&svc);
+        run_service(
+            svc,
+            backend.clone(),
+            move |backend, _collected, cx| async move {
+                request(
+                    &cx,
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        acp::ClientCapabilities::new().session(
+                            acp::ClientSessionCapabilities::new()
+                                .cursors(acp::SessionCursorsCapabilities::new()),
+                        ),
+                    ),
+                )
+                .await?;
+                let session = acp::SessionId::new("ses_mock_1");
+                request(
+                    &cx,
+                    acp::LoadSessionRequest::new(session.clone(), fixture_cwd()),
+                )
+                .await?;
+                wait_for_listener(&backend).await;
+                let entry = probe.session_entry(&session).expect("session attached");
+                entry.git_add.lock().unwrap().add("src/stale.rs");
+                entry.remote_inbox.lock().unwrap().pending.push_back((
+                    "inbox_stale".into(),
+                    dto::InboxPayload {
+                        text: Some("stale".into()),
+                        files: None,
+                    },
+                ));
+                {
+                    let mut timeline = entry.cursors.as_ref().unwrap().lock().unwrap();
+                    timeline.observe(&acp::SessionUpdate::UserMessageChunk(updates::text_chunk(
+                        "hi", "msg_live",
+                    )));
+                    timeline.end("msg_end_live");
+                }
+
+                backend.remote_push(dto::SessionEvent::RevertCommitted(dto::RevertCommitted {
+                    sessionID: "ses_mock_1".into(),
+                }));
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !entry.git_add.lock().unwrap().is_empty() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "a remote rewind commit never reset the session"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(entry.remote_inbox.lock().unwrap().pending.is_empty());
+                assert!(!entry.cursors.as_ref().unwrap().lock().unwrap().can_start());
+                Ok(())
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn load_hides_history_behind_a_staged_revert() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let mut info = wire_session("ses_mock_1", None, None, None);
+        info.revert = Some(dto::SessionRevert {
+            messageID: Some("msg_turn_2".into()),
+        });
+        backend.set_session(info);
+
+        let collected = run_client(&backend, |_, collected, cx| async move {
+            initialize(&cx).await?;
+            request(&cx, LoadSessionRequest::new("ses_mock_1", test_cwd())).await?;
+            wait_for(&collected, |updates| {
+                updates.iter().any(|notice| {
+                    matches!(
+                        &notice.update,
+                        acp::SessionUpdate::UserMessageChunk(chunk)
+                            if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "msg_turn_1")
+                    )
+                })
+            })
+            .await;
+            Ok(())
+        })
+        .await;
+
+        let updates = collected.lock().unwrap();
+        let users: Vec<_> = updates
+            .iter()
+            .filter_map(|notice| match &notice.update {
+                acp::SessionUpdate::UserMessageChunk(chunk) => chunk.message_id.clone(),
+                _ => None,
+            })
+            .map(|id| id.0.to_string())
+            .collect();
+        assert_eq!(
+            users,
+            ["msg_turn_1"],
+            "the staged boundary and newer stay hidden"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_read_hides_history_behind_a_staged_revert() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let mut info = wire_session("ses_mock_1", None, None, None);
+        info.revert = Some(dto::SessionRevert {
+            messageID: Some("msg_turn_2".into()),
+        });
+        backend.set_session(info);
+
+        let collected = run_client(&backend, |_, collected, cx| async move {
+            initialize(&cx).await?;
+            let response = request(&cx, session_read_request("ses_mock_1")).await?;
+            assert_eq!(response, serde_json::json!({}));
+            wait_for(&collected, |updates| {
+                updates.iter().any(|notice| {
+                    matches!(
+                        &notice.update,
+                        acp::SessionUpdate::UserMessageChunk(chunk)
+                            if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "msg_turn_1")
+                    )
+                })
+            })
+            .await;
+            Ok(())
+        })
+        .await;
+
+        let updates = collected.lock().unwrap();
+        let users: Vec<_> = updates
+            .iter()
+            .filter_map(|notice| match &notice.update {
+                acp::SessionUpdate::UserMessageChunk(chunk) => chunk.message_id.clone(),
+                _ => None,
+            })
+            .map(|id| id.0.to_string())
+            .collect();
+        assert_eq!(users, ["msg_turn_1"]);
+    }
+
+    #[tokio::test]
+    async fn remote_rewind_commit_defers_its_reset_to_the_turn_end() {
+        let backend = MockBackend::new();
+        backend.state().repeat_messages = true;
+        backend.set_messages(revert_history());
+        let svc = backend.service();
+        let probe = Arc::clone(&svc);
+        run_service(
+            svc,
+            backend.clone(),
+            move |backend, _collected, cx| async move {
+                request(&cx, InitializeRequest::new(ProtocolVersion::V1)).await?;
+                let session = acp::SessionId::new("ses_mock_1");
+                request(
+                    &cx,
+                    acp::LoadSessionRequest::new(session.clone(), fixture_cwd()),
+                )
+                .await?;
+                wait_for_listener(&backend).await;
+                let entry = probe.session_entry(&session).expect("session attached");
+                entry.git_add.lock().unwrap().add("src/live.rs");
+                entry.in_turn.store(true, Ordering::Release);
+
+                backend.remote_push(dto::SessionEvent::RevertCommitted(dto::RevertCommitted {
+                    sessionID: "ses_mock_1".into(),
+                }));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(
+                    entry.git_add.lock().unwrap().pending().len(),
+                    1,
+                    "the reset waits for the turn to end"
+                );
+
+                entry.in_turn.store(false, Ordering::Release);
+                entry.settle_deferred_rewind_reset();
+                assert!(entry.git_add.lock().unwrap().is_empty());
+                assert!(entry.remote_inbox.lock().unwrap().pending.is_empty());
+                Ok(())
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

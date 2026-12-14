@@ -463,6 +463,29 @@ impl OpencodeClient {
         .await
     }
 
+    pub async fn revert_stage(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<crate::dto::SessionRevert, ApiError> {
+        let url = self.session_url(session_id, "revert/stage");
+        self.post_data(
+            url,
+            &serde_json::json!({ "messageID": message_id, "files": false }),
+        )
+        .await
+    }
+
+    pub async fn revert_commit(&self, session_id: &str) -> Result<(), ApiError> {
+        let url = self.session_url(session_id, "revert/commit");
+        self.send_unit(Method::POST, url, None).await
+    }
+
+    pub async fn revert_clear(&self, session_id: &str) -> Result<(), ApiError> {
+        let url = self.session_url(session_id, "revert");
+        self.send_unit(Method::DELETE, url, None).await
+    }
+
     pub async fn set_model(&self, session_id: &str, model: &ModelRef) -> Result<(), ApiError> {
         let url = self.session_url(session_id, "model");
         self.send_json_unit(Method::POST, url, &serde_json::json!({ "model": model }))
@@ -843,6 +866,21 @@ pub(crate) mod tests {
     pub(crate) async fn mock_server(
         exchanges: Vec<(String, Option<String>)>,
     ) -> (OpencodeClient, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        mock_server_statuses(
+            exchanges
+                .into_iter()
+                .map(|(request, response)| {
+                    let status = if response.is_some() { 200 } else { 204 };
+                    (request, status, response)
+                })
+                .collect(),
+        )
+        .await
+    }
+
+    pub(crate) async fn mock_server_statuses(
+        exchanges: Vec<(String, u16, Option<String>)>,
+    ) -> (OpencodeClient, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -851,7 +889,7 @@ pub(crate) mod tests {
             OpencodeClient::new(format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
         let server = tokio::spawn(async move {
             let mut bodies = Vec::new();
-            for (request, response) in exchanges {
+            for (request, status, response) in exchanges {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
@@ -872,12 +910,14 @@ pub(crate) mod tests {
                 let mut body = vec![0; content_length];
                 socket.read_exact(&mut body).await.unwrap();
                 bodies.push(body);
-                let (status, response) = match response.as_deref() {
-                    Some(body) => ("200 OK", body),
-                    None => ("204 No Content", ""),
+                let response = response.unwrap_or_default();
+                let reason = match status {
+                    200 => "OK",
+                    204 => "No Content",
+                    _ => "Error",
                 };
                 let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                     response.len()
                 );
                 socket.write_all(reply.as_bytes()).await.unwrap();
@@ -905,6 +945,36 @@ pub(crate) mod tests {
         let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
         assert_eq!(ids, ["ses_a", "ses_b"]);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revert_stage_is_history_only_and_commit_and_clear_are_body_less() {
+        let (client, server) = mock_server(vec![
+            (
+                "POST /api/session/ses_test/revert/stage HTTP/1.1".into(),
+                Some(r#"{"data":{"messageID":"msg_1","files":[]}}"#.into()),
+            ),
+            (
+                "POST /api/session/ses_test/revert/commit HTTP/1.1".into(),
+                None,
+            ),
+            ("DELETE /api/session/ses_test/revert HTTP/1.1".into(), None),
+        ])
+        .await;
+
+        let staged = client.revert_stage("ses_test", "msg_1").await.unwrap();
+        assert_eq!(staged.messageID.as_deref(), Some("msg_1"));
+        client.revert_commit("ses_test").await.unwrap();
+        client.revert_clear("ses_test").await.unwrap();
+
+        let bodies = server.await.unwrap();
+        let stage: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(
+            stage,
+            serde_json::json!({"messageID": "msg_1", "files": false}),
+            "staging must never ask OpenCode to restore files"
+        );
+        assert!(bodies[1].is_empty() && bodies[2].is_empty());
     }
 
     #[tokio::test]

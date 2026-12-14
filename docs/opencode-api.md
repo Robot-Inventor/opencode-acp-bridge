@@ -36,6 +36,9 @@ Official `opencode acp` behavior was source-checked against the v2.5.1 tag
 | Compact/summarize | `POST /api/session/{id}/compact` | |
 | Cancel turn | `POST /api/session/{id}/interrupt` | (dev calls this `abort`) |
 | Fork | `POST /api/session/{id}/fork` | `{"before": "msg_…"` \| `null`} → the NEW session's info (agent/model/location inherited from the parent) |
+| Rewind stage | `POST /api/session/{id}/revert/stage` | `{messageID, files?}` → staged revert; `files:false` skips the file restore (history-only) |
+| Rewind clear | `DELETE /api/session/{id}/revert` | |
+| Rewind commit | `POST /api/session/{id}/revert/commit` | deletes the boundary message and every later message (DB rows); files are not touched |
 | Switch model | `POST /api/session/{id}/model` | `{model: {id, providerID, variant?}}` → 204 |
 | Messages | `GET /api/session/{id}/message` | → `{data: [MessageRecord…], cursor}` (newest first) |
 | Message detail | `GET /api/session/{id}/message/{msgID}` | → message record |
@@ -76,6 +79,15 @@ fixtures are authoritative for real-world shapes.
   for fork.
 - `POST …/fork` on a session with **no messages** → `400`
   `{"_tag": "InvalidRequestError", "message": "Cannot fork empty session: <id>", "kind": "empty_session"}`.
+- The revert routes answer `409` `{"_tag": "SessionBusyError"}` while a turn
+  runs, and `404` for an unknown session or boundary message.
+- `POST …/revert/commit` **physically deletes** the boundary message and every
+  later message (plus inbox rows at or after the boundary). The v2 API has no
+  unrevert.
+- Submitting a prompt (or a compaction) while a revert is staged commits it
+  first; the staged boundary is never visible to the model.
+- `GET …/message` does **not** filter at a staged boundary — hiding the
+  staged-back range is the client's job (the TUI cuts at `session.revert.messageID`).
 
 ## SSE event taxonomy (verified on the wire)
 
@@ -149,6 +161,30 @@ by its session tree.
   changed)
 - `project.updated {id, canonical, vcs, time, sandboxes}`
 - `server.connected {}` (first frame after connect)
+- `session.revert.staged {sessionID, revert: {messageID, snapshot?, files: []}}`
+- `session.revert.cleared {sessionID}`
+- `session.revert.committed {sessionID, to}`
+
+### Session revert / history-only rewind (verified on 2.5.1, 2026-12-14)
+
+`stage` computes the cut at `messageID` (pass a **user** message: the file plan
+collects only assistant steps *after* the boundary, while `commit` deletes from
+the boundary inclusive) and records a staged boundary on the session. Repeating
+`stage` while one is pending restores the previous stage's files from its
+captured snapshot first, so a second `files:false` stage can still roll files
+back. A fresh `files:false` stage captures a snapshot and cancels the session's
+background CodeMode REPL job, but restores nothing, and `clear` on it rewrites
+nothing (`revert.files` is empty).
+
+The bridge's `--zed-git-add` state is history-independent: paths collected from
+a turn that a rewind removes cannot be told apart from the surviving turn's
+paths, so the rewind drops the whole pending set.
+
+The bridge refuses `_session/rewind` with `revertPending` while a revert is
+already staged, because the re-stage above would restore the earlier stage's
+files before this history-only cut could run. The check is best-effort: the
+revert API has no compare-and-swap, so the bridge also verifies the boundary
+in the stage response and abandons the stage if another client replaced it.
 
 ### Permission loop — fully verified on the wire (dual-subscriber probe)
 

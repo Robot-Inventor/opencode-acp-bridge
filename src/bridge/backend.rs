@@ -371,6 +371,48 @@ impl OpenCodeBackend for HttpBackend {
         )
     }
 
+    fn rewind_session(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
+        let session_id = session_id.to_string();
+        let message_id = message_id.to_string();
+        Box::pin(self.call_once(async move |client| {
+            if client.get_session(&session_id).await?.revert.is_some() {
+                return Err(dto::RevertPending.into());
+            }
+            let staged = client.revert_stage(&session_id, &message_id).await?;
+            if let Some(other) = staged.messageID.as_deref()
+                && other != message_id
+            {
+                let cleared = client.revert_clear(&session_id).await;
+                return Err(anyhow::anyhow!(
+                    "another client changed the staged revert boundary to {other}; cleared the stage: {}",
+                    cleared.is_ok()
+                ));
+            }
+            let commit_error = match client.revert_commit(&session_id).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            match client.get_session(&session_id).await {
+                Ok(info) if info.revert.is_some() => match client.revert_clear(&session_id).await {
+                    Ok(()) => Err(commit_error.into()),
+                    Err(clear_error) => Err(anyhow::anyhow!(
+                        "the staged rewind could not be cleared and may cut the history on the next prompt (commit: {commit_error}; clear: {clear_error})"
+                    )),
+                },
+                Ok(_) => Err(anyhow::anyhow!(
+                    "the rewind may have been committed while the commit response failed: {commit_error}"
+                )),
+                Err(state_error) => {
+                    let cleared = client.revert_clear(&session_id).await;
+                    Err(anyhow::anyhow!(
+                        "the rewind outcome is unknown (commit: {commit_error}; state: {state_error}); best-effort clear: {}",
+                        cleared.is_ok()
+                    ))
+                }
+            }
+        }))
+    }
+
     fn event_stream(&self, session_id: &str) -> BackendFuture<'_, EventStream> {
         let session_id = session_id.to_owned();
         Box::pin(self.call_once(move |client| async move {
@@ -1018,6 +1060,152 @@ mod tests {
             server.await.unwrap(),
             [br#"{"before":"msg_next"}"#.as_slice(), b"{}", b""]
         );
+    }
+
+    #[tokio::test]
+    async fn rewind_clears_a_staged_revert_when_the_commit_fails() {
+        use crate::opencode::api::tests::mock_server_statuses;
+
+        let (client, server) = mock_server_statuses(vec![
+            (
+                "GET /api/session/ses_x HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"id":"ses_x"}}"#.into()),
+            ),
+            (
+                "POST /api/session/ses_x/revert/stage HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"messageID":"msg_2","files":[]}}"#.into()),
+            ),
+            (
+                "POST /api/session/ses_x/revert/commit HTTP/1.1".into(),
+                500,
+                Some(r#"{"_tag":"UnknownError","message":"boom"}"#.into()),
+            ),
+            (
+                "GET /api/session/ses_x HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"id":"ses_x","revert":{"messageID":"msg_2"}}}"#.into()),
+            ),
+            (
+                "DELETE /api/session/ses_x/revert HTTP/1.1".into(),
+                204,
+                None,
+            ),
+        ])
+        .await;
+        let backend = HttpBackend::new(client);
+
+        let error = backend
+            .rewind_session("ses_x", "msg_2")
+            .await
+            .expect_err("the commit failure is surfaced");
+        assert!(!error.is::<dto::RevertPending>());
+
+        let bodies = server.await.unwrap();
+        let stage: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        assert_eq!(
+            stage,
+            serde_json::json!({"messageID": "msg_2", "files": false})
+        );
+        assert!(bodies[4].is_empty(), "the clear carries no body");
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_a_pending_revert_before_staging() {
+        use crate::opencode::api::tests::mock_server_statuses;
+
+        let (client, server) = mock_server_statuses(vec![(
+            "GET /api/session/ses_x HTTP/1.1".into(),
+            200,
+            Some(r#"{"data":{"id":"ses_x","revert":{"messageID":"msg_9"}}}"#.into()),
+        )])
+        .await;
+        let backend = HttpBackend::new(client);
+
+        let error = backend
+            .rewind_session("ses_x", "msg_2")
+            .await
+            .expect_err("a pending revert must block a history-only rewind");
+        assert!(error.is::<dto::RevertPending>());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rewind_reports_a_stage_it_could_not_clear() {
+        use crate::opencode::api::tests::mock_server_statuses;
+
+        let (client, server) = mock_server_statuses(vec![
+            (
+                "GET /api/session/ses_x HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"id":"ses_x"}}"#.into()),
+            ),
+            (
+                "POST /api/session/ses_x/revert/stage HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"messageID":"msg_2","files":[]}}"#.into()),
+            ),
+            (
+                "POST /api/session/ses_x/revert/commit HTTP/1.1".into(),
+                409,
+                Some(r#"{"_tag":"SessionBusyError"}"#.into()),
+            ),
+            (
+                "GET /api/session/ses_x HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"id":"ses_x","revert":{"messageID":"msg_2"}}}"#.into()),
+            ),
+            (
+                "DELETE /api/session/ses_x/revert HTTP/1.1".into(),
+                409,
+                Some(r#"{"_tag":"SessionBusyError"}"#.into()),
+            ),
+        ])
+        .await;
+        let backend = HttpBackend::new(client);
+
+        let error = backend
+            .rewind_session("ses_x", "msg_2")
+            .await
+            .expect_err("an uncleared stage is not a plain refusal");
+        assert!(
+            error.to_string().contains("could not be cleared"),
+            "{error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewind_abandons_a_boundary_another_client_staged() {
+        use crate::opencode::api::tests::mock_server_statuses;
+
+        let (client, server) = mock_server_statuses(vec![
+            (
+                "GET /api/session/ses_x HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"id":"ses_x"}}"#.into()),
+            ),
+            (
+                "POST /api/session/ses_x/revert/stage HTTP/1.1".into(),
+                200,
+                Some(r#"{"data":{"messageID":"msg_9","files":[]}}"#.into()),
+            ),
+            ("DELETE /api/session/ses_x/revert HTTP/1.1".into(), 204, None),
+        ])
+        .await;
+        let backend = HttpBackend::new(client);
+
+        let error = backend
+            .rewind_session("ses_x", "msg_2")
+            .await
+            .expect_err("a foreign boundary must not be committed");
+        assert!(
+            error.to_string().contains("changed the staged revert boundary"),
+            "{error}"
+        );
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 3);
     }
 
     #[tokio::test]

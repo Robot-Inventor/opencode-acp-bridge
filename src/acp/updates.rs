@@ -887,6 +887,7 @@ pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
         dto::SessionEvent::FormCreated(f) => Some(&f.form.sessionID),
         dto::SessionEvent::FormReplied(f) => Some(&f.sessionID),
         dto::SessionEvent::FormCancelled(f) => Some(&f.sessionID),
+        dto::SessionEvent::RevertCommitted(r) => Some(&r.sessionID),
         dto::SessionEvent::CatalogUpdated(_) => None,
     }
 }

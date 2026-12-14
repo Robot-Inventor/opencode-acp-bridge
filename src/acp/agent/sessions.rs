@@ -8,6 +8,22 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     )
 }
 
+fn is_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::opencode::api::ApiError>(),
+        Some(crate::opencode::api::ApiError::Http { status: 409, .. })
+    )
+}
+
+fn cut_staged_revert(records: &mut Vec<dto::MessageRecord>, revert: Option<&dto::SessionRevert>) {
+    let Some(boundary) = revert.and_then(|revert| revert.messageID.as_deref()) else {
+        return;
+    };
+    if let Some(index) = records.iter().position(|record| record.id == boundary) {
+        records.drain(..=index);
+    }
+}
+
 fn restored_modes(
     current: Option<&str>,
     modes: Vec<acp::SessionMode>,
@@ -464,7 +480,7 @@ impl AgentService {
             None
         };
         let mut timeline = cursor_records.is_some().then(cursors::Timeline::default);
-        let records = match cursor_records {
+        let mut records = match cursor_records {
             Some(records) => records,
             None => match self.backend.messages(&req.session_id.0).await {
                 Ok(records) => records,
@@ -479,6 +495,10 @@ impl AgentService {
         let session_info = self.backend.get_session(&req.session_id.0).await
             .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed"))
             .ok();
+        cut_staged_revert(
+            &mut records,
+            session_info.as_ref().and_then(|info| info.revert.as_ref()),
+        );
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&req.session_id.0, text).await
         {
@@ -725,6 +745,11 @@ impl AgentService {
                     ));
                 }
             };
+            let mut records = records;
+            cut_staged_revert(
+                &mut records,
+                info.as_ref().and_then(|info| info.revert.as_ref()),
+            );
             let children = self.discover_children(&req.session_id.0, &records).await;
             let child_metas: Vec<replay::ReplayChildMeta> = children
                 .iter()
@@ -902,5 +927,102 @@ impl AgentService {
             "replay: child sessions paired with their task calls"
         );
         discovered
+    }
+
+    pub(super) async fn rewind_session(
+        self: &Arc<Self>,
+        req: RewindRequest,
+        responder: Responder<RewindResponse>,
+    ) -> Result<(), AcpError> {
+        let Some(entry) = self.session_entry(&req.session_id) else {
+            return responder
+                .respond_with_error(acp::Error::session_not_found(req.session_id.clone()).into());
+        };
+        if entry.kind == SessionKind::Child {
+            return responder
+                .respond_with_error(invalid("subagent child sessions cannot be rewound"));
+        }
+        let Ok(_turn_slot) = entry.turn_lock.try_lock() else {
+            return responder.respond(RewindResponse::refused("busy"));
+        };
+        let active = match self.backend.active_sessions().await {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::warn!(%error, session = %req.session_id, "rewind: active session lookup failed");
+                return responder.respond_with_internal_error(format!(
+                    "could not check whether the session is running: {error}"
+                ));
+            }
+        };
+        if active.contains(req.session_id.0.as_ref()) {
+            return responder.respond(RewindResponse::refused("busy"));
+        }
+        let jobs = match self.backend.pending_jobs(&req.session_id.0).await {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                tracing::warn!(%error, session = %req.session_id, "rewind: pending job lookup failed");
+                return responder.respond_with_internal_error(format!(
+                    "could not check the session's background work: {error}"
+                ));
+            }
+        };
+        if !jobs.is_empty() {
+            return responder.respond(RewindResponse::refused("backgroundWork"));
+        }
+        let Some(target) = cursors::cursor_target(&req.cursor_id) else {
+            return responder.respond_with_error(
+                AcpError::invalid_params()
+                    .data(serde_json::json!({"message": "invalid session cursor"})),
+            );
+        };
+        let records = match self.backend.cursor_messages(&req.session_id.0, true).await {
+            Ok(records) => records,
+            Err(error) if is_not_found(&error) => {
+                return responder.respond_with_error(
+                    acp::Error::session_not_found(req.session_id.clone()).into(),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, session = %req.session_id, "rewind: could not read history");
+                return responder
+                    .respond_with_error(invalid("could not resolve the session cursor"));
+            }
+        };
+        let Some(boundary) = cursors::rewind_target(target, &records) else {
+            return responder.respond_with_error(
+                AcpError::invalid_params()
+                    .data(serde_json::json!({"message": "invalid session cursor"})),
+            );
+        };
+        match self
+            .backend
+            .rewind_session(&req.session_id.0, &boundary)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if error.is::<dto::RevertPending>() => {
+                return responder.respond(RewindResponse::refused("revertPending"));
+            }
+            Err(error) if is_busy(&error) => {
+                return responder.respond(RewindResponse::refused("busy"));
+            }
+            Err(error) if is_not_found(&error) => {
+                return responder
+                    .respond_with_error(invalid("the session or cursor no longer exists"));
+            }
+            Err(error) => {
+                tracing::error!(%error, session = %req.session_id, "rewind: OpenCode revert failed");
+                return responder.respond_with_internal_error(format!(
+                    "opencode session rewind failed: {error}"
+                ));
+            }
+        }
+        entry.reset_after_rewind();
+        tracing::info!(
+            session = %req.session_id,
+            boundary = %boundary,
+            "ACP _session/rewind -> opencode revert (history only)"
+        );
+        responder.respond(RewindResponse::rewound())
     }
 }

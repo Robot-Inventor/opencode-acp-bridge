@@ -86,7 +86,14 @@ pub struct SessionInfo {
     pub location: Option<Location>,
     pub agent: Option<String>,
     pub model: Option<ModelRef>,
+    pub revert: Option<SessionRevert>,
     pub time: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionRevert {
+    #[serde(default)]
+    pub messageID: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +112,10 @@ pub enum ForkBoundary {
 #[derive(Debug, thiserror::Error)]
 #[error("OpenCode could not fork at the specified cursor boundary")]
 pub struct ForkBoundaryChanged;
+
+#[derive(Debug, thiserror::Error)]
+#[error("a session revert is already staged")]
+pub struct RevertPending;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {
@@ -890,6 +901,12 @@ pub enum SessionEvent {
     FormCreated(FormCreated),
     FormReplied(FormReplied),
     FormCancelled(FormCancelled),
+    RevertCommitted(RevertCommitted),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RevertCommitted {
+    pub sessionID: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -965,7 +982,8 @@ pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
         "session.inbox.cancelled" => InboxCancelled,
         "form.created" => FormCreated,
         "form.replied" => FormReplied,
-        "form.cancelled" => FormCancelled
+        "form.cancelled" => FormCancelled,
+        "session.revert.committed" => RevertCommitted
     }
 }
 
@@ -992,6 +1010,27 @@ pub(crate) mod test_events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revert_events_decode_with_the_session_id() {
+        let committed = decode_event(
+            "session.revert.committed",
+            &serde_json::json!({"sessionID": "ses_1", "to": "msg_2"}),
+        )
+        .expect("committed decodes");
+        assert!(
+            matches!(committed, SessionEvent::RevertCommitted(ref r) if r.sessionID == "ses_1"),
+            "committed"
+        );
+    }
+
+    #[test]
+    fn a_staged_revert_survives_without_its_boundary_id() {
+        let info: SessionInfo =
+            serde_json::from_value(serde_json::json!({"id": "ses_1", "revert": {}}))
+                .expect("an empty marker must not break the session");
+        assert!(info.revert.and_then(|revert| revert.messageID).is_none());
+    }
 
     #[test]
     fn model_ref_normalizes_the_default_variant_sentinel() {

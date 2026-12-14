@@ -576,6 +576,16 @@ mod tests {
     }
 
     #[test]
+    fn revert_commits_decode_into_events() {
+        let committed = decode_frame(
+            r#"{"type":"session.revert.committed","data":{"sessionID":"ses_1","to":"msg_2"}}"#,
+        );
+        assert!(
+            matches!(committed, Some(SessionEvent::RevertCommitted(revert)) if revert.sessionID == "ses_1")
+        );
+    }
+
+    #[test]
     fn unknown_and_malformed_frames_are_skipped() {
         assert!(decode_frame(r#"{"type":"rpc.aft.statusInvalidated","data":{}}"#).is_none());
         assert!(

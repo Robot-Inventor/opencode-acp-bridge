@@ -200,6 +200,27 @@ impl AgentService {
             return Ok(());
         };
 
+        if let dto::SessionEvent::RevertCommitted(revert) = event {
+            let Some(entry) = self.session_entry(&acp::SessionId::from(revert.sessionID.clone()))
+            else {
+                return Ok(());
+            };
+            if entry.in_turn.load(Ordering::Acquire) {
+                entry.rewind_reset_pending.store(true, Ordering::Release);
+                tracing::debug!(
+                    session = %revert.sessionID,
+                    "remote rewind committed during a turn — resetting after the turn ends"
+                );
+                return Ok(());
+            }
+            entry.reset_after_rewind();
+            tracing::info!(
+                session = %revert.sessionID,
+                "remote rewind committed — dropped stale cursors, staged paths, and undelivered prompts"
+            );
+            return Ok(());
+        }
+
         if let Some(parent_id) = child_parents.get(session_id) {
             let parent_sid = acp::SessionId::from(parent_id.clone());
             let child_sid = acp::SessionId::from(session_id.to_string());
