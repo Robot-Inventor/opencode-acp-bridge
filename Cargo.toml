@@ -11,7 +11,7 @@ agent-client-protocol = { version = "=5.8.0", features = ["unstable", "stdio"] }
 
 tokio = { version = "1", features = ["full"] }
 
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "rustls-tls"] }
 eventsource-stream = "0.2"
 percent-encoding = "2"
 futures-util = "0.3"

@@ -17,7 +17,7 @@ use agent_client_protocol::{
 use futures_util::StreamExt;
 
 use crate::dto;
-use crate::opencode::client_mcp::{self, StdioServer};
+use crate::opencode::client_mcp::{self, ClientServer, HttpServer, StdioServer};
 
 use super::{cursors, replay, toks, updates};
 use configuration::{SessionModelDefaults, build_config_options, default_mode_id};
@@ -1103,6 +1103,7 @@ impl AgentService {
         responder: Responder<acp::InitializeResponse>,
     ) -> Result<(), AcpError> {
         let caps = acp::AgentCapabilities::new()
+            .mcp_capabilities(acp::McpCapabilities::new().http(true))
             .prompt_capabilities(
                 acp::PromptCapabilities::new()
                     .embedded_context(true)
@@ -6712,6 +6713,14 @@ mod tests {
             let init = initialize(&cx).await?;
             let caps = init.agent_capabilities;
             assert!(caps.load_session);
+            assert!(
+                caps.mcp_capabilities.http,
+                "http MCP servers are accepted"
+            );
+            assert!(
+                !caps.mcp_capabilities.sse,
+                "sse MCP servers are not claimed"
+            );
             assert!(
                 caps.session_capabilities.list.is_some(),
                 "session/list advertised"

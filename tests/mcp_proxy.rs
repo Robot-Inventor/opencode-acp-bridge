@@ -8,8 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
-use opencode_acp_bridge::opencode::client_mcp::{ClientMcpRegistry, StdioServer};
+use futures_util::StreamExt;
+use opencode_acp_bridge::opencode::client_mcp::{
+    ClientMcpRegistry, ClientServer, HttpServer, StdioServer,
+};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
@@ -92,10 +96,10 @@ fn port_file(label: &str) -> std::path::PathBuf {
     ))
 }
 
-fn fake_stdio_server(name: &str, label: &str) -> StdioServer {
+fn fake_stdio_server(name: &str, label: &str) -> ClientServer {
     let path = port_file(label);
     let _ = std::fs::remove_file(&path);
-    StdioServer {
+    ClientServer::Stdio(StdioServer {
         name: name.to_string(),
         command: std::env::current_exe().expect("the test binary exists"),
         args: vec![
@@ -107,7 +111,7 @@ fn fake_stdio_server(name: &str, label: &str) -> StdioServer {
             (FAKE_ENV.to_string(), "1".to_string()),
             (FAKE_PORT_ENV.to_string(), path.display().to_string()),
         ],
-    }
+    })
 }
 
 fn child_alive(port: u16) -> bool {
@@ -195,22 +199,298 @@ async fn wait_for(events: &Events, name: &str, event: &str, minimum: usize) {
 }
 
 fn connect_count(events: &Events, name: &str) -> usize {
+    event_count(events, name, "connect")
+}
+
+fn event_count(events: &Events, name: &str, event: &str) -> usize {
     events
         .lock()
         .expect("events lock")
         .iter()
-        .filter(|(n, e)| n == name && e == "connect")
+        .filter(|(n, e)| n == name && e == event)
         .count()
+}
+
+/// A minimal Streamable HTTP MCP server: JSON-RPC in the POST body, JSON or
+/// SSE back, an `Mcp-Session-Id` and the negotiated protocol version that
+/// later requests must repeat, and the `x-api-key` header the declaration
+/// carries. Tools named `explode`, `dropped`, and `redirect` exercise the
+/// failure paths; the redirect target counts the requests it receives.
+async fn serve_fake_http_mcp(
+    events: Events,
+    api_key: &str,
+) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fake MCP server");
+    let port = listener.local_addr().expect("bound listener").port();
+    let target = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the redirect target");
+    let target_port = target.local_addr().expect("bound listener").port();
+    let redirect_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let hits = Arc::clone(&redirect_hits);
+        tokio::spawn(async move {
+            while target.accept().await.is_ok() {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+    let api_key = api_key.to_string();
+    let redirect_url = format!("http://127.0.0.1:{target_port}/elsewhere");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _addr)) = listener.accept().await {
+            let events = events.clone();
+            let api_key = api_key.clone();
+            let redirect_url = redirect_url.clone();
+            tokio::spawn(async move {
+                let Some(request) = read_http_request(&mut stream).await else {
+                    return;
+                };
+                answer_mcp(&mut stream, request, &events, &api_key, &redirect_url).await;
+            });
+        }
+    });
+    (port, redirect_hits)
+}
+
+struct HttpRequest {
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<HttpRequest> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let method = lines.next()?.split_whitespace().next()?.to_owned();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < length {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Some(HttpRequest {
+        method,
+        headers,
+        body,
+    })
+}
+
+async fn respond_http(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &str,
+) {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(content_type) = content_type {
+        response.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    for (name, value) in extra {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    response.push_str("\r\n");
+    response.push_str(body);
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+async fn answer_mcp(
+    stream: &mut tokio::net::TcpStream,
+    request: HttpRequest,
+    events: &Events,
+    api_key: &str,
+    redirect_url: &str,
+) {
+    const SESSION: &str = "fake-session";
+    if request.method != "POST" {
+        respond_http(stream, "405 Method Not Allowed", None, &[], "").await;
+        return;
+    }
+    if request.header("x-api-key") != Some(api_key) {
+        respond_http(stream, "401 Unauthorized", None, &[], "").await;
+        return;
+    }
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+        respond_http(stream, "400 Bad Request", None, &[], "").await;
+        return;
+    };
+    let method = message
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let id = message
+        .get("id")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if method == "initialize" {
+        push(events, "http", "initialize");
+        let resumed = request.header("mcp-session-id").is_some();
+        push(
+            events,
+            "http",
+            if resumed {
+                "initialize-resumed"
+            } else {
+                "initialize-new-session"
+            },
+        );
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-http", "version": "0.0.0"},
+            },
+        })
+        .to_string();
+        respond_http(
+            stream,
+            "200 OK",
+            Some("application/json"),
+            &[("Mcp-Session-Id", SESSION)],
+            &body,
+        )
+        .await;
+        return;
+    }
+    if request.header("mcp-session-id") != Some(SESSION)
+        || request.header("mcp-protocol-version") != Some("2025-06-18")
+    {
+        respond_http(stream, "404 Not Found", None, &[], "").await;
+        return;
+    }
+    match method {
+        "notifications/initialized" => {
+            push(events, "http", "initialized");
+            respond_http(stream, "202 Accepted", None, &[], "").await;
+        }
+        "tools/list" => {
+            push(events, "http", "tools-list");
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"tools": [{"name": "ping", "description": "Answers pong", "inputSchema": {"type": "object"}}]},
+            })
+            .to_string();
+            respond_http(stream, "200 OK", Some("application/json"), &[], &body).await;
+        }
+        "tools/call" => {
+            let tool = message
+                .pointer("/params/name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            match tool {
+                "explode" => {
+                    push(events, "http", "explode");
+                    respond_http(
+                        stream,
+                        "500 Internal Server Error",
+                        Some("text/plain"),
+                        &[],
+                        "the tool failed",
+                    )
+                    .await;
+                }
+                "dropped" => {
+                    push(events, "http", "dropped");
+                    let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+                    respond_http(stream, "200 OK", Some("text/event-stream"), &[], body).await;
+                }
+                "redirect" => {
+                    push(events, "http", "redirect");
+                    respond_http(stream, "302 Found", None, &[("Location", redirect_url)], "")
+                        .await;
+                }
+                "empty" => {
+                    push(events, "http", "empty");
+                    respond_http(stream, "200 OK", Some("application/json"), &[], "").await;
+                }
+                "mismatch" => {
+                    push(events, "http", "mismatch");
+                    let body = json!({"jsonrpc": "2.0", "id": 9999, "result": {}}).to_string();
+                    respond_http(stream, "200 OK", Some("application/json"), &[], &body).await;
+                }
+                "garbage" => {
+                    push(events, "http", "garbage");
+                    respond_http(stream, "200 OK", Some("text/plain"), &[], "not json").await;
+                }
+                _ => {
+                    push(events, "http", "tools-call");
+                    let body = format!(
+                        "event: message\ndata: {}\n\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"content": [{"type": "text", "text": "pong"}]},
+                        })
+                    );
+                    respond_http(stream, "200 OK", Some("text/event-stream"), &[], &body).await;
+                }
+            }
+        }
+        _ => {
+            let body = json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+            respond_http(stream, "200 OK", Some("application/json"), &[], &body).await;
+        }
+    }
 }
 
 /// Serves `GET /api/experimental/client-mcp` upgrades and plays opencode's
 /// role on each accepted socket: a full MCP client handshake against whatever
-/// answers behind the proxy, then it stays idle until the test closes it.
+/// answers behind the proxy, then it runs the requested script.
+#[derive(Clone, Copy)]
+enum Script {
+    /// One successful `ping` call, then idle.
+    Happy,
+    /// Calls the remote must fail, expecting a JSON-RPC error for each.
+    Failures,
+}
+
 struct FakeOpencode {
     port: u16,
     events: Events,
     closes: broadcast::Sender<()>,
     directory: String,
+    script: Script,
     acceptor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -239,6 +519,7 @@ impl FakeOpencode {
                 self.closes.clone(),
                 self.directory.clone(),
                 self.port,
+                self.script,
             ));
         }
     }
@@ -248,6 +529,7 @@ async fn serve_fake_opencode(
     events: Events,
     closes: broadcast::Sender<()>,
     directory: String,
+    script: Script,
 ) -> FakeOpencode {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -259,12 +541,14 @@ async fn serve_fake_opencode(
         closes.clone(),
         directory.clone(),
         port,
+        script,
     );
     FakeOpencode {
         port,
         events,
         closes,
         directory,
+        script,
         acceptor: Mutex::new(Some(acceptor)),
     }
 }
@@ -286,6 +570,7 @@ fn spawn_acceptor(
     closes: broadcast::Sender<()>,
     directory: String,
     port: u16,
+    script: Script,
 ) -> tokio::task::JoinHandle<()> {
     #[allow(clippy::result_large_err)]
     tokio::spawn(async move {
@@ -345,7 +630,7 @@ fn spawn_acceptor(
                 let Some(name) = name.lock().expect("name slot").take() else {
                     return;
                 };
-                run_mcp_client(name, ws, events, closes).await;
+                run_mcp_client(name, ws, events, closes, script).await;
             });
         }
     })
@@ -356,6 +641,7 @@ async fn run_mcp_client(
     mut ws: Socket,
     events: Events,
     closes: broadcast::Sender<()>,
+    script: Script,
 ) {
     // Subscribe before reporting any progress so a close signalled right after
     // the handshake cannot be missed.
@@ -408,37 +694,80 @@ async fn run_mcp_client(
     }
     next_id += 1;
 
-    send(
-        &mut ws,
-        request(
-            next_id,
-            "tools/call",
-            json!({
-                "name": "ping",
-                "arguments": {},
-                "_meta": {"ai.opencode/sessionID": "ses_fake"},
-            }),
-        ),
-    )
-    .await;
-    match wait_for_result(&mut ws, next_id, &events, &name, "tools/call").await {
-        Some(result)
-            if result
-                .pointer("/content/0/text")
-                .and_then(serde_json::Value::as_str)
-                == Some("pong") =>
-        {
-            push(&events, &name, "call-ok");
+    match script {
+        Script::Happy => {
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({
+                        "name": "ping",
+                        "arguments": {},
+                        "_meta": {"ai.opencode/sessionID": "ses_fake"},
+                    }),
+                ),
+            )
+            .await;
+            match wait_for_result(&mut ws, next_id, &events, &name, "tools/call").await {
+                Some(result)
+                    if result
+                        .pointer("/content/0/text")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pong") =>
+                {
+                    push(&events, &name, "call-ok");
+                }
+                _ => return,
+            }
         }
-        _ => return,
+        Script::Failures => {
+            for (tool, event) in [
+                ("explode", "http-error-ok"),
+                ("dropped", "dropped-error-ok"),
+                ("redirect", "redirect-error-ok"),
+                ("empty", "empty-error-ok"),
+                ("mismatch", "mismatch-error-ok"),
+                ("garbage", "garbage-error-ok"),
+            ] {
+                send(
+                    &mut ws,
+                    request(
+                        next_id,
+                        "tools/call",
+                        json!({"name": tool, "arguments": {}}),
+                    ),
+                )
+                .await;
+                let error_code = wait_for_reply(&mut ws, next_id, &events, &name, tool)
+                    .await
+                    .and_then(|reply| {
+                        reply
+                            .pointer("/error/code")
+                            .and_then(serde_json::Value::as_i64)
+                    });
+                if error_code != Some(-32603) {
+                    return;
+                }
+                push(&events, &name, event);
+                next_id += 1;
+            }
+        }
     }
 
     tokio::select! {
-        _ = close_rx.recv() => {}
-        _ = tokio::time::sleep(SESSION_LIFETIME) => {}
+        _ = close_rx.recv() => {
+            let _ = ws.close(None).await;
+            push(&events, &name, "closed-by-opencode");
+        }
+        _ = ws.next() => {
+            push(&events, &name, "peer-closed");
+        }
+        _ = tokio::time::sleep(SESSION_LIFETIME) => {
+            let _ = ws.close(None).await;
+            push(&events, &name, "closed-by-opencode");
+        }
     }
-    let _ = ws.close(None).await;
-    push(&events, &name, "closed-by-opencode");
 }
 
 async fn send(ws: &mut Socket, message: serde_json::Value) {
@@ -455,7 +784,19 @@ async fn wait_for_result(
     name: &str,
     stage: &str,
 ) -> Option<serde_json::Value> {
-    use futures_util::StreamExt;
+    wait_for_reply(ws, id, events, name, stage)
+        .await?
+        .get("result")
+        .cloned()
+}
+
+async fn wait_for_reply(
+    ws: &mut Socket,
+    id: u64,
+    events: &Events,
+    name: &str,
+    stage: &str,
+) -> Option<serde_json::Value> {
     let deadline = tokio::time::Instant::now() + EVENT_DEADLINE;
     loop {
         let frame = match tokio::time::timeout_at(deadline, ws.next()).await {
@@ -471,7 +812,7 @@ async fn wait_for_result(
         if message.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
             continue;
         }
-        return message.get("result").cloned();
+        return Some(message);
     }
 }
 
@@ -480,7 +821,13 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
     let events: Events = Arc::default();
     let (closes, _close_guard) = broadcast::channel::<()>(4);
     let directory = session_directory("relay");
-    let server = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let server = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
     let registry = Arc::new(ClientMcpRegistry::default());
     let base_url = format!("http://127.0.0.1:{}", server.port);
     let server = fake_stdio_server("fake-one", "one");
@@ -546,6 +893,7 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
         .sync(&directory, Vec::new(), &base_url, PASSWORD)
         .await;
     wait_until_child_dead("fake-two", last_port).await;
+    wait_for(&events, "fake-two", "peer-closed", 1).await;
 
     let _ = std::fs::remove_file(port_file("one"));
     let _ = std::fs::remove_file(port_file("two"));
@@ -557,7 +905,13 @@ async fn client_mcp_pump_reconnects_across_a_server_outage() {
     let events: Events = Arc::default();
     let (closes, _close_guard) = broadcast::channel::<()>(4);
     let directory = session_directory("outage");
-    let server = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let server = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
     let registry = Arc::new(ClientMcpRegistry::default());
     let base_url = format!("http://127.0.0.1:{}", server.port);
     let server_config = fake_stdio_server("fake-one", "outage");
@@ -593,8 +947,20 @@ async fn client_mcp_reattaches_when_the_opencode_coordinates_change() {
     let events: Events = Arc::default();
     let (closes, _close_guard) = broadcast::channel::<()>(4);
     let directory = session_directory("moved");
-    let first = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
-    let second = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let first = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let second = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
     let registry = Arc::new(ClientMcpRegistry::default());
     let server = fake_stdio_server("fake-one", "moved");
 
@@ -623,13 +989,129 @@ async fn client_mcp_reattaches_when_the_opencode_coordinates_change() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+#[tokio::test]
+async fn client_mcp_relays_http_servers_over_streamable_http() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("http");
+    let opencode = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let (http_port, redirect_hits) = serve_fake_http_mcp(events.clone(), "secret").await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", opencode.port);
+    let server = ClientServer::Http(HttpServer {
+        name: "web".into(),
+        url: format!("http://127.0.0.1:{http_port}/mcp"),
+        headers: vec![("x-api-key".into(), "secret".into())],
+    });
+
+    registry
+        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "web", "call-ok", 1).await;
+
+    registry
+        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        event_count(&events, "http", "initialize"),
+        1,
+        "equal config must not attach twice"
+    );
+
+    // A reopened socket starts a fresh remote HTTP session.
+    closes.send(()).expect("close signal has receivers");
+    wait_for(&events, "web", "closed-by-opencode", 1).await;
+    wait_for(&events, "web", "call-ok", 2).await;
+    assert_eq!(event_count(&events, "http", "initialize"), 2);
+    assert_eq!(event_count(&events, "http", "initialize-new-session"), 2);
+    assert_eq!(event_count(&events, "http", "initialize-resumed"), 0);
+
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "web", "peer-closed", 1).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        event_count(&events, "http", "initialize"),
+        2,
+        "a pruned HTTP server must not reconnect"
+    );
+    assert_eq!(
+        redirect_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "redirects must not be followed"
+    );
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_reports_http_failures_as_jsonrpc_errors() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("http-errors");
+    let opencode = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Failures,
+    )
+    .await;
+    let (http_port, redirect_hits) = serve_fake_http_mcp(events.clone(), "secret").await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", opencode.port);
+    let server = ClientServer::Http(HttpServer {
+        name: "web".into(),
+        url: format!("http://127.0.0.1:{http_port}/mcp"),
+        headers: vec![("x-api-key".into(), "secret".into())],
+    });
+
+    registry
+        .sync(&directory, vec![server], &base_url, PASSWORD)
+        .await;
+    // A 500 reply, an SSE stream that ends without the answer, a redirect, an
+    // empty body, a mismatched reply, and a non-JSON body must all reach
+    // opencode as a -32603 error for the same id.
+    wait_for(&events, "web", "http-error-ok", 1).await;
+    wait_for(&events, "web", "dropped-error-ok", 1).await;
+    wait_for(&events, "web", "redirect-error-ok", 1).await;
+    wait_for(&events, "web", "empty-error-ok", 1).await;
+    wait_for(&events, "web", "mismatch-error-ok", 1).await;
+    wait_for(&events, "web", "garbage-error-ok", 1).await;
+    assert_eq!(
+        redirect_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "redirects must not be followed"
+    );
+
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .await;
+    wait_for(&events, "web", "peer-closed", 1).await;
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn client_mcp_spawns_a_cmd_shim_from_a_path_with_spaces() {
     let events: Events = Arc::default();
     let (closes, _close_guard) = broadcast::channel::<()>(4);
     let directory = session_directory("shim");
-    let server = serve_fake_opencode(events.clone(), closes.clone(), directory.clone()).await;
+    let server = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
     let registry = Arc::new(ClientMcpRegistry::default());
     let base_url = format!("http://127.0.0.1:{}", server.port);
 
@@ -650,7 +1132,7 @@ async fn client_mcp_spawns_a_cmd_shim_from_a_path_with_spaces() {
 
     let path = port_file("shim");
     let _ = std::fs::remove_file(&path);
-    let config = StdioServer {
+    let config = ClientServer::Stdio(StdioServer {
         name: "shim-one".to_string(),
         command: shim,
         args: Vec::new(),
@@ -658,7 +1140,7 @@ async fn client_mcp_spawns_a_cmd_shim_from_a_path_with_spaces() {
             (FAKE_ENV.to_string(), "1".to_string()),
             (FAKE_PORT_ENV.to_string(), path.display().to_string()),
         ],
-    };
+    });
 
     registry
         .sync(&directory, vec![config], &base_url, PASSWORD)

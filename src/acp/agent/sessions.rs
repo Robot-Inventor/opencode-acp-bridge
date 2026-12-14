@@ -101,30 +101,15 @@ impl AgentService {
     }
 
     /// Reconciles opencode's client MCP servers for the session's directory
-    /// with the stdio servers the client declared, in the background so a slow
-    /// or broken server never blocks the session. An empty declaration detaches
+    /// with the servers the client declared, in the background so a slow or
+    /// broken server never blocks the session. An empty declaration detaches
     /// what an earlier setup of this connection attached to that directory.
-    /// HTTP, SSE and MCP-over-ACP declarations are ignored for now.
+    /// SSE and MCP-over-ACP declarations are ignored for now.
     fn sync_client_mcp(&self, servers: &[acp::McpServer], cwd: &str) {
         let mut sanitized: HashMap<String, String> = HashMap::new();
+        let mut declared: Vec<ClientServer> = Vec::new();
         for server in servers {
-            if let acp::McpServer::Stdio(stdio) = server {
-                let name = client_mcp::sanitized_server_name(&stdio.name);
-                if let Some(previous) = sanitized.insert(name.clone(), stdio.name.clone())
-                    && previous != stdio.name
-                {
-                    tracing::warn!(
-                        %name,
-                        previous = %previous,
-                        declared = %stdio.name,
-                        "two declared MCP servers sanitize to the same opencode name; the later one wins"
-                    );
-                }
-            }
-        }
-        let stdio: Vec<StdioServer> = servers
-            .iter()
-            .filter_map(|server| match server {
+            let (raw_name, converted) = match server {
                 acp::McpServer::Stdio(stdio) => {
                     let mut env: Vec<(String, String)> = stdio
                         .env
@@ -132,31 +117,60 @@ impl AgentService {
                         .map(|env| (env.name.clone(), env.value.clone()))
                         .collect();
                     env.sort();
-                    Some(StdioServer {
-                        name: client_mcp::sanitized_server_name(&stdio.name),
-                        command: stdio.command.clone(),
-                        args: stdio.args.clone(),
-                        env,
-                    })
+                    let name = client_mcp::sanitized_server_name(&stdio.name);
+                    (
+                        stdio.name.as_str(),
+                        ClientServer::Stdio(StdioServer {
+                            name: name.clone(),
+                            command: stdio.command.clone(),
+                            args: stdio.args.clone(),
+                            env,
+                        }),
+                    )
                 }
                 acp::McpServer::Http(server) => {
-                    tracing::info!(name = %server.name, "http MCP servers are not supported yet; ignored");
-                    None
+                    let mut headers: Vec<(String, String)> = server
+                        .headers
+                        .iter()
+                        .map(|header| (header.name.clone(), header.value.clone()))
+                        .collect();
+                    headers.sort();
+                    let name = client_mcp::sanitized_server_name(&server.name);
+                    (
+                        server.name.as_str(),
+                        ClientServer::Http(HttpServer {
+                            name: name.clone(),
+                            url: server.url.clone(),
+                            headers,
+                        }),
+                    )
                 }
                 acp::McpServer::Sse(server) => {
                     tracing::info!(name = %server.name, "sse MCP servers are not supported; ignored");
-                    None
+                    continue;
                 }
                 acp::McpServer::Acp(server) => {
                     tracing::info!(name = %server.name, "MCP-over-ACP servers are not supported yet; ignored");
-                    None
+                    continue;
                 }
                 _ => {
                     tracing::info!("an unsupported MCP transport was declared; ignored");
-                    None
+                    continue;
                 }
-            })
-            .collect();
+            };
+            let name = converted.name().to_string();
+            if let Some(previous) = sanitized.insert(name.clone(), raw_name.to_string())
+                && previous != raw_name
+            {
+                tracing::warn!(
+                    %name,
+                    previous = %previous,
+                    declared = %raw_name,
+                    "two declared MCP servers sanitize to the same opencode name; the later one wins"
+                );
+            }
+            declared.push(converted);
+        }
         let Some((base_url, password)) = self.backend.connection_info() else {
             tracing::debug!("client MCP sync skipped: no opencode connection coordinates");
             return;
@@ -164,7 +178,7 @@ impl AgentService {
         let registry = Arc::clone(&self.client_mcp);
         let directory = cwd.to_string();
         tokio::spawn(async move {
-            registry.sync(&directory, stdio, &base_url, &password).await;
+            registry.sync(&directory, declared, &base_url, &password).await;
         });
     }
 

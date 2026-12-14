@@ -1,0 +1,412 @@
+//! MCP servers an ACP client declares in session setup, hosted over opencode's
+//! experimental client MCP WebSocket (`GET /api/experimental/client-mcp`).
+//!
+//! While the socket is open, opencode exposes the server's tools to the
+//! sessions of the requested location and withdraws them when it closes, so
+//! the socket's lifetime doubles as the registration's lifetime: aborting the
+//! pump task detaches, and the bridge process dying closes everything by
+//! itself. The pump also reconnects a dropped socket for a while, so tools
+//! survive an opencode restart or location reload inside one window.
+//!
+//! stdio servers are spawned and relayed byte-for-byte (`stdio`); remote HTTP
+//! servers are spoken to as a Streamable HTTP client (`http`). SSE and
+//! MCP-over-ACP (`McpServer::Sse`/`Acp`) declarations are not covered yet and
+//! are ignored.
+
+mod http;
+mod stdio;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+use crate::opencode::api::AUTH_USER;
+
+use self::http::HttpRelay;
+use self::stdio::McpChild;
+
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How long the pump keeps reopening a socket opencode dropped, so tools
+/// survive a server restart or location reload inside one window. Every
+/// attempt spends one unit of the budget, so a server that refuses
+/// connections for a while is waited out instead of abandoned on the first
+/// failure; a successful reconnection restores the budget.
+const RECONNECT_ATTEMPTS: u32 = 10;
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+
+/// How long a reopened socket must stay up before it restores the reconnect
+/// budget, so an endpoint that accepts and immediately closes cannot respawn
+/// forever.
+const HEALTHY_SOCKET: Duration = Duration::from_secs(10);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A stdio MCP server an ACP client declared in session setup.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StdioServer {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// A remote (Streamable HTTP) MCP server an ACP client declared, including the
+/// headers it wants sent with every request (tokens live there).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpServer {
+    pub name: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// One declared MCP server, whichever transport hosts it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ClientServer {
+    Stdio(StdioServer),
+    Http(HttpServer),
+}
+
+impl ClientServer {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio(server) => &server.name,
+            Self::Http(server) => &server.name,
+        }
+    }
+}
+
+/// opencode accepts `^[a-zA-Z0-9_-]+$` as a client MCP server name.
+pub fn sanitized_server_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "mcp".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Where a client MCP socket is opened: one server name at one location of one
+/// opencode server. The coordinates are captured at attach time, so a
+/// supervisor restart on a different port or password leaves the pump retrying
+/// the old endpoint until its budget runs out; the next session setup
+/// re-attaches with fresh coordinates.
+#[derive(Clone)]
+struct Target {
+    name: String,
+    directory: String,
+    base_url: String,
+    password: String,
+}
+
+/// The client MCP servers attached for this ACP connection, keyed by
+/// (location directory, server name).
+#[derive(Default)]
+pub struct ClientMcpRegistry {
+    attached: Mutex<HashMap<(String, String), Attached>>,
+}
+
+struct Attached {
+    server: ClientServer,
+    target: Target,
+    task: JoinHandle<()>,
+}
+
+impl ClientMcpRegistry {
+    /// Reconciles the directory's attached servers with `servers`: matching
+    /// entries keep running, while ended, changed or re-addressed ones restart.
+    pub async fn sync(
+        &self,
+        directory: &str,
+        servers: Vec<ClientServer>,
+        base_url: &str,
+        password: &str,
+    ) {
+        let mut attached = self.attached.lock().await;
+        let declared: HashSet<&str> = servers.iter().map(ClientServer::name).collect();
+        let stale: Vec<(String, String)> = attached
+            .keys()
+            .filter(|key| key.0 == directory && !declared.contains(key.1.as_str()))
+            .cloned()
+            .collect();
+        for key in stale {
+            tracing::info!(name = %key.1, directory = %key.0, "client MCP server no longer declared; detaching");
+            if let Some(entry) = attached.remove(&key) {
+                stop(entry).await;
+                tracing::debug!(name = %key.1, directory = %key.0, "client MCP server detached");
+            }
+        }
+        for server in servers {
+            let key = (directory.to_string(), server.name().to_string());
+            let target = Target {
+                name: server.name().to_string(),
+                directory: directory.to_string(),
+                base_url: base_url.to_string(),
+                password: password.to_string(),
+            };
+            if let Some(entry) = attached.remove(&key) {
+                let unchanged = !entry.task.is_finished()
+                    && entry.server == server
+                    && entry.target.base_url == target.base_url
+                    && entry.target.password == target.password;
+                if unchanged {
+                    attached.insert(key, entry);
+                    continue;
+                }
+                stop(entry).await;
+            }
+            match spawn_pump(&target, &server).await {
+                Ok(task) => {
+                    tracing::info!(server = %server.name(), %directory, "client MCP server attached");
+                    attached.insert(
+                        key,
+                        Attached {
+                            server,
+                            target,
+                            task,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        server = %server.name(),
+                        %directory,
+                        %error,
+                        "client MCP server attach failed; its tools stay unavailable"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Aborts a pump and waits for it to drop its socket and child. This orders
+/// the local teardown before the replacement connects, but the server sees the
+/// old socket's close asynchronously (abort sends no Close handshake), so a
+/// narrow window remains where its close handling races the new registration.
+async fn stop(entry: Attached) {
+    entry.task.abort();
+    let _ = entry.task.await;
+}
+
+/// Connects the first client MCP socket and starts hosting `server` behind it;
+/// the returned task owns everything, and aborting it is the whole detach.
+async fn spawn_pump(target: &Target, server: &ClientServer) -> anyhow::Result<JoinHandle<()>> {
+    let socket = connect_socket(target).await?;
+    Ok(match server {
+        ClientServer::Stdio(server) => {
+            let child = McpChild::spawn(server, &target.directory).map_err(|error| {
+                anyhow::anyhow!("spawning {}: {error}", server.command.display())
+            })?;
+            tokio::spawn(pump_stdio(target.clone(), server.clone(), socket, child))
+        }
+        ClientServer::Http(server) => {
+            tokio::spawn(pump_http(target.clone(), server.clone(), socket))
+        }
+    })
+}
+
+async fn connect_socket(target: &Target) -> anyhow::Result<Socket> {
+    let url = ws_endpoint(&target.base_url, &target.name, &target.directory)?;
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|error| anyhow::anyhow!("invalid client MCP request for {url}: {error}"))?;
+    let credentials = base64::engine::general_purpose::STANDARD
+        .encode(format!("{AUTH_USER}:{}", target.password));
+    let authorization = HeaderValue::from_str(&format!("Basic {credentials}"))
+        .expect("Basic credentials are always a valid header value");
+    request.headers_mut().insert("Authorization", authorization);
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("client MCP websocket to {url} timed out after {CONNECT_TIMEOUT:?}")
+        })?
+        .map(|(socket, _response)| socket)
+        .map_err(|error| anyhow::anyhow!("client MCP websocket to {url}: {error}"))
+}
+
+/// The client MCP WebSocket URL for one server of one location.
+fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|error| anyhow::anyhow!("{error}"))?;
+    match url.scheme() {
+        "http" => {
+            url.set_scheme("ws")
+                .map_err(|()| anyhow::anyhow!("could not rewrite {url} to ws"))?;
+        }
+        "https" => {
+            anyhow::bail!(
+                "https opencode servers are not supported for client MCP (no TLS client)"
+            );
+        }
+        scheme => anyhow::bail!("unsupported opencode URL scheme `{scheme}`"),
+    }
+    let base_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{base_path}/api/experimental/client-mcp"));
+    url.query_pairs_mut()
+        .append_pair("name", name)
+        .append_pair("location[directory]", directory);
+    Ok(url)
+}
+
+/// Keeps one stdio server and one socket paired, reopening the socket with a
+/// fresh child for as long as the budget lasts.
+async fn pump_stdio(target: Target, server: StdioServer, mut socket: Socket, mut child: McpChild) {
+    let mut reconnects_left = RECONNECT_ATTEMPTS;
+    loop {
+        let opened = tokio::time::Instant::now();
+        match stdio::pipe(&target.name, &mut child, &mut socket).await {
+            PipeEnd::Child => break,
+            PipeEnd::Socket => {}
+        }
+        if opened.elapsed() >= HEALTHY_SOCKET {
+            reconnects_left = RECONNECT_ATTEMPTS;
+        }
+        let Some(reconnected) = reopen(&target, &mut reconnects_left).await else {
+            break;
+        };
+        socket = reconnected;
+        child = match McpChild::spawn(&server, &target.directory) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(
+                    server = %target.name,
+                    error = %error,
+                    command = %server.command.display(),
+                    "respawning the client MCP server failed"
+                );
+                break;
+            }
+        };
+    }
+}
+
+/// Reopens the socket behind a remote HTTP server after it dropped; the remote
+/// session starts over on the next initialize.
+async fn pump_http(target: Target, server: HttpServer, mut socket: Socket) {
+    let mut reconnects_left = RECONNECT_ATTEMPTS;
+    loop {
+        let opened = tokio::time::Instant::now();
+        let relay = Arc::new(HttpRelay::new(&server));
+        http::relay(&target.name, relay, &mut socket).await;
+        if opened.elapsed() >= HEALTHY_SOCKET {
+            reconnects_left = RECONNECT_ATTEMPTS;
+        }
+        let Some(reconnected) = reopen(&target, &mut reconnects_left).await else {
+            break;
+        };
+        socket = reconnected;
+    }
+}
+
+async fn reopen(target: &Target, reconnects_left: &mut u32) -> Option<Socket> {
+    while *reconnects_left > 0 {
+        *reconnects_left -= 1;
+        tokio::time::sleep(RECONNECT_DELAY).await;
+        match connect_socket(target).await {
+            Ok(socket) => return Some(socket),
+            Err(error) => {
+                tracing::warn!(
+                    server = %target.name,
+                    %error,
+                    remaining = *reconnects_left,
+                    "reopening the client MCP socket failed; retrying"
+                );
+            }
+        }
+    }
+    tracing::warn!(
+        server = %target.name,
+        "the client MCP socket did not come back; its tools stay withdrawn until the next session setup"
+    );
+    None
+}
+
+pub(crate) enum PipeEnd {
+    /// The child exited; a fresh one only helps through a full re-attach.
+    Child,
+    /// The socket dropped; the child is killed with it, and a reconnect reuses
+    /// only its config, with a fresh MCP session.
+    Socket,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_server_name_keeps_opencode_charset() {
+        assert_eq!(sanitized_server_name("serena"), "serena");
+        assert_eq!(sanitized_server_name("my_server-2"), "my_server-2");
+    }
+
+    #[test]
+    fn sanitized_server_name_replaces_forbidden_characters() {
+        assert_eq!(sanitized_server_name("foo.bar"), "foo-bar");
+        assert_eq!(sanitized_server_name("my server"), "my-server");
+        assert_eq!(sanitized_server_name("名称"), "--");
+    }
+
+    #[test]
+    fn sanitized_server_name_falls_back_when_empty() {
+        assert_eq!(sanitized_server_name(""), "mcp");
+        assert_eq!(sanitized_server_name("!!!"), "---");
+    }
+
+    #[test]
+    fn ws_endpoint_rewrites_the_scheme_and_appends_the_query() {
+        let url = ws_endpoint("http://127.0.0.1:4096", "serena", "C:\\proj").unwrap();
+        assert_eq!(url.scheme(), "ws");
+        assert_eq!(url.path(), "/api/experimental/client-mcp");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        let query = url.query().unwrap();
+        assert!(query.contains("name=serena"));
+        assert!(query.contains("location%5Bdirectory%5D=C%3A%5Cproj"));
+    }
+
+    #[test]
+    fn ws_endpoint_preserves_a_base_path() {
+        let url = ws_endpoint("http://127.0.0.1:4096/prefix/", "s", "/tmp").unwrap();
+        assert_eq!(url.path(), "/prefix/api/experimental/client-mcp");
+    }
+
+    #[test]
+    fn ws_endpoint_rejects_https_and_unknown_schemes() {
+        assert!(ws_endpoint("https://opencode.example.com", "s", "/tmp").is_err());
+        assert!(ws_endpoint("ftp://127.0.0.1:4096", "s", "/tmp").is_err());
+    }
+
+    #[test]
+    fn client_server_names_cover_both_transports() {
+        let stdio = ClientServer::Stdio(StdioServer {
+            name: "std".into(),
+            command: PathBuf::from("x"),
+            args: Vec::new(),
+            env: Vec::new(),
+        });
+        let http = ClientServer::Http(HttpServer {
+            name: "web".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: Vec::new(),
+        });
+        assert_eq!(stdio.name(), "std");
+        assert_eq!(http.name(), "web");
+    }
+}
