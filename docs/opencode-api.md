@@ -711,9 +711,14 @@ pickers as session config options (`session/set_config_option`):
    messageID}}` lineage field. When the parent is a registered session, the
    bridge compares the fork's `agent` with the parent's tracked mode: a
    different agent rejects the fork (invalid params) and deletes the returned
-   session. A response reusing the parent or another session this bridge has
-   registered is rejected without deleting anything. A missing `agent` keeps
-   the parent's tracked mode.
+   session. For an unregistered parent, the source agent comes from
+   `GET /api/session/{id}`; a failed lookup rejects the fork before it is
+   requested (not found -> session not found, other errors -> internal error).
+   A response reusing the parent or another session
+   this bridge has registered is rejected without deleting anything. When the
+   fork response omits `agent`, the source agent is kept and applied to the
+   new backend session with `POST /api/session/{id}/agent`; a failed restore
+   deletes the fork and surfaces an error.
 4. **Bridge-side only fields**: `ForkSessionRequest.cwd` is used for the
    agent-catalog fetch / mode derivation and the tracked entry — opencode
    has no fork-into-directory support, the server session keeps the parent's

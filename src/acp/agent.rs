@@ -2284,6 +2284,7 @@ mod tests {
         agents_out: Option<Vec<dto::AgentInfo>>,
         agents_fail: bool,
         set_agent_calls: Vec<(String, String)>,
+        set_agent_fail: bool,
         session_out: Option<dto::SessionInfo>,
         get_session_calls: Vec<String>,
         session_not_found: bool,
@@ -2980,7 +2981,14 @@ mod tests {
             self.state()
                 .set_agent_calls
                 .push((session_id.to_string(), agent.to_string()));
-            Box::pin(async { Ok(()) })
+            let fail = self.state().set_agent_fail;
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow::anyhow!("mock set_agent failure"))
+                } else {
+                    Ok(())
+                }
+            })
         }
 
         fn view_terminal(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
@@ -8038,6 +8046,143 @@ mod tests {
             Ok(())
         })
         .await;
+        assert_eq!(
+            backend.state().set_agent_calls.last(),
+            Some(&("ses_fork_1".to_string(), "plan".to_string())),
+            "an omitted fork agent must be applied to the new backend session"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_restores_the_source_agent_when_the_source_is_not_registered() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        backend.set_session({
+            let mut info = wire_session("ses_mock_1", None, Some("/tmp"), None);
+            info.agent = Some("plan".into());
+            info
+        });
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            request(&cx, acp::CloseSessionRequest::new(ns.session_id.clone())).await?;
+            let fork = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await?;
+            let modes = fork.modes.expect("modes payload present");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "plan");
+            Ok(())
+        })
+        .await;
+        assert!(
+            backend
+                .state()
+                .get_session_calls
+                .iter()
+                .any(|id| id == "ses_mock_1"),
+            "the source session info supplies the agent when it is not registered"
+        );
+        assert_eq!(
+            backend.state().set_agent_calls,
+            vec![("ses_fork_1".to_string(), "plan".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_fails_when_an_unregistered_source_cannot_be_read() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            request(&cx, acp::CloseSessionRequest::new(ns.session_id.clone())).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await
+            .expect_err("an unreadable fork source must not fall back to the default agent");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            Ok(())
+        })
+        .await;
+        assert!(
+            backend.state().forked.is_empty(),
+            "the fork must not be requested when the source agent cannot be resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_reports_not_found_when_an_unregistered_source_is_gone() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        backend.state().session_not_found = true;
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            request(&cx, acp::CloseSessionRequest::new(ns.session_id.clone())).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await
+            .expect_err("a missing fork source must surface as not found");
+            assert_eq!(
+                err.code,
+                agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+            );
+            Ok(())
+        })
+        .await;
+        assert!(backend.state().forked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fork_deletes_the_new_session_when_agent_restore_fails() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        run_client(&backend, move |backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            request(
+                &cx,
+                acp::SetSessionModeRequest::new(ns.session_id.clone(), "plan"),
+            )
+            .await?;
+            backend.state().set_agent_fail = true;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await
+            .expect_err("a failed agent restore must not leave a fork behind");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().deleted,
+            vec!["ses_fork_1".to_string()],
+            "the new session must be removed when its agent cannot be restored"
+        );
     }
 
     #[tokio::test]
@@ -8059,6 +8204,7 @@ mod tests {
     #[tokio::test]
     async fn fork_unknown_source_reports_not_found() {
         let backend = MockBackend::new();
+        backend.set_session(wire_session("ses_missing", None, Some("/tmp"), None));
         backend.state().fork_not_found = true;
         run_client(&backend, move |_backend, _c, cx| async move {
             initialize(&cx).await?;

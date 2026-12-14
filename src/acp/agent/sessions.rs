@@ -570,9 +570,23 @@ impl AgentService {
         } else {
             None
         };
-        let source_mode = self
-            .session_entry(&req.session_id)
-            .and_then(|entry| entry.mode.lock().expect("mode lock").clone());
+        let source_mode = match self.session_entry(&req.session_id) {
+            Some(entry) => entry.mode.lock().expect("mode lock").clone(),
+            None => match self.backend.get_session(&req.session_id.0).await {
+                Ok(info) => info.agent,
+                Err(error) if is_not_found(&error) => {
+                    return responder.respond_with_error(
+                        acp::Error::session_not_found(req.session_id.clone()).into(),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, session = %req.session_id, "could not read the fork source agent");
+                    return responder.respond_with_internal_error(
+                        "could not read the fork source session agent".to_string(),
+                    );
+                }
+            },
+        };
         let info = match self.backend.fork_session(&req.session_id.0, boundary).await {
             Ok(info) => info,
             Err(error) if error.is::<dto::ForkBoundaryChanged>() => {
@@ -594,8 +608,7 @@ impl AgentService {
         };
         let new_id = acp::SessionId::from(info.id.clone());
         if new_id == req.session_id || self.session_entry(&new_id).is_some() {
-            return responder
-                .respond_with_error(invalid("fork returned an existing session id"));
+            return responder.respond_with_error(invalid("fork returned an existing session id"));
         }
         if let (Some(source), Some(forked)) = (source_mode.as_deref(), info.agent.as_deref())
             && source != forked
@@ -607,6 +620,19 @@ impl AgentService {
                 "fork changed the source session's agent from {source:?} to {forked:?}"
             )));
         }
+        let current = info.agent.clone().or(source_mode);
+        if info.agent.is_none()
+            && let Some(agent) = current.as_deref()
+            && let Err(error) = self.backend.set_agent(&info.id, agent).await
+        {
+            if let Err(delete_error) = self.backend.delete_session(&info.id).await {
+                tracing::warn!(error = %delete_error, session = %info.id, "could not remove fork after agent restore failure");
+            }
+            tracing::error!(error = %error, session = %info.id, agent, "could not restore the fork agent");
+            return responder.respond_with_internal_error(format!(
+                "opencode fork agent restore failed: {error}"
+            ));
+        }
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&info.id, text).await
         {
@@ -617,11 +643,7 @@ impl AgentService {
         }
         let cwd = req.cwd.to_string_lossy().to_string();
         let agents = self.fetch_agents(&cwd).await;
-        let current = info
-            .agent
-            .clone()
-            .or(source_mode)
-            .or_else(|| default_mode_id(&agents));
+        let current = current.or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
         let modes = to_session_modes(&agents);
         self.sessions.lock().expect("sessions lock").insert(
