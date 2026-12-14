@@ -217,12 +217,14 @@ pub struct ClientMcpRegistry {
 struct Attached {
     server: ClientServer,
     target: Target,
+    sender: Arc<dyn McpMessageSender>,
     task: JoinHandle<()>,
 }
 
 impl ClientMcpRegistry {
-    /// Reconciles the directory's attached servers with `servers`: matching
-    /// entries keep running, while ended, changed or re-addressed ones restart.
+    /// Reconciles the directory's attached servers with `servers`, using the
+    /// same sender for every server: matching entries keep running, while
+    /// ended, changed or re-addressed ones restart.
     pub async fn sync(
         &self,
         directory: &str,
@@ -231,8 +233,25 @@ impl ClientMcpRegistry {
         password: &str,
         sender: Arc<dyn McpMessageSender>,
     ) {
+        let servers = servers
+            .into_iter()
+            .map(|server| (server, Arc::clone(&sender)))
+            .collect();
+        self.sync_with_senders(directory, servers, base_url, password)
+            .await;
+    }
+
+    /// Reconciles the directory's attached servers with `servers`, each paired
+    /// with the sender of the session that declared it.
+    pub async fn sync_with_senders(
+        &self,
+        directory: &str,
+        servers: Vec<(ClientServer, Arc<dyn McpMessageSender>)>,
+        base_url: &str,
+        password: &str,
+    ) {
         let mut attached = self.attached.lock().await;
-        let declared: HashSet<&str> = servers.iter().map(ClientServer::name).collect();
+        let declared: HashSet<&str> = servers.iter().map(|(server, _)| server.name()).collect();
         let stale: Vec<(String, String)> = attached
             .keys()
             .filter(|key| key.0 == directory && !declared.contains(key.1.as_str()))
@@ -245,7 +264,7 @@ impl ClientMcpRegistry {
                 tracing::debug!(name = %key.1, directory = %key.0, "client MCP server detached");
             }
         }
-        for server in servers {
+        for (server, sender) in servers {
             let key = (directory.to_string(), server.name().to_string());
             let target = Target {
                 name: server.name().to_string(),
@@ -254,10 +273,13 @@ impl ClientMcpRegistry {
                 password: password.to_string(),
             };
             if let Some(entry) = attached.remove(&key) {
+                let same_sender = !matches!(server, ClientServer::Acp(_))
+                    || Arc::ptr_eq(&entry.sender, &sender);
                 let unchanged = !entry.task.is_finished()
                     && entry.server == server
                     && entry.target.base_url == target.base_url
-                    && entry.target.password == target.password;
+                    && entry.target.password == target.password
+                    && same_sender;
                 if unchanged {
                     attached.insert(key, entry);
                     continue;
@@ -272,6 +294,7 @@ impl ClientMcpRegistry {
                         Attached {
                             server,
                             target,
+                            sender,
                             task,
                         },
                     );

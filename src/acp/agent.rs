@@ -388,6 +388,12 @@ impl SessionKind {
     }
 }
 
+#[derive(Clone)]
+struct ClientMcpDeclaration {
+    servers: Vec<ClientServer>,
+    sender: Arc<dyn client_mcp::McpMessageSender>,
+}
+
 #[derive(Default)]
 struct SessionEntry {
     recovery_floors: Vec<(String, Arc<dto::MessageRecord>)>,
@@ -417,6 +423,7 @@ struct SessionEntry {
     git_add: Mutex<crate::git_add::GitAddState>,
     cursors: Option<Mutex<cursors::Timeline>>,
     rewind_reset_pending: AtomicBool,
+    client_mcp: Mutex<Option<ClientMcpDeclaration>>,
 }
 
 impl SessionEntry {

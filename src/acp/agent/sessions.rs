@@ -100,11 +100,10 @@ impl AgentService {
         }
     }
 
-    /// Reconciles opencode's client MCP servers for the session's directory
-    /// with the servers the client declared, in the background so a slow or
-    /// broken server never blocks the session. An empty declaration detaches
-    /// what an earlier setup of this connection attached to that directory.
-    /// SSE declarations are ignored for now.
+    /// Records the servers this session declares and reconciles the
+    /// directory's union of active session declarations in the background, so
+    /// a slow or broken server never blocks the session. SSE declarations are
+    /// ignored for now.
     fn sync_client_mcp(
         self: &Arc<Self>,
         session_id: &acp::SessionId,
@@ -183,48 +182,90 @@ impl AgentService {
             }
             declared.push(converted);
         }
-        let Some((base_url, password)) = self.backend.connection_info() else {
-            tracing::debug!("client MCP sync skipped: no opencode connection coordinates");
-            return;
-        };
-        let registry = Arc::clone(&self.client_mcp);
         let sender: Arc<dyn client_mcp::McpMessageSender> = Arc::new(ConnectionSender {
             connection: cx.clone(),
             service: Arc::downgrade(self),
         });
+        let Some(entry) = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .get(session_id)
+            .map(Arc::clone)
+        else {
+            return;
+        };
+        *entry
+            .client_mcp
+            .lock()
+            .expect("client MCP declaration lock") = Some(ClientMcpDeclaration {
+            servers: declared,
+            sender,
+        });
+
         let directory = cwd.to_string();
-        let session_id = session_id.clone();
         let service = Arc::downgrade(self);
         tokio::spawn(async move {
             let Some(service) = service.upgrade() else {
                 return;
             };
             let _ops = service.client_mcp_ops.lock().await;
-            if !service
-                .sessions
-                .lock()
-                .expect("sessions lock")
-                .contains_key(&session_id)
-            {
-                return;
-            }
-            registry
-                .sync(&directory, declared, &base_url, &password, sender)
-                .await;
+            service.reconcile_client_mcp_locked(&directory).await;
         });
     }
 
-    async fn release_client_mcp_if_unused(&self, cwd: &str) {
+    async fn reconcile_client_mcp_directory(&self, cwd: &str) {
         let _ops = self.client_mcp_ops.lock().await;
-        let in_use = self
+        self.reconcile_client_mcp_locked(cwd).await;
+    }
+
+    async fn reconcile_client_mcp_locked(&self, directory: &str) {
+        let mut declarations: Vec<(String, ClientMcpDeclaration)> = self
             .sessions
             .lock()
             .expect("sessions lock")
-            .values()
-            .any(|entry| entry.cwd == cwd);
-        if !in_use {
-            self.client_mcp.detach_directory(cwd).await;
+            .iter()
+            .filter_map(|(session_id, entry)| {
+                if entry.cwd != directory {
+                    return None;
+                }
+                entry
+                    .client_mcp
+                    .lock()
+                    .expect("client MCP declaration lock")
+                    .clone()
+                    .map(|declaration| (session_id.to_string(), declaration))
+            })
+            .collect();
+        declarations.sort_by(|left, right| left.0.cmp(&right.0));
+
+        if declarations.is_empty() {
+            self.client_mcp.detach_directory(directory).await;
+            return;
         }
+        let Some((base_url, password)) = self.backend.connection_info() else {
+            tracing::debug!("client MCP reconcile skipped: no opencode connection coordinates");
+            return;
+        };
+
+        let mut union: HashMap<String, (ClientServer, Arc<dyn client_mcp::McpMessageSender>)> =
+            HashMap::new();
+        for (_, declaration) in declarations {
+            for server in declaration.servers {
+                union.insert(
+                    server.name().to_string(),
+                    (server, Arc::clone(&declaration.sender)),
+                );
+            }
+        }
+        self.client_mcp
+            .sync_with_senders(
+                directory,
+                union.into_values().collect(),
+                &base_url,
+                &password,
+            )
+            .await;
     }
 
     pub(super) async fn new_session(
@@ -384,7 +425,7 @@ impl AgentService {
             .insert(req.session_id.clone(), Arc::new(entry))
             .map(|entry| entry.cwd.clone());
         if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != &cwd) {
-            self.release_client_mcp_if_unused(&previous_cwd).await;
+            self.reconcile_client_mcp_directory(&previous_cwd).await;
         }
         self.sync_client_mcp(&req.session_id, &req.mcp_servers, &cwd, &cx);
         let response = acp::ResumeSessionResponse::new()
@@ -403,7 +444,7 @@ impl AgentService {
             .expect("sessions lock")
             .remove(session_id);
         if let Some(entry) = removed {
-            self.release_client_mcp_if_unused(&entry.cwd).await;
+            self.reconcile_client_mcp_directory(&entry.cwd).await;
         }
     }
 
@@ -448,7 +489,7 @@ impl AgentService {
         entry.begin_cancel();
         self.cancel_session_work(&req.session_id.0, &entry).await;
         entry.end_cancel();
-        self.release_client_mcp_if_unused(&entry.cwd).await;
+        self.reconcile_client_mcp_directory(&entry.cwd).await;
         tracing::info!(session = %req.session_id, "ACP session/close -> unregistered (opencode session kept)");
         responder.respond(acp::CloseSessionResponse::new())
     }
@@ -700,7 +741,7 @@ impl AgentService {
             .insert(req.session_id.clone(), Arc::new(entry))
             .map(|entry| entry.cwd.clone());
         if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != cwd.as_ref()) {
-            self.release_client_mcp_if_unused(&previous_cwd).await;
+            self.reconcile_client_mcp_directory(&previous_cwd).await;
         }
         self.sync_client_mcp(&req.session_id, &req.mcp_servers, cwd.as_ref(), &cx);
         let response = acp::LoadSessionResponse::new()

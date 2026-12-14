@@ -1646,6 +1646,196 @@ async fn acp_close_and_delete_release_client_mcp_when_the_directory_empties() {
 }
 
 #[tokio::test]
+async fn acp_sessions_in_one_directory_merge_and_release_their_client_mcp() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("acp-union");
+    let fake = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let service = Arc::new(AgentService::new(StubBackend::new(format!(
+        "http://127.0.0.1:{}",
+        fake.port
+    ))));
+    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+    let agent_task = tokio::spawn(async move {
+        let _ = service.serve(agent_side).await;
+    });
+    let client_events = events.clone();
+    let session_directory_for_client = directory.clone();
+    let outcome: Result<(), AcpError> = Client
+        .v1()
+        .name("mcp-union-test")
+        .on_receive_notification(
+            async move |_notif: acp_schema::SessionNotification, _cx| Ok(()),
+            on_receive_notification!(),
+        )
+        .connect_with(client_side, async move |cx| {
+            acp_request(&cx, acp_schema::InitializeRequest::new(ProtocolVersion::V1)).await?;
+            let declared_one = vec![declared_stdio_server("fake-one", "union-one")];
+            let declared_two = vec![declared_stdio_server("fake-two", "union-two")];
+
+            let first = acp_request(
+                &cx,
+                acp_schema::NewSessionRequest::new(session_directory_for_client.clone())
+                    .mcp_servers(declared_one),
+            )
+            .await?
+            .session_id;
+            wait_for(&client_events, "fake-one", "call-ok", 1).await;
+            let first_port = wait_for_child_port("union-one").await;
+
+            let empty = acp_request(
+                &cx,
+                acp_schema::NewSessionRequest::new(session_directory_for_client.clone()),
+            )
+            .await?
+            .session_id;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                child_alive(first_port),
+                "a session declaring no MCP servers must not detach another session's server"
+            );
+
+            let second = acp_request(
+                &cx,
+                acp_schema::NewSessionRequest::new(session_directory_for_client.clone())
+                    .mcp_servers(declared_two),
+            )
+            .await?
+            .session_id;
+            wait_for(&client_events, "fake-two", "call-ok", 1).await;
+            let second_port = wait_for_child_port("union-two").await;
+            assert!(
+                child_alive(first_port),
+                "a session declaring another server must not detach the first session's server"
+            );
+
+            acp_request(&cx, acp_schema::CloseSessionRequest::new(first)).await?;
+            wait_until_child_dead("fake-one", first_port).await;
+            assert!(
+                child_alive(second_port),
+                "closing one session must keep the other session's server"
+            );
+
+            acp_request(&cx, acp_schema::CloseSessionRequest::new(empty)).await?;
+            assert!(
+                child_alive(second_port),
+                "closing a session without declared servers must keep the server"
+            );
+
+            acp_request(&cx, acp_schema::CloseSessionRequest::new(second)).await?;
+            wait_until_child_dead("fake-two", second_port).await;
+            Ok::<(), AcpError>(())
+        })
+        .await;
+    agent_task.abort();
+    outcome.expect("client run ok");
+
+    fake.pause().await;
+    let _ = std::fs::remove_file(port_file("union-one"));
+    let _ = std::fs::remove_file(port_file("union-two"));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+struct LabeledProvider {
+    label: &'static str,
+    events: Events,
+}
+
+impl McpMessageSender for LabeledProvider {
+    fn send(
+        &self,
+        request: acp_schema::MessageMcpRequest,
+    ) -> futures_util::future::BoxFuture<'static, Result<acp_schema::MessageMcpResponse, AcpError>>
+    {
+        let label = self.label;
+        let events = self.events.clone();
+        Box::pin(async move {
+            push(&events, "provider", &format!("{label}:{}", request.method));
+            let result = match request.method.as_str() {
+                "tools/list" => json!({"tools": [
+                    {"name": "ping", "inputSchema": {"type": "object"}},
+                ]}),
+                "tools/call" => json!({"content": [{"type": "text", "text": "pong"}]}),
+                _ => json!({}),
+            };
+            Ok(acp_schema::MessageMcpResponse::success(result))
+        })
+    }
+
+    fn knows_session(&self, _session: &str) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn client_mcp_routes_each_acp_server_through_its_own_sender() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("acp-per-server-sender");
+    let opencode = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", opencode.port);
+    let first: Arc<dyn McpMessageSender> = Arc::new(LabeledProvider {
+        label: "first",
+        events: events.clone(),
+    });
+    let second: Arc<dyn McpMessageSender> = Arc::new(LabeledProvider {
+        label: "second",
+        events: events.clone(),
+    });
+
+    registry
+        .sync_with_senders(
+            &directory,
+            vec![
+                (
+                    ClientServer::Acp(AcpServer {
+                        name: "via-first".into(),
+                        server_id: "srv-first".into(),
+                    }),
+                    first,
+                ),
+                (
+                    ClientServer::Acp(AcpServer {
+                        name: "via-second".into(),
+                        server_id: "srv-second".into(),
+                    }),
+                    second,
+                ),
+            ],
+            &base_url,
+            PASSWORD,
+        )
+        .await;
+
+    wait_for(&events, "via-first", "call-ok", 1).await;
+    wait_for(&events, "via-second", "call-ok", 1).await;
+    assert!(
+        event_count(&events, "provider", "first:tools/call") >= 1,
+        "the first server must use its declaring session's sender"
+    );
+    assert!(
+        event_count(&events, "provider", "second:tools/call") >= 1,
+        "the second server must use its declaring session's sender"
+    );
+
+    registry.detach_directory(&directory).await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
 async fn client_mcp_registry_detach_directory_releases_only_that_directory() {
     let events: Events = Arc::default();
     let (closes, _close_guard) = broadcast::channel::<()>(4);
