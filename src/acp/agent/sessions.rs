@@ -29,7 +29,7 @@ fn restored_modes(
     modes: Vec<acp::SessionMode>,
 ) -> Option<acp::SessionModeState> {
     current
-        .filter(|_| !modes.is_empty())
+        .filter(|id| modes.iter().any(|mode| mode.id.0.as_ref() == *id))
         .map(|id| acp::SessionModeState::new(id.to_owned(), modes))
 }
 
@@ -570,6 +570,9 @@ impl AgentService {
         } else {
             None
         };
+        let source_mode = self
+            .session_entry(&req.session_id)
+            .and_then(|entry| entry.mode.lock().expect("mode lock").clone());
         let info = match self.backend.fork_session(&req.session_id.0, boundary).await {
             Ok(info) => info,
             Err(error) if error.is::<dto::ForkBoundaryChanged>() => {
@@ -589,6 +592,21 @@ impl AgentService {
                     .respond_with_internal_error(format!("opencode session fork failed: {e}"));
             }
         };
+        let new_id = acp::SessionId::from(info.id.clone());
+        if new_id == req.session_id || self.session_entry(&new_id).is_some() {
+            return responder
+                .respond_with_error(invalid("fork returned an existing session id"));
+        }
+        if let (Some(source), Some(forked)) = (source_mode.as_deref(), info.agent.as_deref())
+            && source != forked
+        {
+            if let Err(delete_error) = self.backend.delete_session(&info.id).await {
+                tracing::warn!(error = %delete_error, session = %info.id, "could not remove fork after agent mismatch");
+            }
+            return responder.respond_with_error(invalid(format!(
+                "fork changed the source session's agent from {source:?} to {forked:?}"
+            )));
+        }
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&info.id, text).await
         {
@@ -597,10 +615,13 @@ impl AgentService {
             }
             return responder.respond_with_error(error);
         }
-        let new_id = acp::SessionId::from(info.id.clone());
         let cwd = req.cwd.to_string_lossy().to_string();
         let agents = self.fetch_agents(&cwd).await;
-        let current = info.agent.clone().or_else(|| default_mode_id(&agents));
+        let current = info
+            .agent
+            .clone()
+            .or(source_mode)
+            .or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
         let modes = to_session_modes(&agents);
         self.sessions.lock().expect("sessions lock").insert(

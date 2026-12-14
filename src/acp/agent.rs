@@ -2299,6 +2299,7 @@ mod tests {
         set_model_calls: Vec<(String, dto::ModelRef)>,
         set_model_fail: bool,
         fork_out: Option<dto::SessionInfo>,
+        fork_count: usize,
         forked: Vec<String>,
         fork_boundaries: Vec<Option<dto::ForkBoundary>>,
         rewind_calls: Vec<(String, String)>,
@@ -2929,9 +2930,19 @@ mod tests {
             session_id: &str,
             boundary: Option<dto::ForkBoundary>,
         ) -> BackendFuture<'_, dto::SessionInfo> {
-            self.state().fork_boundaries.push(boundary);
-            self.state().forked.push(session_id.to_string());
-            let out = self.state().fork_out.clone();
+            let out = {
+                let mut state = self.state();
+                state.fork_boundaries.push(boundary);
+                state.forked.push(session_id.to_string());
+                state.fork_count += 1;
+                let mut out = state.fork_out.clone();
+                if state.fork_count > 1
+                    && let Some(info) = out.as_mut()
+                {
+                    info.id = format!("{}_{}", info.id, state.fork_count);
+                }
+                out
+            };
             let fail = self.state().fork_fail;
             if self.state().fork_not_found {
                 let path = format!("/session/{session_id}/fork");
@@ -7896,6 +7907,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_rejects_an_agent_substituted_for_the_live_source_mode() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork({
+            let mut info = wire_session("ses_fork_1", None, Some("/tmp"), None);
+            info.agent = Some("plan".into());
+            info
+        });
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await
+            .expect_err("a changed fork agent must surface");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            backend.state().deleted,
+            vec!["ses_fork_1".to_string()],
+            "the rejected fork must be released"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_never_deletes_the_source_when_the_response_reuses_its_id() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork({
+            let mut info = wire_session("ses_mock_1", None, Some("/tmp"), None);
+            info.agent = Some("plan".into());
+            info
+        });
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await
+            .expect_err("a reused source id must surface");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert!(
+            backend.state().deleted.is_empty(),
+            "a reused source id must be rejected before the mismatch cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_rejects_a_reused_source_id_before_a_system_prompt_failure() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork({
+            let mut info = wire_session("ses_mock_1", None, Some("/tmp"), None);
+            info.agent = Some("build".into());
+            info
+        });
+        backend.state().instruction_entry_fail = true;
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            let prompt =
+                acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new("instructions"))]);
+            let err = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()).system_prompt(prompt),
+            )
+            .await
+            .expect_err("a reused source id must surface");
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+            Ok(())
+        })
+        .await;
+        assert!(
+            backend.state().deleted.is_empty(),
+            "a reused source id must be rejected before the systemPrompt cleanup"
+        );
+        assert!(backend.state().instruction_entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fork_uses_the_live_source_mode_when_the_response_omits_its_agent() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_fork(wire_session("ses_fork_1", None, Some("/tmp"), None));
+        run_client(&backend, move |_backend, _c, cx| async move {
+            initialize(&cx).await?;
+            let ns = request(&cx, NewSessionRequest::new(test_cwd())).await?;
+            request(
+                &cx,
+                acp::SetSessionModeRequest::new(ns.session_id.clone(), "plan"),
+            )
+            .await?;
+            let fork = request(
+                &cx,
+                acp::ForkSessionRequest::new(ns.session_id, fixture_cwd()),
+            )
+            .await?;
+            let modes = fork.modes.expect("modes payload present");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "plan");
+            assert_eq!(
+                modes
+                    .available_modes
+                    .iter()
+                    .map(|mode| mode.id.0.as_ref())
+                    .collect::<Vec<_>>(),
+                ["build", "plan"]
+            );
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn fork_backend_error_surfaces_as_internal_error() {
         let backend = MockBackend::new();
         backend.state().fork_fail = true;
@@ -9925,6 +10070,10 @@ mod tests {
         run_client(&backend, async move |backend, _, cx| {
             request(&cx, init_with_config_options()).await?;
             let load = request(&cx, LoadSessionRequest::new("ses_mock_1", fixture_cwd())).await?;
+            assert!(
+                load.modes.is_none(),
+                "an unrepresentable current mode must omit the modes payload"
+            );
             let options = load.config_options.expect("model option present");
             let model = option_by_id(&options, "model");
             assert_eq!(

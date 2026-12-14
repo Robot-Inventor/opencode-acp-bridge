@@ -589,7 +589,9 @@ Do not touch production servers. Integration tests must be opt-in via env
    `!hidden`) when the catalog has no primary. A catalog that yields no modes
    at all omits the `modes` payload from newSession/load/resume (an empty or
    failed agents fetch degrades the same way) so Zed renders no picker instead
-   of an unmatched "Unknown" current mode.
+   of an unmatched "Unknown" current mode. The payload is also omitted when the
+   restored current agent drifted out of the visible catalog, so
+   `currentModeId` never names a mode the client cannot select.
 6. **Message records carry the agent**: assistant messages
    `{"type":"assistant", ..., "agent":"build", "model":{...}}` —
    the load/resume `currentModeId` source (the LAST assistant message's
@@ -706,7 +708,12 @@ pickers as session config options (`session/set_config_option`):
    config options — NOT the synthetic `__default__` that newSession must
    use), `location.directory` inherited from the parent, `title` suffixed
    `" (fork #N)"`, and a `fork: {sessionID, boundary: {type: "before",
-   messageID}}` lineage field.
+   messageID}}` lineage field. When the parent is a registered session, the
+   bridge compares the fork's `agent` with the parent's tracked mode: a
+   different agent rejects the fork (invalid params) and deletes the returned
+   session. A response reusing the parent or another session this bridge has
+   registered is rejected without deleting anything. A missing `agent` keeps
+   the parent's tracked mode.
 4. **Bridge-side only fields**: `ForkSessionRequest.cwd` is used for the
    agent-catalog fetch / mode derivation and the tracked entry — opencode
    has no fork-into-directory support, the server session keeps the parent's
