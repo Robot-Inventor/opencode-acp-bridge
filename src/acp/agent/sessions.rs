@@ -100,10 +100,6 @@ impl AgentService {
         }
     }
 
-    /// Records the servers this session declares and reconciles the
-    /// directory's union of active session declarations in the background, so
-    /// a slow or broken server never blocks the session. SSE declarations are
-    /// ignored for now.
     fn sync_client_mcp(
         self: &Arc<Self>,
         session_id: &acp::SessionId,
@@ -1263,8 +1259,6 @@ impl AgentService {
     }
 }
 
-/// The ACP connection as the MCP-over-ACP transport, carrying the session set
-/// the client knows: the binding forbids naming any other session.
 struct ConnectionSender {
     connection: ConnectionTo<Client>,
     service: std::sync::Weak<AgentService>,

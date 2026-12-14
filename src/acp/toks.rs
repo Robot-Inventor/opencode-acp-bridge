@@ -1,8 +1,3 @@
-//! TUI-style turn rate footer (port of `SessionTurn.tokensPerSecond`): each
-//! step counts from its first streamed token (the request window when tokens
-//! precede it), aggregated before dividing; cache rate = reads over
-//! fresh + reads + writes.
-
 use crate::dto;
 
 /// Providers can deliver tokens generated before their first output event, such
@@ -226,8 +221,6 @@ mod tests {
             step("a2", 24_000, Some(25_000), Some(28_000), 30, 10),
         ];
 
-        // 65 tokens over the 5s the provider spent streaming them, not the 10s
-        // that include waiting for the first.
         assert_eq!(tokens_per_second(&history, 2), Some(13.0));
     }
 
@@ -239,7 +232,6 @@ mod tests {
             step("a2", 24_000, Some(25_000), Some(28_000), 30, 10),
         ];
 
-        // The old step counts its 4s request window, the new one its 3s decode window.
         assert_eq!(tokens_per_second(&history, 2), Some(65.0 / 7.0));
     }
 
@@ -249,26 +241,19 @@ mod tests {
         let streamed = step("a2", 5_000, Some(6_000), Some(9_000), 300, 0);
         let history = [input("u1", 0), burst, streamed];
 
-        // 536 tokens over the burst step's 3.613s request window plus the
-        // streamed step's 3s decode window.
         assert_eq!(tokens_per_second(&history, 2), Some(536.0 / 6.613));
     }
 
     #[test]
     fn falls_back_to_the_request_window_when_reasoning_happened_out_of_view() {
-        // 20s of hidden reasoning (4,000 tokens, a short summary), then 300
-        // output tokens streamed over 3s.
         let hidden = with_reasoning_text(
             step("a1", 0, Some(20_000), Some(23_000), 300, 4_000),
             "Planned the patch.",
         );
         let history = [input("u1", 0), hidden];
 
-        // 4,300 tokens over the 23s request window, not ~1,430 tok/s over the
-        // 3s after the first token.
         assert_eq!(tokens_per_second(&history, 1), Some(4_300.0 / 23.0));
 
-        // Reasoning that streamed in full keeps the decode window.
         let full = with_reasoning_text(
             step("a1", 0, Some(20_000), Some(23_000), 300, 4_000),
             &"x".repeat(16_000),
@@ -285,8 +270,6 @@ mod tests {
             step("a2", 24_000, None, Some(30_000), 30, 10),
         ];
 
-        // 65 tokens over the 4s + 6s request windows; the tool idle time
-        // between the steps (10s → 24s) is not divided into the rate.
         assert_eq!(tokens_per_second(&history, 2), Some(6.5));
     }
 
@@ -319,8 +302,6 @@ mod tests {
             step("a2", 8_000, None, Some(9_000), 20, 0),
         ];
 
-        // The idle marker stops the backward scan at "input", so the steered
-        // turn covers first-step and a2: 30 tokens over 2s.
         assert_eq!(tokens_per_second(&history, 6), Some(15.0));
     }
 
@@ -335,8 +316,6 @@ mod tests {
             step("a2", 8_000, None, Some(9_000), 20, 0),
         ];
 
-        // No idle markers anywhere: the turn boundary is the nearest input,
-        // so only a2 counts: 20 tokens over 1s.
         assert_eq!(tokens_per_second(&history, 5), Some(20.0));
     }
 
@@ -391,8 +370,6 @@ mod tests {
             with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 100, 700, 100),
         ];
 
-        // 700 cache-read tokens over the 900 input-side tokens (100 fresh +
-        // 700 read + 100 written count as misses): 77.8%.
         assert_eq!(
             footer(&history, false, true).map(|(text, _)| text),
             Some("\n\n---\n\n*77.8% cache*".to_string())
@@ -405,7 +382,6 @@ mod tests {
         let a2 = with_cache(step("a2", 24_000, None, Some(28_000), 30, 10), 0, 200, 0);
         let history = [input("u1", 1_000), a1, a2];
 
-        // 500 reads over 100 + 100 + 300 + 100 + 200 + 0 = 700 input-side tokens: 71.4%.
         assert_eq!(
             footer(&history, false, true).map(|(text, _)| text),
             Some("\n\n---\n\n*71.4% cache*".to_string())
@@ -421,8 +397,6 @@ mod tests {
         }
         let history = [input("u1", 1_000), reported, unreported];
 
-        // 300 reads over the 500 input-side tokens; the unreported step's
-        // input still counts as misses.
         assert_eq!(
             footer(&history, false, true).map(|(text, _)| text),
             Some("\n\n---\n\n*60.0% cache*".to_string())
@@ -436,7 +410,6 @@ mod tests {
             step("a1", 6_000, None, Some(9_000), 20, 5),
         ];
 
-        // No step reports a cache field: unknowable, not zero.
         assert_eq!(
             footer(&history, false, true).map(|(text, _)| text),
             Some("\n\n---\n\n*N/A cache*".to_string())
@@ -450,7 +423,6 @@ mod tests {
             with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 0, 0, 0),
         ];
 
-        // The provider reports cache but the turn had no input-side tokens: 0/0.
         assert_eq!(
             footer(&history, false, true).map(|(text, _)| text),
             Some("\n\n---\n\n*N/A cache*".to_string())
@@ -464,7 +436,6 @@ mod tests {
             with_cache(step("a1", 6_000, None, Some(9_000), 20, 5), 100, 0, 900),
         ];
 
-        // Reported cache with zero reads: a genuine 0.0%, distinct from N/A.
         assert_eq!(
             footer(&history, false, true).map(|(text, _)| text),
             Some("\n\n---\n\n*0.0% cache*".to_string())
@@ -497,8 +468,6 @@ mod tests {
         let a1 = with_cache(step("a1", 6_000, None, None, 20, 5), 100, 700, 0);
         let history = [input("u1", 1_000), a1];
 
-        // No stream boundary hides the tok/s segment, not the cache one:
-        // 700 reads over 700 + 100 fresh input = 87.5%.
         assert_eq!(
             footer(&history, true, true).map(|(text, _)| text),
             Some("\n\n---\n\n*87.5% cache*".to_string())

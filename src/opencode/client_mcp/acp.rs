@@ -1,14 +1,3 @@
-//! Relaying one client MCP WebSocket to a provider that hosts the MCP server
-//! over the ACP connection itself (the MCP-over-ACP binding, MCP 2026-07-28).
-//!
-//! The binding has no MCP initialization handshake, so the legacy `initialize`
-//! opencode's client sends is answered locally; the remaining requests carry
-//! the binding's per-request `_meta` and are sent as `mcp/message` ACP
-//! requests, with the inner outcome relayed back as a JSON-RPC response.
-//! Provider-to-agent notifications (progress and the like) are relayed as
-//! WebSocket notifications. Cancellation (`notifications/cancelled` from
-//! opencode) is not translated to `$/cancel_request` yet.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,10 +12,8 @@ use agent_client_protocol::{Error as AcpError, ErrorCode};
 
 use super::{AcpTransport, NotificationRoutes, PipeEnd, Socket};
 
-/// The MCP protocol metadata the binding requires on every request.
 const PROTOCOL_VERSION: &str = "2026-07-28";
 
-/// The bridge's MCP client session with one ACP-hosted provider.
 pub(super) struct AcpRelay {
     transport: AcpTransport,
     server_id: String,
@@ -42,9 +29,6 @@ impl AcpRelay {
         }
     }
 
-    /// Turns one WebSocket message into the ACP traffic it stands for and
-    /// returns the JSON-RPC responses to relay back. An outer ACP error is a
-    /// binding failure for the request.
     async fn exchange(&self, message: &str) -> Result<Vec<String>, AcpError> {
         let parsed: Value = serde_json::from_str(message).map_err(|error| {
             AcpError::new(
@@ -160,8 +144,6 @@ impl AcpRelay {
     }
 }
 
-/// Removes the request's notification route when the exchange ends, including
-/// when its task is aborted on detach.
 struct RouteGuard {
     routes: Arc<NotificationRoutes>,
     server_id: String,
@@ -179,9 +161,6 @@ fn next_logical_id() -> String {
     format!("acp-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Relays each WebSocket frame as an ACP request and the provider's
-/// notifications back. Each frame is handled on its own task, and in-flight
-/// requests are aborted on detach.
 pub(super) async fn relay(
     name: &str,
     relay: Arc<AcpRelay>,

@@ -1,6 +1,3 @@
-//! Retry connect failures only: the request never reached the server.
-//! The ACP layer resubscribes before retrying a turn submission.
-
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;

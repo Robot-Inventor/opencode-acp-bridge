@@ -1,8 +1,3 @@
-//! End-to-end coverage of the client MCP proxy without a real opencode
-//! server: a fake opencode speaks MCP over the WebSocket the registry opens,
-//! and a fake stdio MCP server (this test binary re-executed with
-//! `BRIDGE_FAKE_MCP_SERVER=1`) answers behind it.
-
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,9 +37,6 @@ const PASSWORD: &str = "pw";
 type Events = Arc<Mutex<Vec<(String, String)>>>;
 type Socket = WebSocketStream<tokio::net::TcpStream>;
 
-/// A real session directory: the bridge spawns the child with it as the
-/// working directory, and the fake server checks the location it was opened
-/// for.
 fn session_directory(label: &str) -> String {
     let dir = std::env::temp_dir().join(format!(
         "bridge-mcp-location-{}-{label}",
@@ -54,10 +46,6 @@ fn session_directory(label: &str) -> String {
     dir.to_string_lossy().into_owned()
 }
 
-/// The fake stdio MCP server the registry spawns; only acts when re-executed
-/// with the marker env var, so a plain `cargo test` run of this entry is a
-/// no-op. While it runs it holds a loopback port that the tests can probe to
-/// observe that a detach really ended the process.
 #[test]
 fn fake_mcp_stdio_entry() {
     if std::env::var(FAKE_ENV).as_deref() != Ok("1") {
@@ -233,7 +221,6 @@ fn acp_request_ids(events: &Events) -> Vec<String> {
         .collect()
 }
 
-/// Stands in for the ACP connection in tests that declare no acp servers.
 struct NoAcpProvider;
 
 impl McpMessageSender for NoAcpProvider {
@@ -254,8 +241,6 @@ fn no_acp() -> std::sync::Arc<dyn McpMessageSender> {
     std::sync::Arc::new(NoAcpProvider)
 }
 
-/// Minimal backend for exercising ACP session lifecycle against the client MCP
-/// registry; it only creates session ids and exposes the fake opencode URL.
 struct StubBackend {
     base_url: String,
     next_session: AtomicU64,
@@ -498,7 +483,6 @@ impl OpenCodeBackend for StubBackend {
     }
 }
 
-/// Plays the provider role for one ACP-hosted MCP server.
 struct TestProvider {
     events: Events,
     registry: Arc<ClientMcpRegistry>,
@@ -561,8 +545,6 @@ impl McpMessageSender for TestProvider {
                         }
                         _ => {}
                     }
-                    // A provider notification for the request in flight; the
-                    // bridge must route it by the logical request id.
                     registry.notify(acp_schema::MessageMcpNotification::new(
                         request.server_id.0.to_string(),
                         request.request_id.clone(),
@@ -590,12 +572,6 @@ impl McpMessageSender for TestProvider {
     }
 }
 
-/// A minimal Streamable HTTP MCP server: JSON-RPC in the POST body, JSON or
-/// SSE back, an `Mcp-Session-Id` and the negotiated protocol version that
-/// later requests must repeat, and the `x-api-key` header the declaration
-/// carries. Tools named `explode`, `dropped`, `redirect`, `empty`, `mismatch`,
-/// `garbage`, and `expire` exercise the failure paths; the redirect target
-/// counts the requests it receives.
 async fn serve_fake_http_mcp(
     events: Events,
     api_key: &str,
@@ -648,8 +624,6 @@ async fn serve_fake_http_mcp(
     (port, redirect_hits)
 }
 
-/// The fake server's session bookkeeping: every initialize issues a fresh id,
-/// and `expire` makes the old one unknown.
 struct SessionState {
     current: String,
     next: u32,
@@ -840,7 +814,6 @@ async fn answer_mcp(
                 }
                 "expire" => {
                     push(events, "http", "expire");
-                    // Simulate a restart: the old session id is unknown from now on.
                     session.lock().expect("session lock").current = String::new();
                     respond_http(
                         stream,
@@ -895,18 +868,11 @@ async fn answer_mcp(
     }
 }
 
-/// Serves `GET /api/experimental/client-mcp` upgrades and plays opencode's
-/// role on each accepted socket: a full MCP client handshake against whatever
-/// answers behind the proxy, then it runs the requested script.
 #[derive(Clone, Copy)]
 enum Script {
-    /// One successful `ping` call, then idle.
     Happy,
-    /// Calls the remote must fail, expecting a JSON-RPC error for each.
     Failures,
-    /// One successful call, one inner MCP error, then idle for notifications.
     Acp,
-    /// A successful call, a session-expiry call, then a recovered call.
     HttpExpire,
 }
 
@@ -920,8 +886,6 @@ struct FakeOpencode {
 }
 
 impl FakeOpencode {
-    /// Stops accepting connections, like an opencode server that went down.
-    /// Stops accepting connections, like an opencode server that went down.
     async fn pause(&self) {
         let pending = self.acceptor.lock().expect("acceptor lock").take();
         if let Some(acceptor) = pending {
@@ -930,7 +894,6 @@ impl FakeOpencode {
         }
     }
 
-    /// Brings the server back up on the same port.
     async fn resume(&self) {
         let running = self.acceptor.lock().expect("acceptor lock").is_some();
         if running {
@@ -981,7 +944,6 @@ async fn serve_fake_opencode(
     }
 }
 
-/// Rebinds a port the paused acceptor just released.
 async fn retry_bind(port: u16) -> std::io::Result<TcpListener> {
     for _ in 0..20 {
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
@@ -1375,8 +1337,6 @@ async fn send(ws: &mut Socket, message: serde_json::Value) {
     let _ = ws.send(Message::text(message.to_string())).await;
 }
 
-/// Reads frames until the JSON-RPC reply for `id` arrives; non-JSON frames
-/// (the re-executed test harness chats on stdout) and other ids are ignored.
 async fn wait_for_result(
     ws: &mut Socket,
     id: u64,
@@ -1410,7 +1370,6 @@ async fn wait_for_reply(
             continue;
         };
         if message.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
-            // Notifications may arrive while a request is in flight.
             if let Some(method) = message.get("method").and_then(serde_json::Value::as_str) {
                 push(events, name, &format!("notification:{method}"));
             }
@@ -1932,8 +1891,6 @@ async fn client_mcp_pump_reconnects_across_a_server_outage() {
         .await;
     wait_for(&events, "fake-one", "call-ok", 1).await;
 
-    // The outage: the socket drops while nothing is listening, and the server
-    // comes back after at least one refused reconnect attempt.
     server.pause().await;
     closes.send(()).expect("close signal has receivers");
     wait_for(&events, "fake-one", "closed-by-opencode", 1).await;
@@ -1987,8 +1944,6 @@ async fn client_mcp_reattaches_when_the_opencode_coordinates_change() {
         .await;
     wait_for(&events, "fake-one", "call-ok", 1).await;
 
-    // A session setup carrying fresh coordinates (a supervisor restart on
-    // another port) must re-attach instead of keeping the stale pump.
     let second_url = format!("http://127.0.0.1:{}", second.port);
     registry
         .sync(&directory, vec![server], &second_url, PASSWORD, no_acp())
@@ -2054,7 +2009,6 @@ async fn client_mcp_relays_http_servers_over_streamable_http() {
         "equal config must not attach twice"
     );
 
-    // A reopened socket starts a fresh remote HTTP session.
     closes.send(()).expect("close signal has receivers");
     wait_for(&events, "web", "closed-by-opencode", 1).await;
     wait_for(&events, "web", "call-ok", 2).await;
@@ -2105,9 +2059,6 @@ async fn client_mcp_reports_http_failures_as_jsonrpc_errors() {
     registry
         .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
         .await;
-    // A 500 reply, an SSE stream that ends without the answer, a redirect, an
-    // empty body, a mismatched reply, and a non-JSON body must all reach
-    // opencode as a -32603 error for the same id.
     wait_for(&events, "web", "http-error-ok", 1).await;
     wait_for(&events, "web", "dropped-error-ok", 1).await;
     wait_for(&events, "web", "redirect-error-ok", 1).await;
@@ -2153,8 +2104,6 @@ async fn client_mcp_reinitializes_after_the_remote_forgets_the_session() {
         .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
         .await;
     wait_for(&events, "web", "call-ok", 1).await;
-    // The remote forgot the session; the failing call reports an error and the
-    // next one succeeds on a fresh session.
     wait_for(&events, "web", "expired-error-ok", 1).await;
     wait_for(&events, "web", "recovered-call-ok", 1).await;
     assert_eq!(
@@ -2188,8 +2137,6 @@ async fn client_mcp_retries_the_first_connect() {
     let base_url = format!("http://127.0.0.1:{}", opencode.port);
     let server = fake_stdio_server("fake-one", "retry");
 
-    // Nothing is listening when the attach starts; the pump must retry until
-    // the server comes back instead of giving up.
     opencode.pause().await;
     registry
         .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
@@ -2243,13 +2190,10 @@ async fn client_mcp_relays_acp_servers_over_the_connection() {
     wait_for(&events, "via-acp", "inner-error-ok", 1).await;
     wait_for(&events, "via-acp", "outer-error-ok", 1).await;
     wait_for(&events, "via-acp", "tui-call-ok", 1).await;
-    // The provider sees the opencode session and the binding metadata, keeps
-    // opencode's own metadata, and gets a fresh logical request id per call.
     wait_for(&events, "acp", "session:ses_fake", 1).await;
     wait_for(&events, "acp", "opencode-meta:ses_fake", 1).await;
     wait_for(&events, "acp", "protocol:2026-07-28", 1).await;
     wait_for(&events, "acp", "mcp:tools/list", 1).await;
-    // A session the client never saw (the TUI's) is never named.
     wait_for(&events, "acp", "no-session:tools/call", 1).await;
     assert_eq!(
         event_count(&events, "acp", "session:ses_tui"),
@@ -2266,9 +2210,6 @@ async fn client_mcp_relays_acp_servers_over_the_connection() {
     unique.dedup();
     assert_eq!(unique.len(), request_ids.len(), "logical ids repeat");
 
-    // A provider notification given the in-flight request's logical id reaches
-    // opencode as a WebSocket notification; one for an unknown request is
-    // dropped.
     wait_for(&events, "via-acp", "notification:notifications/progress", 1).await;
     registry.notify(acp_schema::MessageMcpNotification::new(
         "project-tools:7a72",
@@ -2344,14 +2285,10 @@ async fn client_mcp_keeps_shared_acp_server_notifications_separate() {
         .await;
     wait_for(&events, "via-a", "call-ok", 1).await;
     wait_for(&events, "via-b", "call-ok", 1).await;
-    // One registration offered to two attachments: each notification reaches
-    // only the attachment whose request it belongs to.
     wait_for(&events, "via-a", "notification:notifications/progress", 1).await;
     wait_for(&events, "via-b", "notification:notifications/progress", 1).await;
     wait_for(&events, "via-a", "tui-call-ok", 1).await;
     wait_for(&events, "via-b", "tui-call-ok", 1).await;
-    // Both successful calls notify, and each notification reaches only its own
-    // attachment.
     wait_for(&events, "via-a", "notification:notifications/progress", 2).await;
     wait_for(&events, "via-b", "notification:notifications/progress", 2).await;
     assert_eq!(
@@ -2363,7 +2300,6 @@ async fn client_mcp_keeps_shared_acp_server_notifications_separate() {
         2
     );
 
-    // Detaching one attachment leaves the other running.
     registry
         .sync(&first_directory, Vec::new(), &first_url, PASSWORD, no_acp())
         .await;

@@ -1,5 +1,3 @@
-//! Hosting a stdio MCP server for one client MCP WebSocket.
-
 use std::process::Stdio;
 
 use futures_util::{SinkExt, StreamExt};
@@ -127,9 +125,6 @@ fn job_kill_on_close(child: &Child) -> std::io::Result<std::os::windows::io::Own
     }
 }
 
-/// Bridges MCP JSON-RPC between opencode's WebSocket framing (one message per
-/// text frame) and the child's stdio framing (one message per line). Both
-/// sides speak plain JSON-RPC, so the proxy never parses the messages.
 pub(super) async fn pipe(name: &str, child: &mut McpChild, socket: &mut Socket) -> PipeEnd {
     let mut stdin = child
         .child

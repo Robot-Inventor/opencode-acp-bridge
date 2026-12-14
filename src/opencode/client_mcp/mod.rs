@@ -1,19 +1,3 @@
-//! MCP servers an ACP client declares in session setup, hosted over opencode's
-//! experimental client MCP WebSocket (`GET /api/experimental/client-mcp`).
-//!
-//! While the socket is open, opencode exposes the server's tools to the
-//! sessions of the requested location and withdraws them when it closes, so
-//! the socket's lifetime doubles as the registration's lifetime: aborting the
-//! pump task detaches, and the bridge process dying closes everything by
-//! itself. The pump also reconnects a dropped socket for a while, so tools
-//! survive an opencode restart or location reload inside one window.
-//!
-//! stdio servers are spawned and relayed byte-for-byte (`stdio`); remote HTTP
-//! servers are spoken to as a Streamable HTTP client (`http`); servers the ACP
-//! client hosts over the connection itself are spoken to with `mcp/message`
-//! (`acp`). SSE (`McpServer::Sse`) declarations are not covered yet and are
-//! ignored.
-
 mod acp;
 mod http;
 mod stdio;
@@ -55,7 +39,6 @@ const HEALTHY_SOCKET: Duration = Duration::from_secs(10);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A stdio MCP server an ACP client declared in session setup.
 #[derive(Clone, PartialEq, Eq)]
 pub struct StdioServer {
     pub name: String,
@@ -64,8 +47,6 @@ pub struct StdioServer {
     pub env: Vec<(String, String)>,
 }
 
-/// A remote (Streamable HTTP) MCP server an ACP client declared, including the
-/// headers it wants sent with every request (tokens live there).
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpServer {
     pub name: String,
@@ -73,15 +54,12 @@ pub struct HttpServer {
     pub headers: Vec<(String, String)>,
 }
 
-/// An MCP server the ACP client hosts over the connection itself
-/// (MCP-over-ACP); `server_id` is the client's opaque registration handle.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AcpServer {
     pub name: String,
     pub server_id: String,
 }
 
-/// One declared MCP server, whichever transport hosts it.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ClientServer {
     Stdio(StdioServer),
@@ -99,16 +77,12 @@ impl ClientServer {
     }
 }
 
-/// Sends one MCP-over-ACP request to the client's provider and returns the
-/// inner outcome; the error is an outer ACP binding failure.
 pub trait McpMessageSender: Send + Sync {
     fn send(
         &self,
         request: acp_schema::MessageMcpRequest,
     ) -> BoxFuture<'static, Result<acp_schema::MessageMcpResponse, AcpError>>;
 
-    /// Whether the ACP client knows this session as active on the connection.
-    /// The binding forbids naming any other session.
     fn knows_session(&self, session: &str) -> bool;
 }
 
@@ -131,11 +105,6 @@ pub fn sanitized_server_name(raw: &str) -> String {
     }
 }
 
-/// Where a client MCP socket is opened: one server name at one location of one
-/// opencode server. The coordinates are captured at attach time, so a
-/// supervisor restart on a different port or password leaves the pump retrying
-/// the old endpoint until its budget runs out; the next session setup
-/// re-attaches with fresh coordinates.
 #[derive(Clone)]
 struct Target {
     name: String,
@@ -144,9 +113,6 @@ struct Target {
     password: String,
 }
 
-/// Maps an active MCP-over-ACP request back to the pump that issued it. The
-/// client's notifications name the logical request, so several attachments can
-/// share one `serverId` without mixing their notifications up.
 #[derive(Default)]
 pub(super) struct NotificationRoutes {
     routes: StdMutex<
@@ -197,7 +163,6 @@ impl NotificationRoutes {
     }
 }
 
-/// The ACP-connection pieces one ACP-hosted server's pump needs.
 #[derive(Clone)]
 pub(super) struct AcpTransport {
     pub(super) sender: Arc<dyn McpMessageSender>,
@@ -206,8 +171,6 @@ pub(super) struct AcpTransport {
         tokio::sync::mpsc::UnboundedSender<acp_schema::MessageMcpNotification>,
 }
 
-/// The client MCP servers attached for this ACP connection, keyed by
-/// (location directory, server name).
 #[derive(Default)]
 pub struct ClientMcpRegistry {
     attached: Mutex<HashMap<(String, String), Attached>>,
@@ -222,9 +185,6 @@ struct Attached {
 }
 
 impl ClientMcpRegistry {
-    /// Reconciles the directory's attached servers with `servers`, using the
-    /// same sender for every server: matching entries keep running, while
-    /// ended, changed or re-addressed ones restart.
     pub async fn sync(
         &self,
         directory: &str,
@@ -241,8 +201,6 @@ impl ClientMcpRegistry {
             .await;
     }
 
-    /// Reconciles the directory's attached servers with `servers`, each paired
-    /// with the sender of the session that declared it.
     pub async fn sync_with_senders(
         &self,
         directory: &str,
@@ -311,7 +269,6 @@ impl ClientMcpRegistry {
         }
     }
 
-    /// Detaches every server attached for `directory`.
     pub async fn detach_directory(&self, directory: &str) {
         let mut attached = self.attached.lock().await;
         let keys: Vec<(String, String)> = attached
@@ -327,8 +284,6 @@ impl ClientMcpRegistry {
         }
     }
 
-    /// Routes one provider-to-agent notification to the pump that issued the
-    /// request it belongs to.
     pub fn notify(&self, notification: acp_schema::MessageMcpNotification) {
         self.routes.deliver(&notification);
     }
@@ -343,19 +298,12 @@ impl ClientMcpRegistry {
         let _ = entry.task.await;
     }
 
-    /// Connects the first client MCP socket and starts hosting `server` behind
-    /// it; the returned task owns everything, and aborting it detaches. A
-    /// failed first connect is retried by the pump within the same budget as a
-    /// dropped socket, so a briefly unreachable opencode does not leave the
-    /// tools out until the next session setup.
     async fn spawn_pump(
         &self,
         target: &Target,
         server: &ClientServer,
         sender: Arc<dyn McpMessageSender>,
     ) -> anyhow::Result<JoinHandle<()>> {
-        // A URL/scheme error can never succeed; fail it here instead of
-        // retrying it like a transient connection failure.
         ws_endpoint(&target.base_url, &target.name, &target.directory)?;
         let socket = match connect_socket(target).await {
             Ok(socket) => Some(socket),
@@ -425,7 +373,6 @@ async fn connect_socket(target: &Target) -> anyhow::Result<Socket> {
         .map_err(|error| anyhow::anyhow!("client MCP websocket to {url}: {error}"))
 }
 
-/// The client MCP WebSocket URL for one server of one location.
 fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| anyhow::anyhow!("{error}"))?;
     match url.scheme() {
@@ -448,10 +395,6 @@ fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<re
     Ok(url)
 }
 
-/// Keeps one stdio server and one socket paired, reopening the socket for as
-/// long as the budget lasts. A missing socket (the first connect failed) is
-/// opened the same way; a reconnect spawns a fresh child only once its socket
-/// exists, so an orphaned child never waits or blocks on its pipes.
 async fn pump_stdio(
     target: Target,
     server: StdioServer,
@@ -494,9 +437,6 @@ async fn pump_stdio(
     }
 }
 
-/// Reopens the socket behind a remote HTTP server after it dropped; the remote
-/// session starts over on the next initialize. A missing socket (the first
-/// connect failed) is opened the same way.
 async fn pump_http(target: Target, server: HttpServer, mut socket: Option<Socket>) {
     let mut reconnects_left = RECONNECT_ATTEMPTS;
     loop {
@@ -539,8 +479,6 @@ async fn reopen(target: &Target, reconnects_left: &mut u32) -> Option<Socket> {
     None
 }
 
-/// Keeps one ACP-hosted server and one socket paired; the client's registrations
-/// live on the ACP connection, so a reconnect only reopens the socket.
 async fn pump_acp(
     target: Target,
     server: AcpServer,
@@ -571,10 +509,7 @@ async fn pump_acp(
 }
 
 pub(crate) enum PipeEnd {
-    /// The child exited; a fresh one only helps through a full re-attach.
     Child,
-    /// The socket dropped; the child is killed with it, and a reconnect reuses
-    /// only its config, with a fresh MCP session.
     Socket,
 }
 

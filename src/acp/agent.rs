@@ -329,9 +329,6 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
 
     fn set_model(&self, _session_id: &str, _model: &dto::ModelRef) -> BackendFuture<'_, ()>;
 
-    /// Base URL and password of the opencode connection, for features that
-    /// open their own transport (the client MCP WebSocket). `None` on backends
-    /// without a live connection.
     fn connection_info(&self) -> Option<(String, String)> {
         None
     }
@@ -3147,8 +3144,6 @@ mod tests {
     #[tokio::test]
     async fn toks_flag_appends_the_tui_rate_footer_to_the_finished_turn() {
         let backend = MockBackend::new();
-        // Newest-first, as the server returns them: idle marker, final step,
-        // first step, input.
         backend.set_messages(vec![
             toks_record("idle", "msg_idle", 30_000),
             toks_step("msg_a2", 24_000, Some(25_000), Some(28_000), 30, 10),
@@ -9067,7 +9062,6 @@ mod tests {
         let backend = MockBackend::new();
         run_client(&backend, async move |_, _, cx| {
             initialize(&cx).await?;
-            // JSON form is exactly 256 KiB: 2 quote bytes + 262142 chars.
             let exact = acp::SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(
                 "x".repeat(262_144 - 2),
             ))]);

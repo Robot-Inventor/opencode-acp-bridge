@@ -1,5 +1,3 @@
-//! **stdout is the JSON-RPC channel — all logging goes to stderr.**
-
 use std::process::ExitCode;
 use std::sync::Arc;
 

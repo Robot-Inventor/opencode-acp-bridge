@@ -1,8 +1,3 @@
-//! Relaying one client MCP WebSocket to a remote MCP server over Streamable
-//! HTTP: one POST per JSON-RPC message, the server's JSON or SSE messages sent
-//! back as frames. Each frame is handled on its own task, so a long tool call
-//! does not hold up sibling calls, cancellation notices, or pings.
-
 use std::sync::{Arc, Mutex};
 
 use eventsource_stream::Eventsource;
@@ -13,9 +8,6 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use super::{CONNECT_TIMEOUT, HttpServer, Socket};
 
-/// The bridge's MCP client session with one remote Streamable HTTP server. The
-/// session and protocol state is written by the initialize exchange and read
-/// by every concurrent request.
 pub(super) struct HttpRelay {
     client: reqwest::Client,
     url: String,
@@ -29,11 +21,7 @@ pub(super) struct HttpRelay {
 struct State {
     session: Option<String>,
     protocol: Option<String>,
-    /// The last `initialize` the MCP client sent, replayed to open a fresh
-    /// remote session once the old one expires.
     initialize: Option<String>,
-    /// Set when the remote forgot the session (404); the next request
-    /// re-initializes before it is sent.
     needs_handshake: bool,
 }
 
@@ -80,8 +68,6 @@ impl HttpRelay {
         request
     }
 
-    /// POSTs one JSON-RPC message and returns the messages the server produced
-    /// in reply. Notifications produce none.
     async fn exchange(&self, message: &str) -> anyhow::Result<Vec<String>> {
         let parsed: Value = serde_json::from_str(message)?;
         let method = parsed
@@ -89,9 +75,6 @@ impl HttpRelay {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        // Only a message that carries a method is a request we must answer; a
-        // response opencode sends for a server-initiated request is relayed
-        // like a notification.
         let request_id = parsed.get("method").and_then(|_| parsed.get("id")).cloned();
         let mut messages = if method == "initialize" {
             self.state.lock().expect("relay state lock").initialize = Some(message.to_owned());
@@ -147,9 +130,6 @@ impl HttpRelay {
         (state.session.clone(), state.protocol.clone())
     }
 
-    /// Replays the cached `initialize` (and `notifications/initialized`) to
-    /// open a fresh remote session after the old session id expired, returning
-    /// the messages the server put on the initialize reply stream.
     async fn ensure_handshake(&self) -> anyhow::Result<Vec<String>> {
         let _guard = self.handshake.lock().await;
         let (needed, initialize) = {
@@ -203,8 +183,6 @@ impl HttpRelay {
         Ok(messages)
     }
 
-    /// Reads the reply to a successful POST: SSE events or a JSON body, with
-    /// the reply's shape checked against the request.
     async fn answer(
         &self,
         response: reqwest::Response,
@@ -285,7 +263,6 @@ impl HttpRelay {
         Ok(vec![body])
     }
 
-    /// Remembers the negotiated revision so later requests can name it.
     fn remember_protocol(&self, value: &Value) {
         let Some(protocol) = value
             .pointer("/result/protocolVersion")
@@ -300,14 +277,11 @@ impl HttpRelay {
     }
 }
 
-/// A failed response rendered for an error message, body truncated.
 fn describe_failure(status: reqwest::StatusCode, body: &str) -> String {
     let body: String = body.trim().chars().take(500).collect();
     format!("{status}: {body}")
 }
 
-/// Whether `value` is this request's response: same id and no method (a
-/// server-initiated request that shares the id is not an answer).
 fn answers(value: &Value, request_id: &Option<Value>) -> bool {
     value.get("method").is_none()
         && request_id
@@ -315,11 +289,6 @@ fn answers(value: &Value, request_id: &Option<Value>) -> bool {
             .is_some_and(|id| value.get("id") == Some(id))
 }
 
-/// Relays each WebSocket frame to the remote server and writes its replies
-/// back. A failed request becomes a JSON-RPC error for the same id, so
-/// opencode's client sees a normal MCP failure instead of a hung call. There
-/// is no request timeout: MCP tool calls may run for minutes, and detaching
-/// the server aborts the pump.
 pub(super) async fn relay(name: &str, relay: Arc<HttpRelay>, socket: &mut Socket) {
     let (mut sink, mut stream) = socket.split();
     let (outbound, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();

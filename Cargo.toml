@@ -6,7 +6,6 @@ description = "ACP (Agent Client Protocol) server bridging to a shared opencode 
 license = "MIT"
 
 [dependencies]
-# ACP protocol — pinned: session titles are stable in 5.8.0 (schema 1.24.0).
 agent-client-protocol = { version = "=5.8.0", features = ["unstable", "stdio"] }
 
 tokio = { version = "1", features = ["full"] }

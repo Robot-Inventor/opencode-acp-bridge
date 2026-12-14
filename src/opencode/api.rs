@@ -63,8 +63,6 @@ fn value_ident<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("?")
 }
 
-/// Records decode one by one: a record the bridge cannot map (dialect
-/// drift) is skipped with a warning instead of aborting the whole list.
 fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
     let mut records = Vec::with_capacity(values.len());
     for value in values {
@@ -640,9 +638,6 @@ impl OpencodeClient {
         self.send_unit(Method::DELETE, url, None).await
     }
 
-    /// `GET /api/agent?location[directory]=<cwd>` → `{location, data: Agent.Info[]}`.
-    /// The bracketed filter scopes the catalog to `directory`; omitted, the
-    /// server defaults to its own process location.
     pub async fn agents(&self, directory: &str) -> Result<Vec<AgentInfo>, ApiError> {
         self.directory_catalog("/agent", directory).await
     }
