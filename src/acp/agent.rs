@@ -357,6 +357,7 @@ pub struct AgentService {
     cursors_supported: AtomicBool,
     reads: Mutex<HashSet<acp::SessionId>>,
     client_mcp: Arc<client_mcp::ClientMcpRegistry>,
+    client_mcp_ops: tokio::sync::Mutex<()>,
 }
 
 struct DiscoveredChild {
@@ -863,6 +864,7 @@ impl AgentService {
             plan_supported: AtomicBool::new(false),
             reads: Mutex::new(HashSet::new()),
             client_mcp: Arc::new(client_mcp::ClientMcpRegistry::default()),
+            client_mcp_ops: tokio::sync::Mutex::new(()),
         }
     }
 

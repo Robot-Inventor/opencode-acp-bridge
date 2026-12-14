@@ -3,15 +3,24 @@
 //! and a fake stdio MCP server (this test binary re-executed with
 //! `BRIDGE_FAKE_MCP_SERVER=1`) answers behind it.
 
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol::Error as AcpError;
-use agent_client_protocol::ErrorCode;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema as acp_schema;
+use agent_client_protocol::{
+    Agent, Client, Error as AcpError, ErrorCode, JsonRpcRequest, on_receive_notification,
+};
 use base64::Engine as _;
 use futures_util::StreamExt;
+use opencode_acp_bridge::acp::agent::{
+    AgentService, AttachedSessions, EventStream, OpenCodeBackend, SessionList,
+};
+use opencode_acp_bridge::dto;
 use opencode_acp_bridge::opencode::client_mcp::{
     AcpServer, ClientMcpRegistry, ClientServer, HttpServer, McpMessageSender, StdioServer,
 };
@@ -243,6 +252,250 @@ impl McpMessageSender for NoAcpProvider {
 
 fn no_acp() -> std::sync::Arc<dyn McpMessageSender> {
     std::sync::Arc::new(NoAcpProvider)
+}
+
+/// Minimal backend for exercising ACP session lifecycle against the client MCP
+/// registry; it only creates session ids and exposes the fake opencode URL.
+struct StubBackend {
+    base_url: String,
+    next_session: AtomicU64,
+}
+
+impl StubBackend {
+    fn new(base_url: String) -> Arc<Self> {
+        Arc::new(Self {
+            base_url,
+            next_session: AtomicU64::new(1),
+        })
+    }
+}
+
+type StubFuture<'a, T> = futures_util::future::BoxFuture<'a, anyhow::Result<T>>;
+
+fn ok_future<T: Send + 'static>(value: T) -> StubFuture<'static, T> {
+    Box::pin(async move { Ok(value) })
+}
+
+impl OpenCodeBackend for StubBackend {
+    fn create_session(&self, _cwd: &str) -> StubFuture<'_, String> {
+        let id = format!(
+            "ses_stub_{}",
+            self.next_session.fetch_add(1, Ordering::Relaxed)
+        );
+        Box::pin(async move { Ok(id) })
+    }
+
+    fn prompt(
+        &self,
+        _session_id: &str,
+        _text: &str,
+        _files: &[dto::PromptFile],
+        _skills: &[String],
+        _resume: Option<bool>,
+    ) -> StubFuture<'_, Option<String>> {
+        ok_future(None)
+    }
+
+    fn interrupt(&self, _session_id: &str) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn command(
+        &self,
+        _session_id: &str,
+        _name: &str,
+        _text: &str,
+        _files: &[dto::PromptFile],
+    ) -> StubFuture<'_, Option<String>> {
+        ok_future(None)
+    }
+
+    fn compact(&self, _session_id: &str) -> StubFuture<'_, Option<String>> {
+        ok_future(None)
+    }
+
+    fn messages(&self, _session_id: &str) -> StubFuture<'_, Vec<dto::MessageRecord>> {
+        ok_future(Vec::new())
+    }
+
+    fn event_stream(&self, _session_id: &str) -> StubFuture<'_, EventStream> {
+        Box::pin(async { Ok(Box::pin(futures_util::stream::empty()) as EventStream) })
+    }
+
+    fn event_stream_global(&self, _attached: AttachedSessions) -> StubFuture<'_, EventStream> {
+        Box::pin(async { Ok(Box::pin(futures_util::stream::empty()) as EventStream) })
+    }
+
+    fn ensure_ready(&self) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn permission_reply(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _decision: dto::PermissionReply,
+    ) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn form_reply(
+        &self,
+        _session_id: &str,
+        _form_id: &str,
+        _req: &dto::FormReplyRequest,
+    ) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn form_cancel(
+        &self,
+        _session_id: &str,
+        _form_id: &str,
+        _message: Option<&str>,
+    ) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn shell_output(
+        &self,
+        _shell_id: &str,
+        _cwd: &str,
+        _cursor: Option<u64>,
+        _limit: Option<u64>,
+    ) -> StubFuture<'_, opencode_acp_bridge::opencode::api::ShellOutput> {
+        Box::pin(async { Err(anyhow::anyhow!("unused")) })
+    }
+
+    fn pending_jobs(&self, _session_id: &str) -> StubFuture<'_, Vec<dto::JobInfo>> {
+        ok_future(Vec::new())
+    }
+
+    fn active_sessions(&self) -> StubFuture<'_, HashSet<String>> {
+        ok_future(HashSet::new())
+    }
+
+    fn inbox_empty(&self, _session_id: &str) -> StubFuture<'_, bool> {
+        ok_future(true)
+    }
+
+    fn cancel_session_inbox(
+        &self,
+        _session_id: &str,
+        _local_inbox_id: Option<&str>,
+    ) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn cancel_inbox_item(&self, _session_id: &str, _inbox_id: &str) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn cancel_job(&self, _job_id: &str) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn list_models(
+        &self,
+        _directory: &str,
+    ) -> futures_util::future::BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
+        Box::pin(async { Some(Vec::new()) })
+    }
+
+    fn default_model(
+        &self,
+        _directory: &str,
+    ) -> futures_util::future::BoxFuture<'_, Option<dto::ModelInfo>> {
+        Box::pin(async { None })
+    }
+
+    fn list_commands(
+        &self,
+        _directory: &str,
+    ) -> futures_util::future::BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        Box::pin(async { None })
+    }
+
+    fn argument_commands(
+        &self,
+        _directory: &str,
+    ) -> futures_util::future::BoxFuture<'_, HashMap<String, bool>> {
+        Box::pin(async { HashMap::new() })
+    }
+
+    fn list_skills(
+        &self,
+        _directory: &str,
+    ) -> futures_util::future::BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        Box::pin(async { None })
+    }
+
+    fn list_sessions(
+        &self,
+        _directory: Option<&str>,
+        _cursor: Option<&str>,
+    ) -> StubFuture<'_, SessionList> {
+        ok_future((Vec::new(), None))
+    }
+
+    fn delete_session(&self, _session_id: &str) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn fork_session(
+        &self,
+        _session_id: &str,
+        _boundary: Option<dto::ForkBoundary>,
+    ) -> StubFuture<'_, dto::SessionInfo> {
+        Box::pin(async { Err(anyhow::anyhow!("unused")) })
+    }
+
+    fn agents(&self, _directory: &str) -> StubFuture<'_, Vec<dto::AgentInfo>> {
+        ok_future(Vec::new())
+    }
+
+    fn set_agent(&self, _session_id: &str, _agent: &str) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn put_instruction_entry(
+        &self,
+        _session_id: &str,
+        _key: &str,
+        _value: &str,
+    ) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn view_terminal(&self, _session_id: &str, _message_id: &str) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn get_session(&self, session_id: &str) -> StubFuture<'_, dto::SessionInfo> {
+        let path = format!("/session/{session_id}");
+        Box::pin(async move {
+            Err(anyhow::Error::new(
+                opencode_acp_bridge::opencode::api::ApiError::Http {
+                    status: 404,
+                    method: "GET".to_string(),
+                    path,
+                    body: String::new(),
+                },
+            ))
+        })
+    }
+
+    fn list_children(&self, _parent_id: &str) -> StubFuture<'_, Vec<dto::SessionInfo>> {
+        ok_future(Vec::new())
+    }
+
+    fn set_model(&self, _session_id: &str, _model: &dto::ModelRef) -> StubFuture<'_, ()> {
+        ok_future(())
+    }
+
+    fn connection_info(&self) -> Option<(String, String)> {
+        Some((self.base_url.clone(), PASSWORD.to_string()))
+    }
 }
 
 /// Plays the provider role for one ACP-hosted MCP server.
@@ -1261,6 +1514,205 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
     let _ = std::fs::remove_file(port_file("one"));
     let _ = std::fs::remove_file(port_file("two"));
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+async fn acp_request<R: JsonRpcRequest>(
+    cx: &ConnectionTo<Agent>,
+    req: R,
+) -> Result<R::Response, AcpError> {
+    cx.send_request(req).block_task().await
+}
+
+fn declared_stdio_server(name: &str, label: &str) -> acp_schema::McpServer {
+    let ClientServer::Stdio(stdio) = fake_stdio_server(name, label) else {
+        unreachable!("fake_stdio_server returns a stdio server");
+    };
+    acp_schema::McpServer::Stdio(
+        acp_schema::McpServerStdio::new(stdio.name, stdio.command)
+            .args(stdio.args)
+            .env(
+                stdio
+                    .env
+                    .into_iter()
+                    .map(|(name, value)| acp_schema::EnvVariable::new(name, value))
+                    .collect(),
+            ),
+    )
+}
+
+#[tokio::test]
+async fn acp_close_and_delete_release_client_mcp_when_the_directory_empties() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("acp-release");
+    let fake = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let service = Arc::new(AgentService::new(StubBackend::new(format!(
+        "http://127.0.0.1:{}",
+        fake.port
+    ))));
+    let (client_side, agent_side) = agent_client_protocol::Channel::duplex();
+    let agent_task = tokio::spawn(async move {
+        let _ = service.serve(agent_side).await;
+    });
+    let client_events = events.clone();
+    let session_directory_for_client = directory.clone();
+    let outcome: Result<(), AcpError> = Client
+        .v1()
+        .name("mcp-release-test")
+        .on_receive_notification(
+            async move |_notif: acp_schema::SessionNotification, _cx| Ok(()),
+            on_receive_notification!(),
+        )
+        .connect_with(client_side, async move |cx| {
+            acp_request(&cx, acp_schema::InitializeRequest::new(ProtocolVersion::V1)).await?;
+            let declared = vec![declared_stdio_server("fake-one", "acp-release")];
+
+            let first = acp_request(
+                &cx,
+                acp_schema::NewSessionRequest::new(session_directory_for_client.clone())
+                    .mcp_servers(declared.clone()),
+            )
+            .await?
+            .session_id;
+            wait_for(&client_events, "fake-one", "call-ok", 1).await;
+            let port = wait_for_child_port("acp-release").await;
+
+            let second = acp_request(
+                &cx,
+                acp_schema::NewSessionRequest::new(session_directory_for_client.clone())
+                    .mcp_servers(declared.clone()),
+            )
+            .await?
+            .session_id;
+            acp_request(&cx, acp_schema::CloseSessionRequest::new(first)).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                child_alive(port),
+                "closing one of two sessions in the directory must keep its MCP server"
+            );
+            assert_eq!(
+                event_count(&client_events, "fake-one", "peer-closed"),
+                0,
+                "the socket must stay open while another session uses the directory"
+            );
+
+            acp_request(&cx, acp_schema::CloseSessionRequest::new(second)).await?;
+            wait_until_child_dead("fake-one", port).await;
+            wait_for(&client_events, "fake-one", "peer-closed", 1).await;
+
+            let _ = std::fs::remove_file(port_file("acp-release"));
+            let third = acp_request(
+                &cx,
+                acp_schema::NewSessionRequest::new(session_directory_for_client.clone())
+                    .mcp_servers(declared),
+            )
+            .await?
+            .session_id;
+            wait_for(&client_events, "fake-one", "call-ok", 2).await;
+            let port = wait_for_child_port("acp-release").await;
+            acp_request(&cx, acp_schema::DeleteSessionRequest::new(third)).await?;
+            wait_until_child_dead("fake-one", port).await;
+            wait_for(&client_events, "fake-one", "peer-closed", 2).await;
+
+            let missing = acp_request(
+                &cx,
+                acp_schema::ResumeSessionRequest::new("ses_missing", session_directory_for_client)
+                    .mcp_servers(vec![declared_stdio_server("fake-missing", "acp-missing")]),
+            )
+            .await
+            .expect_err("missing session must stay a not-found error");
+            assert_eq!(missing.code, ErrorCode::RESOURCE_NOT_FOUND);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                event_count(&client_events, "fake-missing", "connect"),
+                0,
+                "a failed session setup must not attach its declared MCP servers"
+            );
+            Ok::<(), AcpError>(())
+        })
+        .await;
+    agent_task.abort();
+    outcome.expect("client run ok");
+
+    fake.pause().await;
+    let _ = std::fs::remove_file(port_file("acp-release"));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_registry_detach_directory_releases_only_that_directory() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let first_directory = session_directory("detach-a");
+    let second_directory = session_directory("detach-b");
+    let first = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        first_directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let second = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        second_directory.clone(),
+        Script::Happy,
+    )
+    .await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let first_url = format!("http://127.0.0.1:{}", first.port);
+    let second_url = format!("http://127.0.0.1:{}", second.port);
+
+    registry
+        .sync(
+            &first_directory,
+            vec![fake_stdio_server("fake-one", "detach-a")],
+            &first_url,
+            PASSWORD,
+            no_acp(),
+        )
+        .await;
+    registry
+        .sync(
+            &second_directory,
+            vec![fake_stdio_server("fake-two", "detach-b")],
+            &second_url,
+            PASSWORD,
+            no_acp(),
+        )
+        .await;
+    wait_for(&events, "fake-one", "call-ok", 1).await;
+    wait_for(&events, "fake-two", "call-ok", 1).await;
+    let first_port = wait_for_child_port("detach-a").await;
+    let second_port = wait_for_child_port("detach-b").await;
+
+    registry.detach_directory(&first_directory).await;
+    wait_until_child_dead("fake-one", first_port).await;
+    wait_for(&events, "fake-one", "peer-closed", 1).await;
+    assert!(
+        child_alive(second_port),
+        "another directory's server must stay attached"
+    );
+    assert_eq!(
+        event_count(&events, "fake-two", "peer-closed"),
+        0,
+        "another directory's socket must stay open"
+    );
+
+    registry.detach_directory(&second_directory).await;
+    wait_until_child_dead("fake-two", second_port).await;
+    wait_for(&events, "fake-two", "peer-closed", 1).await;
+
+    let _ = std::fs::remove_file(port_file("detach-a"));
+    let _ = std::fs::remove_file(port_file("detach-b"));
+    let _ = std::fs::remove_dir_all(&first_directory);
+    let _ = std::fs::remove_dir_all(&second_directory);
 }
 
 #[tokio::test]

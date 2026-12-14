@@ -107,6 +107,7 @@ impl AgentService {
     /// SSE declarations are ignored for now.
     fn sync_client_mcp(
         self: &Arc<Self>,
+        session_id: &acp::SessionId,
         servers: &[acp::McpServer],
         cwd: &str,
         cx: &ConnectionTo<Client>,
@@ -192,11 +193,38 @@ impl AgentService {
             service: Arc::downgrade(self),
         });
         let directory = cwd.to_string();
+        let session_id = session_id.clone();
+        let service = Arc::downgrade(self);
         tokio::spawn(async move {
+            let Some(service) = service.upgrade() else {
+                return;
+            };
+            let _ops = service.client_mcp_ops.lock().await;
+            if !service
+                .sessions
+                .lock()
+                .expect("sessions lock")
+                .contains_key(&session_id)
+            {
+                return;
+            }
             registry
                 .sync(&directory, declared, &base_url, &password, sender)
                 .await;
         });
+    }
+
+    async fn release_client_mcp_if_unused(&self, cwd: &str) {
+        let _ops = self.client_mcp_ops.lock().await;
+        let in_use = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .values()
+            .any(|entry| entry.cwd == cwd);
+        if !in_use {
+            self.client_mcp.detach_directory(cwd).await;
+        }
     }
 
     pub(super) async fn new_session(
@@ -231,7 +259,6 @@ impl AgentService {
             }
             return responder.respond_with_error(error);
         }
-        self.sync_client_mcp(&req.mcp_servers, &cwd, &cx);
         let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
@@ -246,9 +273,10 @@ impl AgentService {
                 model_defaults,
                 kind: SessionKind::Root,
                 cursors: self.new_cursor_timeline(),
-                ..SessionEntry::new(cwd)
+                ..SessionEntry::new(cwd.clone())
             }),
         );
+        self.sync_client_mcp(&session_id, &req.mcp_servers, &cwd, &cx);
         tracing::info!(%session_id, modes = %modes.len(), current_mode = ?current, "ACP newSession -> opencode session");
         let response = acp::NewSessionResponse::new(session_id.clone())
             .modes(current.map(|id| acp::SessionModeState::new(id, modes)))
@@ -328,7 +356,6 @@ impl AgentService {
             }
         };
         let cwd = req.cwd.to_string_lossy().into_owned();
-        self.sync_client_mcp(&req.mcp_servers, &cwd, &cx);
         let agents = self.fetch_agents(&cwd).await;
         let session_info = match self.backend.get_session(&req.session_id.0).await {
             Ok(info) => Some(info),
@@ -347,13 +374,19 @@ impl AgentService {
             return responder.respond_with_error(error);
         }
         let (mut entry, modes, options) = self
-            .restored_session(cwd, &agents, session_info.as_ref(), &records)
+            .restored_session(cwd.clone(), &agents, session_info.as_ref(), &records)
             .await;
         entry.cursors = self.new_cursor_timeline();
-        self.sessions
+        let previous_cwd = self
+            .sessions
             .lock()
             .expect("sessions lock")
-            .insert(req.session_id.clone(), Arc::new(entry));
+            .insert(req.session_id.clone(), Arc::new(entry))
+            .map(|entry| entry.cwd.clone());
+        if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != &cwd) {
+            self.release_client_mcp_if_unused(&previous_cwd).await;
+        }
+        self.sync_client_mcp(&req.session_id, &req.mcp_servers, &cwd, &cx);
         let response = acp::ResumeSessionResponse::new()
             .modes(modes)
             .config_options(options);
@@ -363,6 +396,17 @@ impl AgentService {
         Ok(())
     }
 
+    async fn unregister_session(&self, session_id: &acp::SessionId) {
+        let removed = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .remove(session_id);
+        if let Some(entry) = removed {
+            self.release_client_mcp_if_unused(&entry.cwd).await;
+        }
+    }
+
     pub(super) async fn delete_session(
         &self,
         req: acp::DeleteSessionRequest,
@@ -370,18 +414,12 @@ impl AgentService {
     ) -> Result<(), AcpError> {
         match self.backend.delete_session(&req.session_id.0).await {
             Ok(()) => {
-                self.sessions
-                    .lock()
-                    .expect("sessions lock")
-                    .remove(&req.session_id);
+                self.unregister_session(&req.session_id).await;
                 tracing::info!(session = %req.session_id, "ACP session/delete -> opencode");
                 responder.respond(acp::DeleteSessionResponse::new())
             }
             Err(e) if is_not_found(&e) => {
-                self.sessions
-                    .lock()
-                    .expect("sessions lock")
-                    .remove(&req.session_id);
+                self.unregister_session(&req.session_id).await;
                 tracing::info!(session = %req.session_id, "ACP session/delete -> already gone on opencode");
                 responder.respond_with_error(acp::Error::session_not_found(req.session_id).into())
             }
@@ -410,6 +448,7 @@ impl AgentService {
         entry.begin_cancel();
         self.cancel_session_work(&req.session_id.0, &entry).await;
         entry.end_cancel();
+        self.release_client_mcp_if_unused(&entry.cwd).await;
         tracing::info!(session = %req.session_id, "ACP session/close -> unregistered (opencode session kept)");
         responder.respond(acp::CloseSessionResponse::new())
     }
@@ -519,7 +558,6 @@ impl AgentService {
         }
         let new_id = acp::SessionId::from(info.id.clone());
         let cwd = req.cwd.to_string_lossy().to_string();
-        self.sync_client_mcp(&req.mcp_servers, &cwd, &cx);
         let agents = self.fetch_agents(&cwd).await;
         let current = info.agent.clone().or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
@@ -534,6 +572,7 @@ impl AgentService {
                 ..SessionEntry::new(cwd.clone())
             }),
         );
+        self.sync_client_mcp(&new_id, &req.mcp_servers, &cwd, &cx);
         let mut response = acp::ForkSessionResponse::new(new_id.clone())
             .modes(restored_modes(current.as_deref(), modes));
         if self.config_options_supported.load(Ordering::SeqCst) {
@@ -612,7 +651,6 @@ impl AgentService {
             .flat_map(|child| child.metas.iter().cloned())
             .collect();
         let cwd = req.cwd.to_string_lossy();
-        self.sync_client_mcp(&req.mcp_servers, cwd.as_ref(), &cx);
         let project = |records: &[dto::MessageRecord]| {
             replay::replay_updates(
                 records,
@@ -632,7 +670,12 @@ impl AgentService {
         self.stream_stored_history(&req.session_id, updates, &children, Some(cwd.as_ref()), &cx)?;
         let agents = self.fetch_agents(&cwd).await;
         let (mut entry, modes, options) = self
-            .restored_session(cwd.into_owned(), &agents, session_info.as_ref(), &records)
+            .restored_session(
+                cwd.as_ref().to_owned(),
+                &agents,
+                session_info.as_ref(),
+                &records,
+            )
             .await;
         let child_histories = children
             .iter()
@@ -650,10 +693,16 @@ impl AgentService {
                 .map(|child| (child.call_id, child.session_id)),
         ));
         entry.cursors = timeline.map(Mutex::new);
-        self.sessions
+        let previous_cwd = self
+            .sessions
             .lock()
             .expect("sessions lock")
-            .insert(req.session_id.clone(), Arc::new(entry));
+            .insert(req.session_id.clone(), Arc::new(entry))
+            .map(|entry| entry.cwd.clone());
+        if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != cwd.as_ref()) {
+            self.release_client_mcp_if_unused(&previous_cwd).await;
+        }
+        self.sync_client_mcp(&req.session_id, &req.mcp_servers, cwd.as_ref(), &cx);
         let response = acp::LoadSessionResponse::new()
             .modes(modes)
             .config_options(options);

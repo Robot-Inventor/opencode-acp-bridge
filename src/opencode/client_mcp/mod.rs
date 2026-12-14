@@ -288,6 +288,22 @@ impl ClientMcpRegistry {
         }
     }
 
+    /// Detaches every server attached for `directory`.
+    pub async fn detach_directory(&self, directory: &str) {
+        let mut attached = self.attached.lock().await;
+        let keys: Vec<(String, String)> = attached
+            .keys()
+            .filter(|key| key.0 == directory)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(entry) = attached.remove(&key) {
+                tracing::info!(name = %key.1, directory = %key.0, "no sessions remain in the directory; detaching client MCP server");
+                self.stop(entry).await;
+            }
+        }
+    }
+
     /// Routes one provider-to-agent notification to the pump that issued the
     /// request it belongs to.
     pub fn notify(&self, notification: acp_schema::MessageMcpNotification) {
