@@ -104,8 +104,13 @@ impl AgentService {
     /// with the servers the client declared, in the background so a slow or
     /// broken server never blocks the session. An empty declaration detaches
     /// what an earlier setup of this connection attached to that directory.
-    /// SSE and MCP-over-ACP declarations are ignored for now.
-    fn sync_client_mcp(&self, servers: &[acp::McpServer], cwd: &str) {
+    /// SSE declarations are ignored for now.
+    fn sync_client_mcp(
+        self: &Arc<Self>,
+        servers: &[acp::McpServer],
+        cwd: &str,
+        cx: &ConnectionTo<Client>,
+    ) {
         let mut sanitized: HashMap<String, String> = HashMap::new();
         let mut declared: Vec<ClientServer> = Vec::new();
         for server in servers {
@@ -145,12 +150,18 @@ impl AgentService {
                         }),
                     )
                 }
+                acp::McpServer::Acp(server) => {
+                    let name = client_mcp::sanitized_server_name(&server.name);
+                    (
+                        server.name.as_str(),
+                        ClientServer::Acp(AcpServer {
+                            name: name.clone(),
+                            server_id: server.server_id.0.to_string(),
+                        }),
+                    )
+                }
                 acp::McpServer::Sse(server) => {
                     tracing::info!(name = %server.name, "sse MCP servers are not supported; ignored");
-                    continue;
-                }
-                acp::McpServer::Acp(server) => {
-                    tracing::info!(name = %server.name, "MCP-over-ACP servers are not supported yet; ignored");
                     continue;
                 }
                 _ => {
@@ -176,9 +187,15 @@ impl AgentService {
             return;
         };
         let registry = Arc::clone(&self.client_mcp);
+        let sender: Arc<dyn client_mcp::McpMessageSender> = Arc::new(ConnectionSender {
+            connection: cx.clone(),
+            service: Arc::downgrade(self),
+        });
         let directory = cwd.to_string();
         tokio::spawn(async move {
-            registry.sync(&directory, declared, &base_url, &password).await;
+            registry
+                .sync(&directory, declared, &base_url, &password, sender)
+                .await;
         });
     }
 
@@ -214,7 +231,7 @@ impl AgentService {
             }
             return responder.respond_with_error(error);
         }
-        self.sync_client_mcp(&req.mcp_servers, &cwd);
+        self.sync_client_mcp(&req.mcp_servers, &cwd, &cx);
         let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
@@ -311,7 +328,7 @@ impl AgentService {
             }
         };
         let cwd = req.cwd.to_string_lossy().into_owned();
-        self.sync_client_mcp(&req.mcp_servers, &cwd);
+        self.sync_client_mcp(&req.mcp_servers, &cwd, &cx);
         let agents = self.fetch_agents(&cwd).await;
         let session_info = match self.backend.get_session(&req.session_id.0).await {
             Ok(info) => Some(info),
@@ -502,7 +519,7 @@ impl AgentService {
         }
         let new_id = acp::SessionId::from(info.id.clone());
         let cwd = req.cwd.to_string_lossy().to_string();
-        self.sync_client_mcp(&req.mcp_servers, &cwd);
+        self.sync_client_mcp(&req.mcp_servers, &cwd, &cx);
         let agents = self.fetch_agents(&cwd).await;
         let current = info.agent.clone().or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
@@ -595,7 +612,7 @@ impl AgentService {
             .flat_map(|child| child.metas.iter().cloned())
             .collect();
         let cwd = req.cwd.to_string_lossy();
-        self.sync_client_mcp(&req.mcp_servers, cwd.as_ref());
+        self.sync_client_mcp(&req.mcp_servers, cwd.as_ref(), &cx);
         let project = |records: &[dto::MessageRecord]| {
             replay::replay_updates(
                 records,
@@ -1110,5 +1127,32 @@ impl AgentService {
             "ACP _session/rewind -> opencode revert (history only)"
         );
         responder.respond(RewindResponse::rewound())
+    }
+}
+
+/// The ACP connection as the MCP-over-ACP transport, carrying the session set
+/// the client knows: the binding forbids naming any other session.
+struct ConnectionSender {
+    connection: ConnectionTo<Client>,
+    service: std::sync::Weak<AgentService>,
+}
+
+impl client_mcp::McpMessageSender for ConnectionSender {
+    fn send(
+        &self,
+        request: acp::MessageMcpRequest,
+    ) -> BoxFuture<'static, Result<acp::MessageMcpResponse, AcpError>> {
+        Box::pin(self.connection.send_request(request).block_task())
+    }
+
+    fn knows_session(&self, session: &str) -> bool {
+        let session = acp::SessionId::from(session.to_owned());
+        self.service.upgrade().is_some_and(|service| {
+            service
+                .sessions
+                .lock()
+                .expect("sessions lock")
+                .contains_key(&session)
+        })
     }
 }

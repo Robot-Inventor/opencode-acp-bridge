@@ -7,10 +7,13 @@ use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_client_protocol::Error as AcpError;
+use agent_client_protocol::ErrorCode;
+use agent_client_protocol::v1::schema as acp_schema;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use opencode_acp_bridge::opencode::client_mcp::{
-    ClientMcpRegistry, ClientServer, HttpServer, StdioServer,
+    AcpServer, ClientMcpRegistry, ClientServer, HttpServer, McpMessageSender, StdioServer,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -209,6 +212,129 @@ fn event_count(events: &Events, name: &str, event: &str) -> usize {
         .iter()
         .filter(|(n, e)| n == name && e == event)
         .count()
+}
+
+fn acp_request_ids(events: &Events) -> Vec<String> {
+    events
+        .lock()
+        .expect("events lock")
+        .iter()
+        .filter(|(name, _)| name == "acp")
+        .filter_map(|(_, event)| event.strip_prefix("request-id:").map(str::to_owned))
+        .collect()
+}
+
+/// Stands in for the ACP connection in tests that declare no acp servers.
+struct NoAcpProvider;
+
+impl McpMessageSender for NoAcpProvider {
+    fn send(
+        &self,
+        _request: acp_schema::MessageMcpRequest,
+    ) -> futures_util::future::BoxFuture<'static, Result<acp_schema::MessageMcpResponse, AcpError>>
+    {
+        Box::pin(async { unreachable!("no acp server was declared") })
+    }
+
+    fn knows_session(&self, _session: &str) -> bool {
+        true
+    }
+}
+
+fn no_acp() -> std::sync::Arc<dyn McpMessageSender> {
+    std::sync::Arc::new(NoAcpProvider)
+}
+
+/// Plays the provider role for one ACP-hosted MCP server.
+struct TestProvider {
+    events: Events,
+    registry: Arc<ClientMcpRegistry>,
+}
+
+impl McpMessageSender for TestProvider {
+    fn send(
+        &self,
+        request: acp_schema::MessageMcpRequest,
+    ) -> futures_util::future::BoxFuture<'static, Result<acp_schema::MessageMcpResponse, AcpError>>
+    {
+        let events = self.events.clone();
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move {
+            push(&events, "acp", &format!("mcp:{}", request.method));
+            push(
+                &events,
+                "acp",
+                &format!("request-id:{}", request.request_id.0),
+            );
+            if let Some(session) = &request.session_id {
+                push(&events, "acp", &format!("session:{}", session.0));
+            }
+            if let Some(session) = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("_meta"))
+                .and_then(|meta| meta.get("ai.opencode/sessionID"))
+                .and_then(serde_json::Value::as_str)
+            {
+                push(&events, "acp", &format!("opencode-meta:{session}"));
+            }
+            if request.session_id.is_none() {
+                push(&events, "acp", &format!("no-session:{}", request.method));
+            }
+            let result = match request.method.as_str() {
+                "tools/list" => json!({"tools": [
+                    {"name": "ping", "inputSchema": {"type": "object"}},
+                    {"name": "fail", "inputSchema": {"type": "object"}},
+                    {"name": "missing", "inputSchema": {"type": "object"}},
+                ]}),
+                "tools/call" => {
+                    let tool = request
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    match tool {
+                        "fail" => {
+                            return Ok(acp_schema::MessageMcpResponse::error(
+                                acp_schema::McpError::new(-32602, "unknown tool"),
+                            ));
+                        }
+                        "missing" => {
+                            return Err(AcpError::new(
+                                ErrorCode::RESOURCE_NOT_FOUND,
+                                "server registration unavailable",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    // A provider notification for the request in flight; the
+                    // bridge must route it by the logical request id.
+                    registry.notify(acp_schema::MessageMcpNotification::new(
+                        request.server_id.0.to_string(),
+                        request.request_id.clone(),
+                        "notifications/progress",
+                    ));
+                    let protocol = request
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.get("_meta"))
+                        .and_then(|meta| meta.get("io.modelcontextprotocol/protocolVersion"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    push(&events, "acp", &format!("protocol:{protocol}"));
+                    json!({"content": [{"type": "text", "text": "pong"}]})
+                }
+                _ => json!({}),
+            };
+            Ok(acp_schema::MessageMcpResponse::success(result))
+        })
+    }
+
+    fn knows_session(&self, session: &str) -> bool {
+        session == "ses_fake"
+    }
 }
 
 /// A minimal Streamable HTTP MCP server: JSON-RPC in the POST body, JSON or
@@ -483,6 +609,8 @@ enum Script {
     Happy,
     /// Calls the remote must fail, expecting a JSON-RPC error for each.
     Failures,
+    /// One successful call, one inner MCP error, then idle for notifications.
+    Acp,
 }
 
 struct FakeOpencode {
@@ -753,19 +881,127 @@ async fn run_mcp_client(
                 next_id += 1;
             }
         }
+        Script::Acp => {
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({
+                        "name": "ping",
+                        "arguments": {},
+                        "_meta": {"ai.opencode/sessionID": "ses_fake"},
+                    }),
+                ),
+            )
+            .await;
+            match wait_for_result(&mut ws, next_id, &events, &name, "tools/call").await {
+                Some(result)
+                    if result
+                        .pointer("/content/0/text")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pong") =>
+                {
+                    push(&events, &name, "call-ok");
+                }
+                _ => return,
+            }
+            next_id += 1;
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({"name": "fail", "arguments": {}}),
+                ),
+            )
+            .await;
+            let code = wait_for_reply(&mut ws, next_id, &events, &name, "fail")
+                .await
+                .and_then(|reply| {
+                    reply
+                        .pointer("/error/code")
+                        .and_then(serde_json::Value::as_i64)
+                });
+            if code != Some(-32602) {
+                return;
+            }
+            push(&events, &name, "inner-error-ok");
+            next_id += 1;
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({"name": "missing", "arguments": {}}),
+                ),
+            )
+            .await;
+            let code = wait_for_reply(&mut ws, next_id, &events, &name, "missing")
+                .await
+                .and_then(|reply| {
+                    reply
+                        .pointer("/error/code")
+                        .and_then(serde_json::Value::as_i64)
+                });
+            if code != Some(-32002) {
+                return;
+            }
+            push(&events, &name, "outer-error-ok");
+            next_id += 1;
+            send(
+                &mut ws,
+                request(
+                    next_id,
+                    "tools/call",
+                    json!({
+                        "name": "ping",
+                        "arguments": {},
+                        "_meta": {"ai.opencode/sessionID": "ses_tui"},
+                    }),
+                ),
+            )
+            .await;
+            match wait_for_result(&mut ws, next_id, &events, &name, "tui-call").await {
+                Some(result)
+                    if result
+                        .pointer("/content/0/text")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("pong") =>
+                {
+                    push(&events, &name, "tui-call-ok");
+                }
+                _ => return,
+            }
+        }
     }
 
-    tokio::select! {
-        _ = close_rx.recv() => {
-            let _ = ws.close(None).await;
-            push(&events, &name, "closed-by-opencode");
-        }
-        _ = ws.next() => {
-            push(&events, &name, "peer-closed");
-        }
-        _ = tokio::time::sleep(SESSION_LIFETIME) => {
-            let _ = ws.close(None).await;
-            push(&events, &name, "closed-by-opencode");
+    loop {
+        tokio::select! {
+            _ = close_rx.recv() => {
+                let _ = ws.close(None).await;
+                push(&events, &name, "closed-by-opencode");
+                break;
+            }
+            frame = ws.next() => match frame {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(message) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                        && let Some(method) =
+                            message.get("method").and_then(serde_json::Value::as_str)
+                    {
+                        push(&events, &name, &format!("notification:{method}"));
+                    }
+                }
+                _ => {
+                    push(&events, &name, "peer-closed");
+                    break;
+                }
+            },
+            _ = tokio::time::sleep(SESSION_LIFETIME) => {
+                let _ = ws.close(None).await;
+                push(&events, &name, "closed-by-opencode");
+                break;
+            }
         }
     }
 }
@@ -810,6 +1046,10 @@ async fn wait_for_reply(
             continue;
         };
         if message.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
+            // Notifications may arrive while a request is in flight.
+            if let Some(method) = message.get("method").and_then(serde_json::Value::as_str) {
+                push(events, name, &format!("notification:{method}"));
+            }
             continue;
         }
         return Some(message);
@@ -833,12 +1073,24 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
     let server = fake_stdio_server("fake-one", "one");
 
     registry
-        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .sync(
+            &directory,
+            vec![server.clone()],
+            &base_url,
+            PASSWORD,
+            no_acp(),
+        )
         .await;
     wait_for(&events, "fake-one", "call-ok", 1).await;
 
     registry
-        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .sync(
+            &directory,
+            vec![server.clone()],
+            &base_url,
+            PASSWORD,
+            no_acp(),
+        )
         .await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
@@ -852,7 +1104,7 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
     wait_for(&events, "fake-one", "call-ok", 2).await;
 
     registry
-        .sync(&directory, vec![server], &base_url, PASSWORD)
+        .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
         .await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
@@ -876,7 +1128,7 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
 
     let renamed = fake_stdio_server("fake-two", "two");
     registry
-        .sync(&directory, vec![renamed], &base_url, PASSWORD)
+        .sync(&directory, vec![renamed], &base_url, PASSWORD, no_acp())
         .await;
     wait_for(&events, "fake-two", "call-ok", 1).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -890,7 +1142,7 @@ async fn client_mcp_registry_relays_mcp_traffic_and_detaches_on_prune() {
 
     let last_port = wait_for_child_port("two").await;
     registry
-        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
         .await;
     wait_until_child_dead("fake-two", last_port).await;
     wait_for(&events, "fake-two", "peer-closed", 1).await;
@@ -917,7 +1169,13 @@ async fn client_mcp_pump_reconnects_across_a_server_outage() {
     let server_config = fake_stdio_server("fake-one", "outage");
 
     registry
-        .sync(&directory, vec![server_config.clone()], &base_url, PASSWORD)
+        .sync(
+            &directory,
+            vec![server_config.clone()],
+            &base_url,
+            PASSWORD,
+            no_acp(),
+        )
         .await;
     wait_for(&events, "fake-one", "call-ok", 1).await;
 
@@ -934,7 +1192,7 @@ async fn client_mcp_pump_reconnects_across_a_server_outage() {
 
     let last_port = wait_for_child_port("outage").await;
     registry
-        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
         .await;
     wait_until_child_dead("fake-one", last_port).await;
 
@@ -966,7 +1224,13 @@ async fn client_mcp_reattaches_when_the_opencode_coordinates_change() {
 
     let first_url = format!("http://127.0.0.1:{}", first.port);
     registry
-        .sync(&directory, vec![server.clone()], &first_url, PASSWORD)
+        .sync(
+            &directory,
+            vec![server.clone()],
+            &first_url,
+            PASSWORD,
+            no_acp(),
+        )
         .await;
     wait_for(&events, "fake-one", "call-ok", 1).await;
 
@@ -974,14 +1238,14 @@ async fn client_mcp_reattaches_when_the_opencode_coordinates_change() {
     // another port) must re-attach instead of keeping the stale pump.
     let second_url = format!("http://127.0.0.1:{}", second.port);
     registry
-        .sync(&directory, vec![server], &second_url, PASSWORD)
+        .sync(&directory, vec![server], &second_url, PASSWORD, no_acp())
         .await;
     wait_for(&events, "fake-one", &format!("connect-{}", second.port), 1).await;
     wait_for(&events, "fake-one", "call-ok", 2).await;
 
     let port = wait_for_child_port("moved").await;
     registry
-        .sync(&directory, Vec::new(), &second_url, PASSWORD)
+        .sync(&directory, Vec::new(), &second_url, PASSWORD, no_acp())
         .await;
     wait_until_child_dead("fake-one", port).await;
 
@@ -1011,12 +1275,24 @@ async fn client_mcp_relays_http_servers_over_streamable_http() {
     });
 
     registry
-        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .sync(
+            &directory,
+            vec![server.clone()],
+            &base_url,
+            PASSWORD,
+            no_acp(),
+        )
         .await;
     wait_for(&events, "web", "call-ok", 1).await;
 
     registry
-        .sync(&directory, vec![server.clone()], &base_url, PASSWORD)
+        .sync(
+            &directory,
+            vec![server.clone()],
+            &base_url,
+            PASSWORD,
+            no_acp(),
+        )
         .await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
@@ -1034,7 +1310,7 @@ async fn client_mcp_relays_http_servers_over_streamable_http() {
     assert_eq!(event_count(&events, "http", "initialize-resumed"), 0);
 
     registry
-        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
         .await;
     wait_for(&events, "web", "peer-closed", 1).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -1074,7 +1350,7 @@ async fn client_mcp_reports_http_failures_as_jsonrpc_errors() {
     });
 
     registry
-        .sync(&directory, vec![server], &base_url, PASSWORD)
+        .sync(&directory, vec![server], &base_url, PASSWORD, no_acp())
         .await;
     // A 500 reply, an SSE stream that ends without the answer, a redirect, an
     // empty body, a mismatched reply, and a non-JSON body must all reach
@@ -1092,11 +1368,183 @@ async fn client_mcp_reports_http_failures_as_jsonrpc_errors() {
     );
 
     registry
-        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
         .await;
     wait_for(&events, "web", "peer-closed", 1).await;
 
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_relays_acp_servers_over_the_connection() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let directory = session_directory("acp");
+    let opencode = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        directory.clone(),
+        Script::Acp,
+    )
+    .await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let base_url = format!("http://127.0.0.1:{}", opencode.port);
+    let server = ClientServer::Acp(AcpServer {
+        name: "via-acp".into(),
+        server_id: "project-tools:7a72".into(),
+    });
+    let provider: Arc<dyn McpMessageSender> = Arc::new(TestProvider {
+        events: events.clone(),
+        registry: Arc::clone(&registry),
+    });
+
+    registry
+        .sync(&directory, vec![server], &base_url, PASSWORD, provider)
+        .await;
+    wait_for(&events, "via-acp", "call-ok", 1).await;
+    wait_for(&events, "via-acp", "inner-error-ok", 1).await;
+    wait_for(&events, "via-acp", "outer-error-ok", 1).await;
+    wait_for(&events, "via-acp", "tui-call-ok", 1).await;
+    // The provider sees the opencode session and the binding metadata, keeps
+    // opencode's own metadata, and gets a fresh logical request id per call.
+    wait_for(&events, "acp", "session:ses_fake", 1).await;
+    wait_for(&events, "acp", "opencode-meta:ses_fake", 1).await;
+    wait_for(&events, "acp", "protocol:2026-07-28", 1).await;
+    wait_for(&events, "acp", "mcp:tools/list", 1).await;
+    // A session the client never saw (the TUI's) is never named.
+    wait_for(&events, "acp", "no-session:tools/call", 1).await;
+    assert_eq!(
+        event_count(&events, "acp", "session:ses_tui"),
+        0,
+        "the provider must not see a session the client never created"
+    );
+    let request_ids = acp_request_ids(&events);
+    assert!(
+        request_ids.len() >= 4,
+        "each request needs its own logical id: {request_ids:?}"
+    );
+    let mut unique = request_ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), request_ids.len(), "logical ids repeat");
+
+    // A provider notification given the in-flight request's logical id reaches
+    // opencode as a WebSocket notification; one for an unknown request is
+    // dropped.
+    wait_for(&events, "via-acp", "notification:notifications/progress", 1).await;
+    registry.notify(acp_schema::MessageMcpNotification::new(
+        "project-tools:7a72",
+        "acp-unknown",
+        "notifications/cancelled",
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        event_count(&events, "via-acp", "notification:notifications/cancelled"),
+        0,
+        "a notification for an unknown request must be dropped"
+    );
+
+    registry
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
+        .await;
+    wait_for(&events, "via-acp", "peer-closed", 1).await;
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn client_mcp_keeps_shared_acp_server_notifications_separate() {
+    let events: Events = Arc::default();
+    let (closes, _close_guard) = broadcast::channel::<()>(4);
+    let first_directory = session_directory("acp-shared-a");
+    let second_directory = session_directory("acp-shared-b");
+    let first = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        first_directory.clone(),
+        Script::Acp,
+    )
+    .await;
+    let second = serve_fake_opencode(
+        events.clone(),
+        closes.clone(),
+        second_directory.clone(),
+        Script::Acp,
+    )
+    .await;
+    let registry = Arc::new(ClientMcpRegistry::default());
+    let provider: Arc<dyn McpMessageSender> = Arc::new(TestProvider {
+        events: events.clone(),
+        registry: Arc::clone(&registry),
+    });
+    let first_url = format!("http://127.0.0.1:{}", first.port);
+    let second_url = format!("http://127.0.0.1:{}", second.port);
+
+    registry
+        .sync(
+            &first_directory,
+            vec![ClientServer::Acp(AcpServer {
+                name: "via-a".into(),
+                server_id: "shared:1".into(),
+            })],
+            &first_url,
+            PASSWORD,
+            Arc::clone(&provider),
+        )
+        .await;
+    registry
+        .sync(
+            &second_directory,
+            vec![ClientServer::Acp(AcpServer {
+                name: "via-b".into(),
+                server_id: "shared:1".into(),
+            })],
+            &second_url,
+            PASSWORD,
+            provider,
+        )
+        .await;
+    wait_for(&events, "via-a", "call-ok", 1).await;
+    wait_for(&events, "via-b", "call-ok", 1).await;
+    // One registration offered to two attachments: each notification reaches
+    // only the attachment whose request it belongs to.
+    wait_for(&events, "via-a", "notification:notifications/progress", 1).await;
+    wait_for(&events, "via-b", "notification:notifications/progress", 1).await;
+    wait_for(&events, "via-a", "tui-call-ok", 1).await;
+    wait_for(&events, "via-b", "tui-call-ok", 1).await;
+    // Both successful calls notify, and each notification reaches only its own
+    // attachment.
+    wait_for(&events, "via-a", "notification:notifications/progress", 2).await;
+    wait_for(&events, "via-b", "notification:notifications/progress", 2).await;
+    assert_eq!(
+        event_count(&events, "via-a", "notification:notifications/progress"),
+        2
+    );
+    assert_eq!(
+        event_count(&events, "via-b", "notification:notifications/progress"),
+        2
+    );
+
+    // Detaching one attachment leaves the other running.
+    registry
+        .sync(&first_directory, Vec::new(), &first_url, PASSWORD, no_acp())
+        .await;
+    wait_for(&events, "via-a", "peer-closed", 1).await;
+    assert_eq!(event_count(&events, "via-b", "peer-closed"), 0);
+
+    registry
+        .sync(
+            &second_directory,
+            Vec::new(),
+            &second_url,
+            PASSWORD,
+            no_acp(),
+        )
+        .await;
+    wait_for(&events, "via-b", "peer-closed", 1).await;
+
+    let _ = std::fs::remove_dir_all(&first_directory);
+    let _ = std::fs::remove_dir_all(&second_directory);
 }
 
 #[cfg(windows)]
@@ -1143,13 +1591,13 @@ async fn client_mcp_spawns_a_cmd_shim_from_a_path_with_spaces() {
     });
 
     registry
-        .sync(&directory, vec![config], &base_url, PASSWORD)
+        .sync(&directory, vec![config], &base_url, PASSWORD, no_acp())
         .await;
     wait_for(&events, "shim-one", "call-ok", 1).await;
     let port = wait_for_child_port("shim").await;
 
     registry
-        .sync(&directory, Vec::new(), &base_url, PASSWORD)
+        .sync(&directory, Vec::new(), &base_url, PASSWORD, no_acp())
         .await;
     wait_until_child_dead("shim-one", port).await;
 

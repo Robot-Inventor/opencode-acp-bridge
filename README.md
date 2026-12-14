@@ -190,13 +190,18 @@ All of these are off by default:
   bridge over opencode's experimental client MCP WebSocket: stdio servers are
   spawned locally and relayed, remote HTTP servers are spoken to as a
   Streamable HTTP client (JSON and SSE replies, session and protocol headers,
-  the declared headers). The socket's lifetime is the registration's lifetime,
-  so closing the window or removing the server withdraws the tools, and a
-  dropped socket is reopened while opencode restarts. opencode exposes the
-  tools to every session of that project directory for as long as the window
-  stays open — the TUI and other windows included — which is the accepted cost
-  of sharing one server. SSE and MCP-over-ACP declarations are ignored for
-  now.
+  the declared headers), and servers the client hosts over the ACP connection
+  itself (MCP-over-ACP) are reached with `mcp/message` — the legacy MCP
+  handshake opencode's client sends is answered locally because the binding
+  has none, requests carry the binding's per-request metadata and the
+  session's identity when the session is active on the connection, and
+  provider notifications travel back. The socket's lifetime is the
+  registration's lifetime, so closing the window or removing the server
+  withdraws the tools, and a dropped socket is reopened while opencode
+  restarts. opencode exposes the tools to every session of that project
+  directory for as long as the window stays open — the TUI and other windows
+  included — which is the accepted cost of sharing one server. SSE
+  declarations are ignored for now.
 - **Live sync of other frontends** — a persistent background listener streams
   turns started elsewhere (the TUI, or any client of the same server) into
   the connected editor: user messages, text/reasoning, tool calls, usage, and

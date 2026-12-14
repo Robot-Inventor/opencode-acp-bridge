@@ -17,7 +17,7 @@ use agent_client_protocol::{
 use futures_util::StreamExt;
 
 use crate::dto;
-use crate::opencode::client_mcp::{self, ClientServer, HttpServer, StdioServer};
+use crate::opencode::client_mcp::{self, AcpServer, ClientServer, HttpServer, StdioServer};
 
 use super::{cursors, replay, toks, updates};
 use configuration::{SessionModelDefaults, build_config_options, default_mode_id};
@@ -1084,6 +1084,16 @@ impl AgentService {
             },
             on_receive_notification!(),
         )
+        .on_receive_notification(
+            {
+                let svc = Arc::clone(&self);
+                async move |notif: acp::MessageMcpNotification, _cx| {
+                    svc.client_mcp.notify(notif);
+                    Ok(())
+                }
+            },
+            on_receive_notification!(),
+        )
         .connect_with(transport, {
             let svc = Arc::clone(&self);
             async move |cx: ConnectionTo<Client>| {
@@ -1103,7 +1113,7 @@ impl AgentService {
         responder: Responder<acp::InitializeResponse>,
     ) -> Result<(), AcpError> {
         let caps = acp::AgentCapabilities::new()
-            .mcp_capabilities(acp::McpCapabilities::new().http(true))
+            .mcp_capabilities(acp::McpCapabilities::new().http(true).acp(true))
             .prompt_capabilities(
                 acp::PromptCapabilities::new()
                     .embedded_context(true)
@@ -6713,9 +6723,10 @@ mod tests {
             let init = initialize(&cx).await?;
             let caps = init.agent_capabilities;
             assert!(caps.load_session);
+            assert!(caps.mcp_capabilities.http, "http MCP servers are accepted");
             assert!(
-                caps.mcp_capabilities.http,
-                "http MCP servers are accepted"
+                caps.mcp_capabilities.acp,
+                "MCP-over-ACP servers are accepted"
             );
             assert!(
                 !caps.mcp_capabilities.sse,

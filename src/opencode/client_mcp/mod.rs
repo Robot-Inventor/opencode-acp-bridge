@@ -9,19 +9,24 @@
 //! survive an opencode restart or location reload inside one window.
 //!
 //! stdio servers are spawned and relayed byte-for-byte (`stdio`); remote HTTP
-//! servers are spoken to as a Streamable HTTP client (`http`). SSE and
-//! MCP-over-ACP (`McpServer::Sse`/`Acp`) declarations are not covered yet and
-//! are ignored.
+//! servers are spoken to as a Streamable HTTP client (`http`); servers the ACP
+//! client hosts over the connection itself are spoken to with `mcp/message`
+//! (`acp`). SSE (`McpServer::Sse`) declarations are not covered yet and are
+//! ignored.
 
+mod acp;
 mod http;
 mod stdio;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use agent_client_protocol::Error as AcpError;
+use agent_client_protocol::v1::schema as acp_schema;
 use base64::Engine as _;
+use futures_util::future::BoxFuture;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -68,11 +73,20 @@ pub struct HttpServer {
     pub headers: Vec<(String, String)>,
 }
 
+/// An MCP server the ACP client hosts over the connection itself
+/// (MCP-over-ACP); `server_id` is the client's opaque registration handle.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcpServer {
+    pub name: String,
+    pub server_id: String,
+}
+
 /// One declared MCP server, whichever transport hosts it.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ClientServer {
     Stdio(StdioServer),
     Http(HttpServer),
+    Acp(AcpServer),
 }
 
 impl ClientServer {
@@ -80,8 +94,22 @@ impl ClientServer {
         match self {
             Self::Stdio(server) => &server.name,
             Self::Http(server) => &server.name,
+            Self::Acp(server) => &server.name,
         }
     }
+}
+
+/// Sends one MCP-over-ACP request to the client's provider and returns the
+/// inner outcome; the error is an outer ACP binding failure.
+pub trait McpMessageSender: Send + Sync {
+    fn send(
+        &self,
+        request: acp_schema::MessageMcpRequest,
+    ) -> BoxFuture<'static, Result<acp_schema::MessageMcpResponse, AcpError>>;
+
+    /// Whether the ACP client knows this session as active on the connection.
+    /// The binding forbids naming any other session.
+    fn knows_session(&self, session: &str) -> bool;
 }
 
 /// opencode accepts `^[a-zA-Z0-9_-]+$` as a client MCP server name.
@@ -116,11 +144,74 @@ struct Target {
     password: String,
 }
 
+/// Maps an active MCP-over-ACP request back to the pump that issued it. The
+/// client's notifications name the logical request, so several attachments can
+/// share one `serverId` without mixing their notifications up.
+#[derive(Default)]
+pub(super) struct NotificationRoutes {
+    routes: StdMutex<
+        HashMap<
+            (String, String),
+            tokio::sync::mpsc::UnboundedSender<acp_schema::MessageMcpNotification>,
+        >,
+    >,
+}
+
+impl NotificationRoutes {
+    pub(super) fn register(
+        &self,
+        server_id: &str,
+        request_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<acp_schema::MessageMcpNotification>,
+    ) {
+        self.routes
+            .lock()
+            .expect("notification routes lock")
+            .insert(
+                (server_id.to_owned(), request_id.to_owned()),
+                sender.clone(),
+            );
+    }
+
+    pub(super) fn unregister(&self, server_id: &str, request_id: &str) {
+        self.routes
+            .lock()
+            .expect("notification routes lock")
+            .remove(&(server_id.to_owned(), request_id.to_owned()));
+    }
+
+    fn deliver(&self, notification: &acp_schema::MessageMcpNotification) {
+        let key = (
+            notification.server_id.0.to_string(),
+            notification.request_id.0.to_string(),
+        );
+        let sender = self
+            .routes
+            .lock()
+            .expect("notification routes lock")
+            .get(&key)
+            .cloned();
+        if let Some(sender) = sender {
+            let _ = sender.send(notification.clone());
+        }
+    }
+}
+
+/// The ACP-connection pieces one ACP-hosted server's pump needs.
+#[derive(Clone)]
+pub(super) struct AcpTransport {
+    pub(super) sender: Arc<dyn McpMessageSender>,
+    pub(super) routes: Arc<NotificationRoutes>,
+    pub(super) notifications:
+        tokio::sync::mpsc::UnboundedSender<acp_schema::MessageMcpNotification>,
+}
+
 /// The client MCP servers attached for this ACP connection, keyed by
 /// (location directory, server name).
 #[derive(Default)]
 pub struct ClientMcpRegistry {
     attached: Mutex<HashMap<(String, String), Attached>>,
+    routes: Arc<NotificationRoutes>,
 }
 
 struct Attached {
@@ -138,6 +229,7 @@ impl ClientMcpRegistry {
         servers: Vec<ClientServer>,
         base_url: &str,
         password: &str,
+        sender: Arc<dyn McpMessageSender>,
     ) {
         let mut attached = self.attached.lock().await;
         let declared: HashSet<&str> = servers.iter().map(ClientServer::name).collect();
@@ -149,7 +241,7 @@ impl ClientMcpRegistry {
         for key in stale {
             tracing::info!(name = %key.1, directory = %key.0, "client MCP server no longer declared; detaching");
             if let Some(entry) = attached.remove(&key) {
-                stop(entry).await;
+                self.stop(entry).await;
                 tracing::debug!(name = %key.1, directory = %key.0, "client MCP server detached");
             }
         }
@@ -170,9 +262,9 @@ impl ClientMcpRegistry {
                     attached.insert(key, entry);
                     continue;
                 }
-                stop(entry).await;
+                self.stop(entry).await;
             }
-            match spawn_pump(&target, &server).await {
+            match self.spawn_pump(&target, &server, Arc::clone(&sender)).await {
                 Ok(task) => {
                     tracing::info!(server = %server.name(), %directory, "client MCP server attached");
                     attached.insert(
@@ -195,32 +287,59 @@ impl ClientMcpRegistry {
             }
         }
     }
-}
 
-/// Aborts a pump and waits for it to drop its socket and child. This orders
-/// the local teardown before the replacement connects, but the server sees the
-/// old socket's close asynchronously (abort sends no Close handshake), so a
-/// narrow window remains where its close handling races the new registration.
-async fn stop(entry: Attached) {
-    entry.task.abort();
-    let _ = entry.task.await;
-}
+    /// Routes one provider-to-agent notification to the pump that issued the
+    /// request it belongs to.
+    pub fn notify(&self, notification: acp_schema::MessageMcpNotification) {
+        self.routes.deliver(&notification);
+    }
 
-/// Connects the first client MCP socket and starts hosting `server` behind it;
-/// the returned task owns everything, and aborting it is the whole detach.
-async fn spawn_pump(target: &Target, server: &ClientServer) -> anyhow::Result<JoinHandle<()>> {
-    let socket = connect_socket(target).await?;
-    Ok(match server {
-        ClientServer::Stdio(server) => {
-            let child = McpChild::spawn(server, &target.directory).map_err(|error| {
-                anyhow::anyhow!("spawning {}: {error}", server.command.display())
-            })?;
-            tokio::spawn(pump_stdio(target.clone(), server.clone(), socket, child))
-        }
-        ClientServer::Http(server) => {
-            tokio::spawn(pump_http(target.clone(), server.clone(), socket))
-        }
-    })
+    /// Aborts a pump and waits for it to drop its socket and child. This orders
+    /// the local teardown before the replacement connects, but the server sees
+    /// the old socket's close asynchronously (abort sends no Close handshake),
+    /// so a narrow window remains where its close handling races the new
+    /// registration.
+    async fn stop(&self, entry: Attached) {
+        entry.task.abort();
+        let _ = entry.task.await;
+    }
+
+    /// Connects the first client MCP socket and starts hosting `server` behind
+    /// it; the returned task owns everything, and aborting it detaches.
+    async fn spawn_pump(
+        &self,
+        target: &Target,
+        server: &ClientServer,
+        sender: Arc<dyn McpMessageSender>,
+    ) -> anyhow::Result<JoinHandle<()>> {
+        let socket = connect_socket(target).await?;
+        Ok(match server {
+            ClientServer::Stdio(server) => {
+                let child = McpChild::spawn(server, &target.directory).map_err(|error| {
+                    anyhow::anyhow!("spawning {}: {error}", server.command.display())
+                })?;
+                tokio::spawn(pump_stdio(target.clone(), server.clone(), socket, child))
+            }
+            ClientServer::Http(server) => {
+                tokio::spawn(pump_http(target.clone(), server.clone(), socket))
+            }
+            ClientServer::Acp(server) => {
+                let (notifications, receiver) = tokio::sync::mpsc::unbounded_channel();
+                let transport = AcpTransport {
+                    sender,
+                    routes: Arc::clone(&self.routes),
+                    notifications,
+                };
+                tokio::spawn(pump_acp(
+                    target.clone(),
+                    server.clone(),
+                    socket,
+                    transport,
+                    receiver,
+                ))
+            }
+        })
+    }
 }
 
 async fn connect_socket(target: &Target) -> anyhow::Result<Socket> {
@@ -339,6 +458,34 @@ async fn reopen(target: &Target, reconnects_left: &mut u32) -> Option<Socket> {
     None
 }
 
+/// Keeps one ACP-hosted server and one socket paired; the client's registrations
+/// live on the ACP connection, so a reconnect only reopens the socket.
+async fn pump_acp(
+    target: Target,
+    server: AcpServer,
+    mut socket: Socket,
+    transport: AcpTransport,
+    mut notifications: tokio::sync::mpsc::UnboundedReceiver<acp_schema::MessageMcpNotification>,
+) {
+    let mut reconnects_left = RECONNECT_ATTEMPTS;
+    loop {
+        let opened = tokio::time::Instant::now();
+        let relay = Arc::new(acp::AcpRelay::new(
+            server.server_id.clone(),
+            server.name.clone(),
+            transport.clone(),
+        ));
+        let _ = acp::relay(&target.name, relay, &mut socket, &mut notifications).await;
+        if opened.elapsed() >= HEALTHY_SOCKET {
+            reconnects_left = RECONNECT_ATTEMPTS;
+        }
+        let Some(reconnected) = reopen(&target, &mut reconnects_left).await else {
+            break;
+        };
+        socket = reconnected;
+    }
+}
+
 pub(crate) enum PipeEnd {
     /// The child exited; a fresh one only helps through a full re-attach.
     Child,
@@ -394,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn client_server_names_cover_both_transports() {
+    fn client_server_names_cover_every_transport() {
         let stdio = ClientServer::Stdio(StdioServer {
             name: "std".into(),
             command: PathBuf::from("x"),
@@ -406,7 +553,12 @@ mod tests {
             url: "http://127.0.0.1:1/mcp".into(),
             headers: Vec::new(),
         });
+        let acp = ClientServer::Acp(AcpServer {
+            name: "local".into(),
+            server_id: "srv:1".into(),
+        });
         assert_eq!(stdio.name(), "std");
         assert_eq!(http.name(), "web");
+        assert_eq!(acp.name(), "local");
     }
 }
