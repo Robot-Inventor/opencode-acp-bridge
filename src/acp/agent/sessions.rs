@@ -2,17 +2,19 @@ use super::configuration::{restored_selection, to_session_modes};
 use super::*;
 
 fn is_not_found(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<crate::opencode::api::ApiError>(),
-        Some(crate::opencode::api::ApiError::Http { status: 404, .. })
-    )
+    crate::opencode::api::http_status(error) == Some(404)
 }
 
 fn is_busy(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<crate::opencode::api::ApiError>(),
-        Some(crate::opencode::api::ApiError::Http { status: 409, .. })
-    )
+    crate::opencode::api::http_status(error) == Some(409)
+}
+
+fn session_not_found(session_id: &acp::SessionId) -> AcpError {
+    acp::Error::session_not_found(session_id.clone()).into()
+}
+
+fn invalid_cursor() -> AcpError {
+    AcpError::invalid_params().data(serde_json::json!({"message": "invalid session cursor"}))
 }
 
 fn cut_staged_revert(records: &mut Vec<dto::MessageRecord>, revert: Option<&dto::SessionRevert>) {
@@ -82,12 +84,7 @@ impl AgentService {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<crate::opencode::api::ApiError>(),
-                    Some(crate::opencode::api::ApiError::Http { status: 413, .. })
-                ) =>
-            {
+            Err(error) if crate::opencode::api::http_status(&error) == Some(413) => {
                 Err(invalid("systemPrompt content exceeds the 256 KiB limit"))
             }
             Err(error) => {
@@ -291,9 +288,8 @@ impl AgentService {
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&session_id, text).await
         {
-            if let Err(delete_error) = self.backend.delete_session(&session_id).await {
-                tracing::warn!(error = %delete_error, %session_id, "could not remove session after systemPrompt failure");
-            }
+            self.discard_session(&session_id, "session after systemPrompt failure")
+                .await;
             return responder.respond_with_error(error);
         }
         let agents = self.fetch_agents(&cwd).await;
@@ -303,17 +299,20 @@ impl AgentService {
             .initial_config_options(&cwd, &agents, current.as_deref(), None)
             .await;
         let session_id = acp::SessionId::from(session_id);
-        self.sessions.lock().expect("sessions lock").insert(
-            session_id.clone(),
-            Arc::new(SessionEntry {
+        self.install_session(
+            &session_id,
+            SessionEntry {
                 mode: Mutex::new(current.clone()),
                 model_defaults,
                 kind: SessionKind::Root,
                 cursors: self.new_cursor_timeline(),
                 ..SessionEntry::new(cwd.clone())
-            }),
-        );
-        self.sync_client_mcp(&session_id, &req.mcp_servers, &cwd, &cx);
+            },
+            &cwd,
+            &req.mcp_servers,
+            &cx,
+        )
+        .await;
         tracing::info!(%session_id, modes = %modes.len(), current_mode = ?current, "ACP newSession -> opencode session");
         let response = acp::NewSessionResponse::new(session_id.clone())
             .modes(current.map(|id| acp::SessionModeState::new(id, modes)))
@@ -365,7 +364,7 @@ impl AgentService {
         {
             Ok(()) => responder.respond(acp::SetSessionTitleResponse::new(req.title)),
             Err(e) if is_not_found(&e) => {
-                responder.respond_with_error(acp::Error::session_not_found(req.session_id).into())
+                responder.respond_with_error(session_not_found(&req.session_id))
             }
             Err(e) => {
                 tracing::error!(error = %e, session = %req.session_id, "backend set_session_title failed");
@@ -397,8 +396,7 @@ impl AgentService {
         let session_info = match self.backend.get_session(&req.session_id.0).await {
             Ok(info) => Some(info),
             Err(e) if is_not_found(&e) => {
-                return responder
-                    .respond_with_error(acp::Error::session_not_found(req.session_id).into());
+                return responder.respond_with_error(session_not_found(&req.session_id));
             }
             Err(e) => {
                 tracing::warn!(error = %e, session = %req.session_id, "resume: get_session failed (agent/model fall back to messages/catalog)");
@@ -414,16 +412,8 @@ impl AgentService {
             .restored_session(cwd.clone(), &agents, session_info.as_ref(), &records)
             .await;
         entry.cursors = self.new_cursor_timeline();
-        let previous_cwd = self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .insert(req.session_id.clone(), Arc::new(entry))
-            .map(|entry| entry.cwd.clone());
-        if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != &cwd) {
-            self.reconcile_client_mcp_directory(&previous_cwd).await;
-        }
-        self.sync_client_mcp(&req.session_id, &req.mcp_servers, &cwd, &cx);
+        self.install_session(&req.session_id, entry, &cwd, &req.mcp_servers, &cx)
+            .await;
         let response = acp::ResumeSessionResponse::new()
             .modes(modes)
             .config_options(options);
@@ -431,6 +421,96 @@ impl AgentService {
         responder.respond(response)?;
         self.spawn_commands_push(&req.session_id, &cx, true);
         Ok(())
+    }
+
+    async fn cursor_history(
+        &self,
+        session_id: &acp::SessionId,
+        log_message: &str,
+        invalid_message: &str,
+    ) -> Result<Vec<dto::MessageRecord>, AcpError> {
+        match self.backend.cursor_messages(&session_id.0, true).await {
+            Ok(records) => Ok(records),
+            Err(error) if is_not_found(&error) => Err(session_not_found(session_id)),
+            Err(error) => {
+                tracing::warn!(%error, session = %session_id, "{log_message}");
+                Err(invalid(invalid_message))
+            }
+        }
+    }
+
+    fn replay_updates(
+        &self,
+        records: &[dto::MessageRecord],
+        compaction_supported: bool,
+        children: &[replay::ReplayChildMeta],
+        cwd: Option<&str>,
+    ) -> Vec<acp::SessionUpdate> {
+        replay::replay_updates(
+            records,
+            self.no_aft,
+            compaction_supported,
+            self.plan_supported.load(Ordering::SeqCst),
+            children,
+            self.show_synthetic,
+            cwd,
+        )
+    }
+
+    async fn prepare_replay(
+        self: &Arc<Self>,
+        session_id: &acp::SessionId,
+        mut records: Vec<dto::MessageRecord>,
+        info: Option<&dto::SessionInfo>,
+    ) -> (
+        Vec<dto::MessageRecord>,
+        Vec<DiscoveredChild>,
+        Vec<replay::ReplayChildMeta>,
+    ) {
+        cut_staged_revert(&mut records, info.and_then(|info| info.revert.as_ref()));
+        let children = self.discover_children(&session_id.0, &records).await;
+        let metas = children
+            .iter()
+            .flat_map(|child| child.metas.iter().cloned())
+            .collect();
+        (records, children, metas)
+    }
+
+    async fn discard_session(&self, session_id: &str, reason: &str) {
+        if let Err(error) = self.backend.delete_session(session_id).await {
+            tracing::warn!(error = %error, session = %session_id, "could not remove {reason}");
+        }
+    }
+
+    async fn fetch_messages(
+        &self,
+        session_id: &acp::SessionId,
+        op: &str,
+    ) -> Result<Vec<dto::MessageRecord>, String> {
+        self.backend.messages(&session_id.0).await.map_err(|error| {
+            tracing::error!(error = %error, session = %session_id, "{op}: messages fetch failed");
+            format!("failed to load session messages: {error}")
+        })
+    }
+
+    async fn install_session(
+        self: &Arc<Self>,
+        session_id: &acp::SessionId,
+        entry: SessionEntry,
+        cwd: &str,
+        mcp_servers: &[acp::McpServer],
+        cx: &ConnectionTo<Client>,
+    ) {
+        let previous_cwd = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .insert(session_id.clone(), Arc::new(entry))
+            .map(|entry| entry.cwd.clone());
+        if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != cwd) {
+            self.reconcile_client_mcp_directory(&previous_cwd).await;
+        }
+        self.sync_client_mcp(session_id, mcp_servers, cwd, cx);
     }
 
     async fn unregister_session(&self, session_id: &acp::SessionId) {
@@ -458,7 +538,7 @@ impl AgentService {
             Err(e) if is_not_found(&e) => {
                 self.unregister_session(&req.session_id).await;
                 tracing::info!(session = %req.session_id, "ACP session/delete -> already gone on opencode");
-                responder.respond_with_error(acp::Error::session_not_found(req.session_id).into())
+                responder.respond_with_error(session_not_found(&req.session_id))
             }
             Err(e) => {
                 tracing::error!(error = %e, session = %req.session_id, "backend delete_session failed");
@@ -505,32 +585,25 @@ impl AgentService {
         };
         let boundary = if let Some(cursor) = &req.cursor_id {
             let Some(target) = cursors::cursor_target(cursor) else {
-                return responder.respond_with_error(
-                    AcpError::invalid_params()
-                        .data(serde_json::json!({"message": "invalid session cursor"})),
-                );
+                return responder.respond_with_error(invalid_cursor());
             };
-            let records = match self.backend.cursor_messages(&req.session_id.0, true).await {
+            let records = match self
+                .cursor_history(
+                    &req.session_id,
+                    "could not read cursor history",
+                    "could not resolve session cursor",
+                )
+                .await
+            {
                 Ok(records) => records,
-                Err(error) if is_not_found(&error) => {
-                    return responder.respond_with_error(
-                        acp::Error::session_not_found(req.session_id.clone()).into(),
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(%error, session = %req.session_id, "could not read cursor history");
-                    return responder
-                        .respond_with_error(invalid("could not resolve session cursor"));
-                }
+                Err(error) => return responder.respond_with_error(error),
             };
             let known_root = match self.session_entry(&req.session_id) {
                 Some(entry) => entry.kind == SessionKind::Root,
                 None => match self.backend.get_session(&req.session_id.0).await {
                     Ok(info) => info.parentID.is_none(),
                     Err(error) if is_not_found(&error) => {
-                        return responder.respond_with_error(
-                            acp::Error::session_not_found(req.session_id.clone()).into(),
-                        );
+                        return responder.respond_with_error(session_not_found(&req.session_id));
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -547,20 +620,9 @@ impl AgentService {
             let compaction_supported =
                 self.compaction_supported.load(Ordering::SeqCst) && known_root;
             let Some(boundary) = cursors::fork_boundary(target, &records, |records| {
-                replay::replay_updates(
-                    records,
-                    self.no_aft,
-                    compaction_supported,
-                    self.plan_supported.load(Ordering::SeqCst),
-                    &[],
-                    self.show_synthetic,
-                    None,
-                )
+                self.replay_updates(records, compaction_supported, &[], None)
             }) else {
-                return responder.respond_with_error(
-                    AcpError::invalid_params()
-                        .data(serde_json::json!({"message": "invalid session cursor"})),
-                );
+                return responder.respond_with_error(invalid_cursor());
             };
             Some(boundary)
         } else {
@@ -571,9 +633,7 @@ impl AgentService {
             None => match self.backend.get_session(&req.session_id.0).await {
                 Ok(info) => info.agent,
                 Err(error) if is_not_found(&error) => {
-                    return responder.respond_with_error(
-                        acp::Error::session_not_found(req.session_id.clone()).into(),
-                    );
+                    return responder.respond_with_error(session_not_found(&req.session_id));
                 }
                 Err(error) => {
                     tracing::warn!(%error, session = %req.session_id, "could not read the fork source agent");
@@ -592,9 +652,7 @@ impl AgentService {
                 );
             }
             Err(error) if is_not_found(&error) => {
-                return responder.respond_with_error(
-                    acp::Error::session_not_found(req.session_id.clone()).into(),
-                );
+                return responder.respond_with_error(session_not_found(&req.session_id));
             }
             Err(e) => {
                 tracing::error!(error = %e, session = %req.session_id, "backend fork_session failed");
@@ -609,9 +667,8 @@ impl AgentService {
         if let (Some(source), Some(forked)) = (source_mode.as_deref(), info.agent.as_deref())
             && source != forked
         {
-            if let Err(delete_error) = self.backend.delete_session(&info.id).await {
-                tracing::warn!(error = %delete_error, session = %info.id, "could not remove fork after agent mismatch");
-            }
+            self.discard_session(&info.id, "fork after agent mismatch")
+                .await;
             return responder.respond_with_error(invalid(format!(
                 "fork changed the source session's agent from {source:?} to {forked:?}"
             )));
@@ -621,9 +678,8 @@ impl AgentService {
             && let Some(agent) = current.as_deref()
             && let Err(error) = self.backend.set_agent(&info.id, agent).await
         {
-            if let Err(delete_error) = self.backend.delete_session(&info.id).await {
-                tracing::warn!(error = %delete_error, session = %info.id, "could not remove fork after agent restore failure");
-            }
+            self.discard_session(&info.id, "fork after agent restore failure")
+                .await;
             tracing::error!(error = %error, session = %info.id, agent, "could not restore the fork agent");
             return responder.respond_with_internal_error(format!(
                 "opencode fork agent restore failed: {error}"
@@ -632,9 +688,8 @@ impl AgentService {
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&info.id, text).await
         {
-            if let Err(delete_error) = self.backend.delete_session(&info.id).await {
-                tracing::warn!(error = %delete_error, session = %info.id, "could not remove fork after systemPrompt failure");
-            }
+            self.discard_session(&info.id, "fork after systemPrompt failure")
+                .await;
             return responder.respond_with_error(error);
         }
         let cwd = req.cwd.to_string_lossy().to_string();
@@ -642,17 +697,20 @@ impl AgentService {
         let current = current.or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
         let modes = to_session_modes(&agents);
-        self.sessions.lock().expect("sessions lock").insert(
-            new_id.clone(),
-            Arc::new(SessionEntry {
+        self.install_session(
+            &new_id,
+            SessionEntry {
                 mode: Mutex::new(current.clone()),
                 model: Mutex::new(current_model.clone()),
                 kind: SessionKind::from_info(Some(&info)),
                 cursors: self.new_cursor_timeline(),
                 ..SessionEntry::new(cwd.clone())
-            }),
-        );
-        self.sync_client_mcp(&new_id, &req.mcp_servers, &cwd, &cx);
+            },
+            &cwd,
+            &req.mcp_servers,
+            &cx,
+        )
+        .await;
         let mut response = acp::ForkSessionResponse::new(new_id.clone())
             .modes(restored_modes(current.as_deref(), modes));
         if self.config_options_supported.load(Ordering::SeqCst) {
@@ -701,46 +759,28 @@ impl AgentService {
             None
         };
         let mut timeline = cursor_records.is_some().then(cursors::Timeline::default);
-        let mut records = match cursor_records {
+        let records = match cursor_records {
             Some(records) => records,
-            None => match self.backend.messages(&req.session_id.0).await {
+            None => match self.fetch_messages(&req.session_id, "load").await {
                 Ok(records) => records,
-                Err(e) => {
-                    tracing::error!(error = %e, session = %req.session_id, "load: messages fetch failed");
-                    return responder.respond_with_internal_error(format!(
-                        "failed to load session messages: {e}"
-                    ));
-                }
+                Err(message) => return responder.respond_with_internal_error(message),
             },
         };
         let session_info = self.backend.get_session(&req.session_id.0).await
             .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed"))
             .ok();
-        cut_staged_revert(
-            &mut records,
-            session_info.as_ref().and_then(|info| info.revert.as_ref()),
-        );
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&req.session_id.0, text).await
         {
             return responder.respond_with_error(error);
         }
-        let children = self.discover_children(&req.session_id.0, &records).await;
-        let child_metas: Vec<replay::ReplayChildMeta> = children
-            .iter()
-            .flat_map(|child| child.metas.iter().cloned())
-            .collect();
+        let (records, children, child_metas) = self
+            .prepare_replay(&req.session_id, records, session_info.as_ref())
+            .await;
         let cwd = req.cwd.to_string_lossy();
+        let compaction = self.session_compaction_supported(session_info.as_ref());
         let project = |records: &[dto::MessageRecord]| {
-            replay::replay_updates(
-                records,
-                self.no_aft,
-                self.session_compaction_supported(session_info.as_ref()),
-                self.plan_supported.load(Ordering::SeqCst),
-                &child_metas,
-                self.show_synthetic,
-                Some(cwd.as_ref()),
-            )
+            self.replay_updates(records, compaction, &child_metas, Some(cwd.as_ref()))
         };
         let updates = if let Some(timeline) = &mut timeline {
             timeline.replay(&records, project)
@@ -773,16 +813,8 @@ impl AgentService {
                 .map(|child| (child.call_id, child.session_id)),
         ));
         entry.cursors = timeline.map(Mutex::new);
-        let previous_cwd = self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .insert(req.session_id.clone(), Arc::new(entry))
-            .map(|entry| entry.cwd.clone());
-        if let Some(previous_cwd) = previous_cwd.filter(|previous| previous != cwd.as_ref()) {
-            self.reconcile_client_mcp_directory(&previous_cwd).await;
-        }
-        self.sync_client_mcp(&req.session_id, &req.mcp_servers, cwd.as_ref(), &cx);
+        self.install_session(&req.session_id, entry, cwd.as_ref(), &req.mcp_servers, &cx)
+            .await;
         let response = acp::LoadSessionResponse::new()
             .modes(modes)
             .config_options(options);
@@ -876,15 +908,7 @@ impl AgentService {
         if self.subagent_supported.load(Ordering::SeqCst) {
             for child in children {
                 let child_session = acp::SessionId::from(child.session_id.clone());
-                for update in replay::replay_updates(
-                    &child.records,
-                    self.no_aft,
-                    false,
-                    self.plan_supported.load(Ordering::SeqCst),
-                    &[],
-                    self.show_synthetic,
-                    cwd,
-                ) {
+                for update in self.replay_updates(&child.records, false, &[], cwd) {
                     notify(cx, &child_session, update)?;
                 }
             }
@@ -941,7 +965,7 @@ impl AgentService {
             let info = match self.backend.get_session(&req.session_id.0).await {
                 Ok(info) => Some(info),
                 Err(error) if is_not_found(&error) => {
-                    return Err(acp::Error::session_not_found(req.session_id.clone()).into());
+                    return Err(session_not_found(&req.session_id));
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -963,37 +987,19 @@ impl AgentService {
                     .map(|location| location.directory.clone())
                     .filter(|directory| !directory.is_empty())
             });
-            let records = match self.backend.messages(&req.session_id.0).await {
-                Ok(records) => records,
-                Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        session = %req.session_id,
-                        "read: messages fetch failed"
-                    );
-                    return Err(AcpError::new(
-                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
-                        format!("failed to load session messages: {error}"),
-                    ));
-                }
-            };
-            let mut records = records;
-            cut_staged_revert(
-                &mut records,
-                info.as_ref().and_then(|info| info.revert.as_ref()),
-            );
-            let children = self.discover_children(&req.session_id.0, &records).await;
-            let child_metas: Vec<replay::ReplayChildMeta> = children
-                .iter()
-                .flat_map(|child| child.metas.iter().cloned())
-                .collect();
-            let updates = replay::replay_updates(
+            let records =
+                self.fetch_messages(&req.session_id, "read")
+                    .await
+                    .map_err(|message| {
+                        AcpError::new(agent_client_protocol::ErrorCode::INTERNAL_ERROR, message)
+                    })?;
+            let (records, children, child_metas) = self
+                .prepare_replay(&req.session_id, records, info.as_ref())
+                .await;
+            let updates = self.replay_updates(
                 &records,
-                self.no_aft,
                 self.session_compaction_supported(info.as_ref()),
-                self.plan_supported.load(Ordering::SeqCst),
                 &child_metas,
-                self.show_synthetic,
                 cwd.as_deref(),
             );
             self.stream_stored_history(&req.session_id, updates, &children, cwd.as_deref(), &cx)?;
@@ -1167,8 +1173,7 @@ impl AgentService {
         responder: Responder<RewindResponse>,
     ) -> Result<(), AcpError> {
         let Some(entry) = self.session_entry(&req.session_id) else {
-            return responder
-                .respond_with_error(acp::Error::session_not_found(req.session_id.clone()).into());
+            return responder.respond_with_error(session_not_found(&req.session_id));
         };
         if entry.kind == SessionKind::Child {
             return responder
@@ -1202,29 +1207,21 @@ impl AgentService {
             return responder.respond(RewindResponse::refused("backgroundWork"));
         }
         let Some(target) = cursors::cursor_target(&req.cursor_id) else {
-            return responder.respond_with_error(
-                AcpError::invalid_params()
-                    .data(serde_json::json!({"message": "invalid session cursor"})),
-            );
+            return responder.respond_with_error(invalid_cursor());
         };
-        let records = match self.backend.cursor_messages(&req.session_id.0, true).await {
+        let records = match self
+            .cursor_history(
+                &req.session_id,
+                "rewind: could not read history",
+                "could not resolve the session cursor",
+            )
+            .await
+        {
             Ok(records) => records,
-            Err(error) if is_not_found(&error) => {
-                return responder.respond_with_error(
-                    acp::Error::session_not_found(req.session_id.clone()).into(),
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%error, session = %req.session_id, "rewind: could not read history");
-                return responder
-                    .respond_with_error(invalid("could not resolve the session cursor"));
-            }
+            Err(error) => return responder.respond_with_error(error),
         };
         let Some(boundary) = cursors::rewind_target(target, &records) else {
-            return responder.respond_with_error(
-                AcpError::invalid_params()
-                    .data(serde_json::json!({"message": "invalid session cursor"})),
-            );
+            return responder.respond_with_error(invalid_cursor());
         };
         match self
             .backend

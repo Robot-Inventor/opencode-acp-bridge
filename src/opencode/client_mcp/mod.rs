@@ -231,8 +231,8 @@ impl ClientMcpRegistry {
                 password: password.to_string(),
             };
             if let Some(entry) = attached.remove(&key) {
-                let same_sender = !matches!(server, ClientServer::Acp(_))
-                    || Arc::ptr_eq(&entry.sender, &sender);
+                let same_sender =
+                    !matches!(server, ClientServer::Acp(_)) || Arc::ptr_eq(&entry.sender, &sender);
                 let unchanged = !entry.task.is_finished()
                     && entry.server == server
                     && entry.target.base_url == target.base_url
@@ -395,20 +395,52 @@ fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<re
     Ok(url)
 }
 
+struct ReconnectBudget(u32);
+
+impl ReconnectBudget {
+    async fn open(&mut self, target: &Target) -> Option<Socket> {
+        while self.0 > 0 {
+            self.0 -= 1;
+            tokio::time::sleep(RECONNECT_DELAY).await;
+            match connect_socket(target).await {
+                Ok(socket) => return Some(socket),
+                Err(error) => tracing::warn!(
+                    server = %target.name,
+                    %error,
+                    remaining = self.0,
+                    "opening the client MCP socket failed; retrying"
+                ),
+            }
+        }
+        tracing::warn!(
+            server = %target.name,
+            "the client MCP socket did not come back; its tools stay withdrawn until the next session setup"
+        );
+        None
+    }
+
+    fn reset_if_healthy(&mut self, opened: tokio::time::Instant) {
+        if opened.elapsed() >= HEALTHY_SOCKET {
+            self.0 = RECONNECT_ATTEMPTS;
+        }
+    }
+}
+
 async fn pump_stdio(
     target: Target,
     server: StdioServer,
     mut socket: Option<Socket>,
     mut child: Option<McpChild>,
 ) {
-    let mut reconnects_left = RECONNECT_ATTEMPTS;
+    let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
-        if socket.is_none() {
-            match reopen(&target, &mut reconnects_left).await {
-                Some(opened) => socket = Some(opened),
+        let mut current = match socket.take() {
+            Some(socket) => socket,
+            None => match budget.open(&target).await {
+                Some(socket) => socket,
                 None => break,
-            }
-        }
+            },
+        };
         if child.is_none() {
             child = match McpChild::spawn(&server, &target.directory) {
                 Ok(fresh) => Some(fresh),
@@ -423,60 +455,30 @@ async fn pump_stdio(
                 }
             };
         }
-        let mut current = socket.take().expect("socket is present");
         let mut current_child = child.take().expect("child is present");
         let opened = tokio::time::Instant::now();
-        let end = stdio::pipe(&target.name, &mut current_child, &mut current).await;
-        match end {
+        match stdio::pipe(&target.name, &mut current_child, &mut current).await {
             PipeEnd::Child => break,
-            PipeEnd::Socket => {}
-        }
-        if opened.elapsed() >= HEALTHY_SOCKET {
-            reconnects_left = RECONNECT_ATTEMPTS;
+            PipeEnd::Socket => budget.reset_if_healthy(opened),
         }
     }
 }
 
 async fn pump_http(target: Target, server: HttpServer, mut socket: Option<Socket>) {
-    let mut reconnects_left = RECONNECT_ATTEMPTS;
+    let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
-        if socket.is_none() {
-            match reopen(&target, &mut reconnects_left).await {
-                Some(opened) => socket = Some(opened),
+        let mut current = match socket.take() {
+            Some(socket) => socket,
+            None => match budget.open(&target).await {
+                Some(socket) => socket,
                 None => break,
-            }
-        }
-        let mut current = socket.take().expect("socket is present");
+            },
+        };
         let opened = tokio::time::Instant::now();
         let relay = Arc::new(HttpRelay::new(&server));
         http::relay(&target.name, relay, &mut current).await;
-        if opened.elapsed() >= HEALTHY_SOCKET {
-            reconnects_left = RECONNECT_ATTEMPTS;
-        }
+        budget.reset_if_healthy(opened);
     }
-}
-
-async fn reopen(target: &Target, reconnects_left: &mut u32) -> Option<Socket> {
-    while *reconnects_left > 0 {
-        *reconnects_left -= 1;
-        tokio::time::sleep(RECONNECT_DELAY).await;
-        match connect_socket(target).await {
-            Ok(socket) => return Some(socket),
-            Err(error) => {
-                tracing::warn!(
-                    server = %target.name,
-                    %error,
-                    remaining = *reconnects_left,
-                    "opening the client MCP socket failed; retrying"
-                );
-            }
-        }
-    }
-    tracing::warn!(
-        server = %target.name,
-        "the client MCP socket did not come back; its tools stay withdrawn until the next session setup"
-    );
-    None
 }
 
 async fn pump_acp(
@@ -486,15 +488,15 @@ async fn pump_acp(
     transport: AcpTransport,
     mut notifications: tokio::sync::mpsc::UnboundedReceiver<acp_schema::MessageMcpNotification>,
 ) {
-    let mut reconnects_left = RECONNECT_ATTEMPTS;
+    let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
-        if socket.is_none() {
-            match reopen(&target, &mut reconnects_left).await {
-                Some(opened) => socket = Some(opened),
+        let mut current = match socket.take() {
+            Some(socket) => socket,
+            None => match budget.open(&target).await {
+                Some(socket) => socket,
                 None => break,
-            }
-        }
-        let mut current = socket.take().expect("socket is present");
+            },
+        };
         let opened = tokio::time::Instant::now();
         let relay = Arc::new(acp::AcpRelay::new(
             server.server_id.clone(),
@@ -502,15 +504,115 @@ async fn pump_acp(
             transport.clone(),
         ));
         let _ = acp::relay(&target.name, relay, &mut current, &mut notifications).await;
-        if opened.elapsed() >= HEALTHY_SOCKET {
-            reconnects_left = RECONNECT_ATTEMPTS;
-        }
+        budget.reset_if_healthy(opened);
     }
 }
 
 pub(crate) enum PipeEnd {
     Child,
     Socket,
+}
+
+type Exchange =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<String>, serde_json::Value>> + Send + Sync>;
+
+async fn relay_socket(
+    name: &str,
+    request_label: &'static str,
+    exchange: Exchange,
+    socket: &mut Socket,
+    mut notifications: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<acp_schema::MessageMcpNotification>,
+    >,
+) -> PipeEnd {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+
+    let (mut sink, mut stream) = socket.split();
+    let (outbound, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let end = loop {
+        tokio::select! {
+            frame = stream.next() => {
+                match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        let exchange = Arc::clone(&exchange);
+                        let outbound = outbound.clone();
+                        let name = name.to_owned();
+                        in_flight.spawn(async move {
+                            let id = serde_json::from_str::<serde_json::Value>(text.as_str())
+                                .ok()
+                                .and_then(|value| value.get("id").cloned());
+                            match exchange(text.to_string()).await {
+                                Ok(messages) => {
+                                    for message in messages {
+                                        if outbound.send(message).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(server = %name, %error, "{request_label}");
+                                    if let Some(id) = id {
+                                        let failure = serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": error,
+                                        });
+                                        let _ = outbound.send(failure.to_string());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break PipeEnd::Socket;
+                        }
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let close = frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned()));
+                        tracing::info!(
+                            server = %name,
+                            ?close,
+                            "opencode closed the client MCP socket; its tools are withdrawn"
+                        );
+                        break PipeEnd::Socket;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        tracing::warn!(server = %name, %error, "the client MCP socket failed");
+                        break PipeEnd::Socket;
+                    }
+                    None => break PipeEnd::Socket,
+                }
+            }
+            Some(reply) = replies.recv() => {
+                if sink.send(Message::text(reply)).await.is_err() {
+                    break PipeEnd::Socket;
+                }
+            }
+            Some(notification) = async {
+                match notifications.as_deref_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let mut message = serde_json::Map::new();
+                message.insert("jsonrpc".to_owned(), serde_json::Value::String("2.0".to_owned()));
+                message.insert("method".to_owned(), serde_json::Value::String(notification.method));
+                if let Some(params) = notification.params {
+                    message.insert("params".to_owned(), serde_json::Value::Object(params));
+                }
+                if sink.send(Message::text(serde_json::Value::Object(message).to_string())).await.is_err() {
+                    break PipeEnd::Socket;
+                }
+            }
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+        }
+    };
+    in_flight.abort_all();
+    end
 }
 
 #[cfg(test)]

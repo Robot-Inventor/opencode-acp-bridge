@@ -875,9 +875,9 @@ impl AgentService {
             }
 
             if draining && outcome.is_some() {
-                self.wait_for_background_cancel(&entry).await;
-                self.abandon_open_tools(&req, &mut state, &cx)?;
-                return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
+                return self
+                    .finish_cancelled(responder, &req, &entry, &mut state, &cx)
+                    .await;
             }
             if draining
                 && matches!(&event, dto::SessionEvent::CompactionFailed(_))
@@ -896,10 +896,9 @@ impl AgentService {
                 Some(updates::TurnEnd::EndTurn) => {}
                 Some(updates::TurnEnd::Cancelled) => {
                     tracing::info!(session = %req.session_id, "turn cancelled (interrupted)");
-                    self.wait_for_background_cancel(&entry).await;
-                    self.abandon_open_tools(&req, &mut state, &cx)?;
-                    return responder
-                        .respond(self.stop_response(acp::StopReason::Cancelled, &state));
+                    return self
+                        .finish_cancelled(responder, &req, &entry, &mut state, &cx)
+                        .await;
                 }
                 Some(updates::TurnEnd::MaxTokens) => {
                     tracing::info!(session = %req.session_id, "turn ended (max_tokens)");
@@ -977,9 +976,9 @@ impl AgentService {
             if cancelled_during_submit {
                 return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
             }
-            self.wait_for_background_cancel(&entry).await;
-            self.abandon_open_tools(&req, &mut state, &cx)?;
-            return responder.respond(self.stop_response(acp::StopReason::Cancelled, &state));
+            return self
+                .finish_cancelled(responder, &req, &entry, &mut state, &cx)
+                .await;
         }
         tracing::warn!(session = %req.session_id, "event stream ended without a terminal event");
         if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
@@ -1080,6 +1079,19 @@ impl AgentService {
             );
         }
         Ok(Some((stream, inbox_id)))
+    }
+
+    async fn finish_cancelled(
+        self: &Arc<Self>,
+        responder: PromptResponder,
+        req: &acp::PromptRequest,
+        entry: &SessionEntry,
+        state: &mut updates::MappingState,
+        cx: &ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        self.wait_for_background_cancel(entry).await;
+        self.abandon_open_tools(req, state, cx)?;
+        responder.respond(self.stop_response(acp::StopReason::Cancelled, state))
     }
 
     fn prompt_backend(&self) -> Arc<dyn OpenCodeBackend> {

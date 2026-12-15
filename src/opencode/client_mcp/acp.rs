@@ -1,11 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::task::JoinSet;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use agent_client_protocol::v1::schema as acp_schema;
 use agent_client_protocol::{Error as AcpError, ErrorCode};
@@ -167,89 +164,26 @@ pub(super) async fn relay(
     socket: &mut Socket,
     notifications: &mut UnboundedReceiver<acp_schema::MessageMcpNotification>,
 ) -> PipeEnd {
-    let (mut sink, mut stream) = socket.split();
-    let (outbound, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut in_flight = JoinSet::new();
-    let end = loop {
-        tokio::select! {
-            frame = stream.next() => match frame {
-                Some(Ok(Message::Text(text))) => {
-                    let relay = Arc::clone(&relay);
-                    let outbound = outbound.clone();
-                    let name = name.to_owned();
-                    in_flight.spawn(async move {
-                        let id = serde_json::from_str::<Value>(text.as_str())
-                            .ok()
-                            .and_then(|value| value.get("id").cloned());
-                        match relay.exchange(text.as_str()).await {
-                            Ok(messages) => {
-                                for message in messages {
-                                    if outbound.send(message).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(server = %name, %error, "the MCP-over-ACP request failed");
-                                if let Some(id) = id {
-                                    let mut object = Map::new();
-                                    object.insert("code".to_owned(), serde_json::json!(i32::from(error.code)));
-                                    object.insert("message".to_owned(), Value::String(error.message));
-                                    if let Some(data) = error.data {
-                                        object.insert("data".to_owned(), data);
-                                    }
-                                    let failure = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": object,
-                                    });
-                                    let _ = outbound.send(failure.to_string());
-                                }
-                            }
-                        }
-                    });
+    let exchange = Arc::new(move |text: String| {
+        let relay = Arc::clone(&relay);
+        Box::pin(async move {
+            relay.exchange(&text).await.map_err(|error| {
+                let mut object = Map::new();
+                object.insert("code".to_owned(), serde_json::json!(i32::from(error.code)));
+                object.insert("message".to_owned(), Value::String(error.message));
+                if let Some(data) = error.data {
+                    object.insert("data".to_owned(), data);
                 }
-                Some(Ok(Message::Ping(payload))) => {
-                    if sink.send(Message::Pong(payload)).await.is_err() {
-                        break PipeEnd::Socket;
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => {
-                    let close = frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned()));
-                    tracing::info!(
-                        server = %name,
-                        ?close,
-                        "opencode closed the client MCP socket; its tools are withdrawn"
-                    );
-                    break PipeEnd::Socket;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    tracing::warn!(server = %name, %error, "the client MCP socket failed");
-                    break PipeEnd::Socket;
-                }
-                None => break PipeEnd::Socket,
-            },
-            Some(reply) = replies.recv() => {
-                if sink.send(Message::text(reply)).await.is_err() {
-                    break PipeEnd::Socket;
-                }
-            }
-            Some(notification) = notifications.recv() => {
-                let mut message = Map::new();
-                message.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
-                message.insert("method".to_owned(), Value::String(notification.method));
-                if let Some(params) = notification.params {
-                    message.insert("params".to_owned(), Value::Object(params));
-                }
-                let text = Value::Object(message).to_string();
-                if sink.send(Message::text(text)).await.is_err() {
-                    break PipeEnd::Socket;
-                }
-            }
-            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
-        }
-    };
-    in_flight.abort_all();
-    end
+                Value::Object(object)
+            })
+        }) as futures_util::future::BoxFuture<'static, _>
+    });
+    super::relay_socket(
+        name,
+        "the MCP-over-ACP request failed",
+        exchange,
+        socket,
+        Some(notifications),
+    )
+    .await
 }

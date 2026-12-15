@@ -1,10 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use eventsource_stream::Eventsource;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::task::JoinSet;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
 use super::{CONNECT_TIMEOUT, HttpServer, Socket};
 
@@ -113,11 +111,7 @@ impl HttpRelay {
                 describe_failure(status, &body)
             ));
         }
-        if let Some(session) = response.headers().get("Mcp-Session-Id")
-            && let Some(session) = session.to_str().ok()
-        {
-            self.state.lock().expect("relay state lock").session = Some(session.to_owned());
-        }
+        self.store_session(&response);
         messages.extend(self.answer(response, &method, &request_id).await?);
         if method == "initialize" {
             self.state.lock().expect("relay state lock").needs_handshake = false;
@@ -128,6 +122,16 @@ impl HttpRelay {
     fn session_state(&self) -> (Option<String>, Option<String>) {
         let state = self.state.lock().expect("relay state lock");
         (state.session.clone(), state.protocol.clone())
+    }
+
+    fn store_session(&self, response: &reqwest::Response) {
+        if let Some(session) = response
+            .headers()
+            .get("Mcp-Session-Id")
+            .and_then(|session| session.to_str().ok())
+        {
+            self.state.lock().expect("relay state lock").session = Some(session.to_owned());
+        }
     }
 
     async fn ensure_handshake(&self) -> anyhow::Result<Vec<String>> {
@@ -145,39 +149,14 @@ impl HttpRelay {
         let id = serde_json::from_str::<Value>(&initialize)
             .ok()
             .and_then(|value| value.get("id").cloned());
-        let response = self.post(&initialize, None, None).send().await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-
-            anyhow::bail!(
-                "re-initializing the MCP session failed: {}",
-                describe_failure(status, &body)
-            );
-        }
-        if let Some(session) = response.headers().get("Mcp-Session-Id")
-            && let Some(session) = session.to_str().ok()
-        {
-            self.state.lock().expect("relay state lock").session = Some(session.to_owned());
-        }
+        let response = checked(self.post(&initialize, None, None)).await?;
+        self.store_session(&response);
         let messages = self.answer(response, "initialize", &id).await?;
         let (session, protocol) = self.session_state();
         let initialized =
             serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
                 .to_string();
-        let response = self
-            .post(&initialized, session.as_deref(), protocol.as_deref())
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-
-            anyhow::bail!(
-                "re-initializing the MCP session failed: {}",
-                describe_failure(status, &body)
-            );
-        }
+        checked(self.post(&initialized, session.as_deref(), protocol.as_deref())).await?;
         self.state.lock().expect("relay state lock").needs_handshake = false;
         tracing::info!(server = %self.name, "the remote MCP session was re-initialized");
         Ok(messages)
@@ -277,6 +256,19 @@ impl HttpRelay {
     }
 }
 
+async fn checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    let response = request.send().await?;
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    anyhow::bail!(
+        "re-initializing the MCP session failed: {}",
+        describe_failure(status, &body)
+    );
+}
+
 fn describe_failure(status: reqwest::StatusCode, body: &str) -> String {
     let body: String = body.trim().chars().take(500).collect();
     format!("{status}: {body}")
@@ -290,70 +282,14 @@ fn answers(value: &Value, request_id: &Option<Value>) -> bool {
 }
 
 pub(super) async fn relay(name: &str, relay: Arc<HttpRelay>, socket: &mut Socket) {
-    let (mut sink, mut stream) = socket.split();
-    let (outbound, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut in_flight = JoinSet::new();
-    loop {
-        tokio::select! {
-            frame = stream.next() => match frame {
-                Some(Ok(Message::Text(text))) => {
-                    let relay = Arc::clone(&relay);
-                    let outbound = outbound.clone();
-                    let name = name.to_owned();
-                    in_flight.spawn(async move {
-                        let id = serde_json::from_str::<Value>(text.as_str())
-                            .ok()
-                            .and_then(|value| value.get("id").cloned());
-                        match relay.exchange(text.as_str()).await {
-                            Ok(messages) => {
-                                for message in messages {
-                                    if outbound.send(message).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(server = %name, %error, "the MCP HTTP request failed");
-                                if let Some(id) = id {
-                                    let failure = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": {"code": -32603, "message": error.to_string()},
-                                    });
-                                    let _ = outbound.send(failure.to_string());
-                                }
-                            }
-                        }
-                    });
-                }
-                Some(Ok(Message::Ping(payload))) => {
-                    if sink.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => {
-                    let close = frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned()));
-                    tracing::info!(
-                        server = %name,
-                        ?close,
-                        "opencode closed the client MCP socket; its tools are withdrawn"
-                    );
-                    break;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    tracing::warn!(server = %name, %error, "the client MCP socket failed");
-                    break;
-                }
-                None => break,
-            },
-            Some(reply) = replies.recv() => {
-                if sink.send(Message::text(reply)).await.is_err() {
-                    break;
-                }
-            }
-            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
-        }
-    }
-    in_flight.abort_all();
+    let exchange = Arc::new(move |text: String| {
+        let relay = Arc::clone(&relay);
+        Box::pin(async move {
+            relay
+                .exchange(&text)
+                .await
+                .map_err(|error| serde_json::json!({"code": -32603, "message": error.to_string()}))
+        }) as futures_util::future::BoxFuture<'static, _>
+    });
+    super::relay_socket(name, "the MCP HTTP request failed", exchange, socket, None).await;
 }

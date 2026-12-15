@@ -23,22 +23,24 @@ pub enum ProbeError {
 }
 
 pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
-    match err {
-        ApiError::Transport { source, .. } if source.is_connect() => ProbeError::Unreachable {
+    if err.is_connect_transport() {
+        return ProbeError::Unreachable {
             url: url.into(),
             detail: err.to_string(),
-        },
-        ApiError::Http { status, .. } if *status == 401 || *status == 403 => ProbeError::Auth {
+        };
+    }
+    match err.http_status() {
+        Some(status @ (401 | 403)) => ProbeError::Auth {
             url: url.into(),
-            status: *status,
+            status,
             detail: err.to_string(),
         },
-        ApiError::Http { status, .. } => ProbeError::Http {
+        Some(status) => ProbeError::Http {
             url: url.into(),
-            status: *status,
+            status,
             detail: err.to_string(),
         },
-        _ => ProbeError::Other {
+        None => ProbeError::Other {
             url: url.into(),
             detail: err.to_string(),
         },

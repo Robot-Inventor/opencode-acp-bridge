@@ -932,59 +932,72 @@ fn parse<T: serde::de::DeserializeOwned>(kind: &str, x: &Value) -> Option<T> {
     }
 }
 
-pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
-    macro_rules! table {
-        ($($wire:literal => $variant:ident),+ $(,)?) => {
+macro_rules! event_table {
+    ($($($wire:literal =>)? $variant:ident($payload:ty) |$event:tt| $sid:expr),+ $(,)?) => {
+        pub fn decode_event(kind: &str, data: &Value) -> Option<SessionEvent> {
             match kind {
-                $($wire => parse(kind, data).map(SessionEvent::$variant),)+
+                $($($wire => parse::<$payload>(kind, data).map(SessionEvent::$variant),)?)+
                 _ => None,
             }
-        };
-    }
-    table! {
-        "session.execution.started" => ExecutionStarted,
-        "session.execution.succeeded" => ExecutionSucceeded,
-        "session.execution.failed" => ExecutionFailed,
-        "session.execution.interrupted" => ExecutionInterrupted,
-        "experimental.job.updated" => JobUpdated,
-        "permission.asked" => PermissionAsked,
-        "permission.replied" => PermissionReplied,
-        "session.step.started" => StepStarted,
-        "session.step.streamed" => StepStreamed,
-        "session.step.ended" => StepEnded,
-        "session.text.started" => TextStarted,
-        "session.text.delta" => TextDelta,
-        "session.text.ended" => TextEnded,
-        "session.reasoning.started" => ReasoningStarted,
-        "session.reasoning.delta" => ReasoningDelta,
-        "session.reasoning.ended" => ReasoningEnded,
-        "session.tool.input.started" => ToolInputStarted,
-        "session.tool.input.ended" => ToolInputEnded,
-        "session.tool.called" => ToolCalled,
-        "session.tool.progress" => ToolProgress,
-        "session.tool.success" => ToolSuccess,
-        "session.tool.failed" => ToolFailed,
-        "session.step.failed" => StepFailed,
-        "session.retry.scheduled" => RetryScheduled,
-        "session.compaction.started" => CompactionStarted,
-        "session.compaction.delta" => CompactionDelta,
-        "session.compaction.ended" => CompactionEnded,
-        "session.compaction.failed" => CompactionFailed,
-        "model.updated" => ModelUpdated,
-        "provider.updated" => ProviderUpdated,
-        "session.usage.updated" => UsageUpdated,
-        "session.renamed" => Renamed,
-        "session.created" => SessionCreated,
-        "session.agent.selected" => AgentSelected,
-        "session.model.selected" => ModelSelected,
-        "session.inbox.enqueued" => InboxEnqueued,
-        "session.inbox.delivered" => InboxDelivered,
-        "session.inbox.cancelled" => InboxCancelled,
-        "form.created" => FormCreated,
-        "form.replied" => FormReplied,
-        "form.cancelled" => FormCancelled,
-        "session.revert.committed" => RevertCommitted
-    }
+        }
+
+        impl SessionEvent {
+            pub fn session_id(&self) -> Option<&str> {
+                match self {
+                    $(SessionEvent::$variant($event) => $sid,)+
+                    SessionEvent::StreamDisconnected
+                    | SessionEvent::StreamReconnected { .. }
+                    | SessionEvent::TerminalRecord { .. } => None,
+                }
+            }
+        }
+    };
+}
+
+event_table! {
+    "session.execution.started" => ExecutionStarted(SessionRef) |e| Some(&e.sessionID),
+    "session.execution.succeeded" => ExecutionSucceeded(SessionRef) |e| Some(&e.sessionID),
+    "session.execution.failed" => ExecutionFailed(ExecutionFailed) |e| Some(&e.session.sessionID),
+    "session.execution.interrupted" => ExecutionInterrupted(SessionRef) |e| Some(&e.sessionID),
+    "experimental.job.updated" => JobUpdated(JobUpdated) |e| Some(&e.info.sessionID),
+    "permission.asked" => PermissionAsked(PermissionAsked) |e| Some(&e.sessionID),
+    "permission.replied" => PermissionReplied(PermissionReplied) |e| Some(&e.sessionID),
+    "session.step.started" => StepStarted(StepStarted) |e| Some(&e.session.sessionID),
+    "session.step.streamed" => StepStreamed(MessageRef) |e| Some(&e.sessionID),
+    "session.step.ended" => StepEnded(StepEnded) |e| Some(&e.session.sessionID),
+    "session.text.started" => TextStarted(OrdinalRef) |e| Some(&e.sessionID),
+    "session.text.delta" => TextDelta(TextDelta) |e| Some(&e.base.sessionID),
+    "session.text.ended" => TextEnded(TextEnded) |e| Some(&e.base.sessionID),
+    "session.reasoning.started" => ReasoningStarted(ReasoningStarted) |e| Some(&e.base.sessionID),
+    "session.reasoning.delta" => ReasoningDelta(TextDelta) |e| Some(&e.base.sessionID),
+    "session.reasoning.ended" => ReasoningEnded(TextEnded) |e| Some(&e.base.sessionID),
+    "session.tool.input.started" => ToolInputStarted(ToolInputStarted) |e| Some(&e.base.sessionID),
+    "session.tool.input.ended" => ToolInputEnded(ToolInputEnded) |e| Some(&e.base.sessionID),
+    "session.tool.called" => ToolCalled(ToolCalled) |e| Some(&e.base.sessionID),
+    "session.tool.progress" => ToolProgress(ToolProgress) |e| Some(&e.base.sessionID),
+    "session.tool.success" => ToolSuccess(ToolSuccess) |e| Some(&e.base.sessionID),
+    "session.tool.failed" => ToolFailed(ToolRefError) |e| Some(&e.base.sessionID),
+    "session.step.failed" => StepFailed(StepFailed) |e| Some(&e.session.sessionID),
+    "session.retry.scheduled" => RetryScheduled(RetryScheduled) |e| Some(&e.sessionID),
+    "session.compaction.started" => CompactionStarted(CompactionStarted) |e| Some(&e.sessionID),
+    "session.compaction.delta" => CompactionDelta(CompactionDelta) |e| Some(&e.sessionID),
+    "session.compaction.ended" => CompactionEnded(CompactionEnded) |e| Some(&e.sessionID),
+    "session.compaction.failed" => CompactionFailed(CompactionFailed) |e| Some(&e.sessionID),
+    "model.updated" => ModelUpdated(ModelOrProviderUpdated) |_| None,
+    "provider.updated" => ProviderUpdated(ModelOrProviderUpdated) |_| None,
+    "session.usage.updated" => UsageUpdated(UsageUpdated) |e| Some(&e.session.sessionID),
+    "session.renamed" => Renamed(SessionRenamed) |e| Some(&e.session.sessionID),
+    "session.created" => SessionCreated(SessionCreated) |_| None,
+    "session.agent.selected" => AgentSelected(SessionAgentSelected) |e| Some(&e.sessionID),
+    "session.model.selected" => ModelSelected(SessionModelSelected) |e| Some(&e.sessionID),
+    "session.inbox.enqueued" => InboxEnqueued(InboxEnqueued) |e| e.sessionID.as_deref(),
+    "session.inbox.delivered" => InboxDelivered(InboxDelivered) |e| Some(&e.sessionID),
+    "session.inbox.cancelled" => InboxCancelled(InboxDelivered) |e| Some(&e.sessionID),
+    "form.created" => FormCreated(FormCreated) |e| Some(&e.form.sessionID),
+    "form.replied" => FormReplied(FormReplied) |e| Some(&e.sessionID),
+    "form.cancelled" => FormCancelled(FormCancelled) |e| Some(&e.sessionID),
+    "session.revert.committed" => RevertCommitted(RevertCommitted) |e| Some(&e.sessionID),
+    CatalogUpdated(CatalogUpdated) |_| None,
 }
 
 #[cfg(test)]

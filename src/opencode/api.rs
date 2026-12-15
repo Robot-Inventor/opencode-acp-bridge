@@ -55,6 +55,25 @@ pub enum ApiError {
     },
 }
 
+impl ApiError {
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub fn is_connect_transport(&self) -> bool {
+        matches!(self, Self::Transport { source, .. } if source.is_connect())
+    }
+}
+
+pub fn http_status(error: &anyhow::Error) -> Option<u16> {
+    error
+        .downcast_ref::<ApiError>()
+        .and_then(ApiError::http_status)
+}
+
 fn truncate_body(s: String) -> String {
     s.chars().take(500).collect()
 }

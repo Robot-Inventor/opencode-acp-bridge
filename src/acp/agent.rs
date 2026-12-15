@@ -4,7 +4,6 @@ mod sessions;
 mod turn;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -2117,13 +2116,7 @@ fn build_available_commands(
 }
 
 fn form_already_settled_or_gone(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<crate::opencode::api::ApiError>(),
-        Some(crate::opencode::api::ApiError::Http {
-            status: 404 | 409,
-            ..
-        })
-    )
+    matches!(crate::opencode::api::http_status(err), Some(404 | 409))
 }
 
 fn to_acp_session_info(session: &dto::SessionInfo, fallback_cwd: Option<&str>) -> acp::SessionInfo {
@@ -5086,9 +5079,8 @@ mod tests {
                 std::fs::write(repo.join(".git/index.lock"), "held").unwrap();
                 backend.push(execution_succeeded(&parent));
                 let entry = svc_in_test.session_entry(&sid).expect("session entry");
-                let (turn_two, _) = tokio::join!(
-                    request(&cx, text_prompt(sid.clone(), "turn two")),
-                    async {
+                let (turn_two, _) =
+                    tokio::join!(request(&cx, text_prompt(sid.clone(), "turn two")), async {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         while !entry.git_add.lock().expect("git_add lock").is_empty()
                             && Instant::now() < deadline
@@ -5098,8 +5090,7 @@ mod tests {
                         entry.git_add.lock().expect("git_add lock").add("b.txt");
                         std::fs::write(repo.join("b.txt"), "hello-b").unwrap();
                         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
-                    },
-                );
+                    },);
                 turn_two?;
                 assert_eq!(
                     staged_files(&repo),

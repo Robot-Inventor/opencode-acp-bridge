@@ -101,10 +101,6 @@ impl MappingState {
         })
     }
 
-    pub fn remove_terminal(&mut self, call_id: &str) {
-        self.terminal_streams.remove(call_id);
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -843,53 +839,7 @@ pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
 }
 
 pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
-    match event {
-        dto::SessionEvent::StreamDisconnected
-        | dto::SessionEvent::StreamReconnected { .. }
-        | dto::SessionEvent::TerminalRecord { .. } => None,
-        dto::SessionEvent::ExecutionStarted(r) => Some(&r.sessionID),
-        dto::SessionEvent::ExecutionSucceeded(r) => Some(&r.sessionID),
-        dto::SessionEvent::ExecutionInterrupted(r) => Some(&r.sessionID),
-        dto::SessionEvent::ExecutionFailed(f) => Some(&f.session.sessionID),
-        dto::SessionEvent::JobUpdated(j) => Some(&j.info.sessionID),
-        dto::SessionEvent::PermissionAsked(p) => Some(&p.sessionID),
-        dto::SessionEvent::PermissionReplied(p) => Some(&p.sessionID),
-        dto::SessionEvent::StepStarted(s) => Some(&s.session.sessionID),
-        dto::SessionEvent::StepStreamed(m) => Some(&m.sessionID),
-        dto::SessionEvent::StepEnded(s) => Some(&s.session.sessionID),
-        dto::SessionEvent::TextStarted(o) => Some(&o.sessionID),
-        dto::SessionEvent::TextDelta(d) => Some(&d.base.sessionID),
-        dto::SessionEvent::TextEnded(d) => Some(&d.base.sessionID),
-        dto::SessionEvent::ReasoningStarted(r) => Some(&r.base.sessionID),
-        dto::SessionEvent::ReasoningDelta(d) => Some(&d.base.sessionID),
-        dto::SessionEvent::ReasoningEnded(d) => Some(&d.base.sessionID),
-        dto::SessionEvent::ToolInputStarted(t) => Some(&t.base.sessionID),
-        dto::SessionEvent::ToolInputEnded(t) => Some(&t.base.sessionID),
-        dto::SessionEvent::ToolCalled(t) => Some(&t.base.sessionID),
-        dto::SessionEvent::ToolProgress(t) => Some(&t.base.sessionID),
-        dto::SessionEvent::ToolSuccess(t) => Some(&t.base.sessionID),
-        dto::SessionEvent::ToolFailed(t) => Some(&t.base.sessionID),
-        dto::SessionEvent::StepFailed(s) => Some(&s.session.sessionID),
-        dto::SessionEvent::RetryScheduled(r) => Some(&r.sessionID),
-        dto::SessionEvent::CompactionStarted(c) => Some(&c.sessionID),
-        dto::SessionEvent::CompactionDelta(c) => Some(&c.sessionID),
-        dto::SessionEvent::CompactionEnded(c) => Some(&c.sessionID),
-        dto::SessionEvent::CompactionFailed(c) => Some(&c.sessionID),
-        dto::SessionEvent::ModelUpdated(_) | dto::SessionEvent::ProviderUpdated(_) => None,
-        dto::SessionEvent::UsageUpdated(u) => Some(&u.session.sessionID),
-        dto::SessionEvent::Renamed(r) => Some(&r.session.sessionID),
-        dto::SessionEvent::SessionCreated(_) => None,
-        dto::SessionEvent::AgentSelected(sel) => Some(&sel.sessionID),
-        dto::SessionEvent::ModelSelected(sel) => Some(&sel.sessionID),
-        dto::SessionEvent::InboxEnqueued(e) => e.sessionID.as_deref(),
-        dto::SessionEvent::InboxDelivered(e) => Some(&e.sessionID),
-        dto::SessionEvent::InboxCancelled(e) => Some(&e.sessionID),
-        dto::SessionEvent::FormCreated(f) => Some(&f.form.sessionID),
-        dto::SessionEvent::FormReplied(f) => Some(&f.sessionID),
-        dto::SessionEvent::FormCancelled(f) => Some(&f.sessionID),
-        dto::SessionEvent::RevertCommitted(r) => Some(&r.sessionID),
-        dto::SessionEvent::CatalogUpdated(_) => None,
-    }
+    event.session_id()
 }
 
 pub(crate) fn text_chunk(text: &str, message_id: &str) -> ContentChunk {

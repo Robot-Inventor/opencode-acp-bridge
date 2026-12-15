@@ -65,18 +65,12 @@ impl HttpBackend {
         }
     }
 
-    fn best_effort<'a, T, Fut>(
-        &'a self,
-        op: impl FnOnce(OpencodeClient) -> Fut + Send + 'a,
-    ) -> BoxFuture<'a, Option<T>>
-    where
-        Fut: Future<Output = Result<T, ApiError>> + Send,
-    {
-        let client = self.client();
-        Box::pin(async move {
-            let client = client?;
-            op(client).await.ok()
-        })
+    async fn best_effort<T>(
+        &self,
+        op: impl AsyncFnOnce(OpencodeClient) -> Result<T, ApiError>,
+    ) -> Option<T> {
+        let client = self.client()?;
+        op(client).await.ok()
     }
 }
 
@@ -85,10 +79,8 @@ fn inbox_id(inbox: dto::InboxUserMessage) -> Option<String> {
 }
 
 fn is_connect_failure(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<ApiError>(),
-        Some(ApiError::Transport { source, .. }) if source.is_connect()
-    )
+    err.downcast_ref::<ApiError>()
+        .is_some_and(ApiError::is_connect_transport)
 }
 
 const MAX_SCAN_DEPTH: usize = 4;
@@ -250,6 +242,17 @@ fn takes_arguments(template: &str) -> bool {
     })
 }
 
+macro_rules! backend_methods {
+    ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty |$client:ident| $body:block )*) => {
+        $(
+            fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
+                $(let $arg = $arg.to_owned();)*
+                Box::pin(self.$call(async move |$client| $body))
+            }
+        )*
+    };
+}
+
 impl OpenCodeBackend for HttpBackend {
     fn turn_backend(&self) -> Option<Arc<dyn OpenCodeBackend>> {
         Some(Arc::new(Self::new(self.client()?)))
@@ -270,36 +273,151 @@ impl OpenCodeBackend for HttpBackend {
             Ok(reconnect)
         })
     }
+
     fn ensure_ready(&self) -> BackendFuture<'_, ()> {
         Box::pin(async { Ok(self.conn.ensure_ready().await?) })
     }
 
-    fn create_session(&self, cwd: &str) -> BackendFuture<'_, String> {
-        let cwd = cwd.to_string();
+    fn event_stream_global(&self, attached: AttachedSessions) -> BackendFuture<'_, EventStream> {
+        let conn = Arc::clone(&self.conn);
+        Box::pin(async move {
+            let client = conn
+                .client()
+                .ok_or_else(|| anyhow::anyhow!("OpenCode is not initialized"))?;
+            Ok(crate::opencode::sse::event_stream_with(
+                client,
+                attached,
+                move || conn.client().expect("OpenCode connection was initialized"),
+                false,
+                std::time::Duration::from_secs(1),
+            )
+            .await?)
+        })
+    }
+
+    fn form_cancel(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        message: Option<&str>,
+    ) -> BackendFuture<'_, ()> {
+        let session_id = session_id.to_string();
+        let form_id = form_id.to_string();
+        let message = message.map(str::to_string);
         Box::pin(self.call(async move |client| {
-            let req = SessionCreateRequest {
-                location: Location {
-                    directory: cwd.clone(),
-                },
-                ..Default::default()
-            };
-            Ok(client.create_session(&req).await?.id)
+            client
+                .form_cancel(&session_id, &form_id, message.as_deref())
+                .await?;
+            Ok(())
         }))
     }
 
-    fn prompt(
+    fn cancel_session_inbox(
         &self,
         session_id: &str,
-        text: &str,
-        files: &[dto::PromptFile],
-        skills: &[String],
-        resume: Option<bool>,
-    ) -> BackendFuture<'_, Option<String>> {
+        local_inbox_id: Option<&str>,
+    ) -> BackendFuture<'_, ()> {
         let session_id = session_id.to_string();
-        let text = text.to_string();
-        let files = files.to_vec();
-        let skills = skills.to_vec();
-        Box::pin(self.call_once(async move |client| {
+        let local_inbox_id = local_inbox_id.map(str::to_string);
+        Box::pin(self.call(async move |client| {
+            if let Some(local) = &local_inbox_id {
+                let _ = client.cancel_inbox(&session_id, local).await;
+            }
+            loop {
+                if let Ok(items) = client.session_inbox(&session_id).await {
+                    let ids: std::collections::HashSet<_> = items
+                        .iter()
+                        .filter_map(|item| item.get("id")?.as_str())
+                        .collect();
+                    if ids.is_empty() {
+                        return Ok(());
+                    }
+                    for id in ids {
+                        let _ = client.cancel_inbox(&session_id, id).await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }))
+    }
+
+    fn list_sessions(
+        &self,
+        directory: Option<&str>,
+        cursor: Option<&str>,
+    ) -> BackendFuture<'_, SessionList> {
+        let directory = directory.map(str::to_string);
+        let cursor = cursor.map(|c| dto::Cursor {
+            previous: None,
+            next: Some(c.to_string()),
+        });
+        Box::pin(self.call(async move |client| {
+            let env = client
+                .list_sessions(directory.as_deref(), cursor.as_ref())
+                .await?;
+            let next = env.cursor.and_then(|c| c.next);
+            Ok((env.data, next))
+        }))
+    }
+
+    fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
+        let directory = directory.to_string();
+        Box::pin(async move {
+            let fetched = self
+                .best_effort(async move |c| {
+                    let scan_local_directories = is_local_base_url(c.base_url());
+                    let entries = c.config_in(&directory).await?;
+                    Ok((entries, scan_local_directories))
+                })
+                .await;
+            let Some((entries, scan_local_directories)) = fetched else {
+                return HashMap::new();
+            };
+            tokio::task::spawn_blocking(move || {
+                configured_argument_commands(&entries, scan_local_directories)
+            })
+            .await
+            .unwrap_or_default()
+        })
+    }
+
+    fn default_model(&self, directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
+        let client = self.client();
+        let directory = directory.to_owned();
+        Box::pin(async move { client?.default_model(&directory).await.ok().flatten() })
+    }
+
+    fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        let directory = directory.to_string();
+        Box::pin(self.best_effort(async move |c| c.commands(&directory).await))
+    }
+
+    fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
+        let directory = directory.to_string();
+        Box::pin(self.best_effort(async move |c| c.skills(&directory).await))
+    }
+
+    fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
+        let directory = directory.to_string();
+        Box::pin(self.best_effort(async move |c| c.models(&directory).await))
+    }
+
+    backend_methods! {
+        call fn create_session(cwd: &str) -> String |client| {
+            let req = SessionCreateRequest {
+                location: Location { directory: cwd.clone() },
+                ..Default::default()
+            };
+            Ok(client.create_session(&req).await?.id)
+        }
+
+        call_once fn prompt(
+            session_id: &str,
+            text: &str,
+            files: &[dto::PromptFile],
+            skills: &[String],
+            resume: Option<bool>,
+        ) -> Option<String> |client| {
             let req = dto::PromptRequest {
                 text,
                 files: (!files.is_empty()).then_some(files),
@@ -312,31 +430,20 @@ impl OpenCodeBackend for HttpBackend {
                 resume,
                 ..Default::default()
             };
-            let inbox = client.prompt(&session_id, &req).await?;
-            Ok(inbox_id(inbox))
-        }))
-    }
+            Ok(inbox_id(client.prompt(&session_id, &req).await?))
+        }
 
-    fn interrupt(&self, session_id: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| {
+        call fn interrupt(session_id: &str) -> () |client| {
             client.interrupt(&session_id).await?;
             Ok(())
-        }))
-    }
+        }
 
-    fn command(
-        &self,
-        session_id: &str,
-        name: &str,
-        text: &str,
-        files: &[dto::PromptFile],
-    ) -> BackendFuture<'_, Option<String>> {
-        let session_id = session_id.to_string();
-        let name = name.to_string();
-        let text = text.to_string();
-        let files = files.to_vec();
-        Box::pin(self.call_once(async move |client| {
+        call_once fn command(
+            session_id: &str,
+            name: &str,
+            text: &str,
+            files: &[dto::PromptFile],
+        ) -> Option<String> |client| {
             let req = crate::opencode::api::CommandRequest {
                 name,
                 text,
@@ -347,37 +454,24 @@ impl OpenCodeBackend for HttpBackend {
             };
             client.command(&session_id, &req).await?;
             Ok(None)
-        }))
-    }
+        }
 
-    fn compact(&self, session_id: &str) -> BackendFuture<'_, Option<String>> {
-        let session_id = session_id.to_string();
-        Box::pin(self.call_once(async move |client| {
-            let inbox = client.compact(&session_id).await?;
-            Ok(inbox_id(inbox))
-        }))
-    }
+        call_once fn compact(session_id: &str) -> Option<String> |client| {
+            Ok(inbox_id(client.compact(&session_id).await?))
+        }
 
-    fn messages(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
-        let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| client.all_messages(&session_id).await))
-    }
+        call fn messages(session_id: &str) -> Vec<dto::MessageRecord> |client| {
+            client.all_messages(&session_id).await
+        }
 
-    fn cursor_messages(
-        &self,
-        session_id: &str,
-        full_history: bool,
-    ) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
-        let session_id = session_id.to_string();
-        Box::pin(
-            self.call(async move |client| client.cursor_messages(&session_id, full_history).await),
-        )
-    }
+        call fn cursor_messages(
+            session_id: &str,
+            full_history: bool,
+        ) -> Vec<dto::MessageRecord> |client| {
+            client.cursor_messages(&session_id, full_history).await
+        }
 
-    fn rewind_session(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let message_id = message_id.to_string();
-        Box::pin(self.call_once(async move |client| {
+        call_once fn rewind_session(session_id: &str, message_id: &str) -> () |client| {
             if client.get_session(&session_id).await?.revert.is_some() {
                 return Err(dto::RevertPending.into());
             }
@@ -413,241 +507,76 @@ impl OpenCodeBackend for HttpBackend {
                     ))
                 }
             }
-        }))
-    }
+        }
 
-    fn event_stream(&self, session_id: &str) -> BackendFuture<'_, EventStream> {
-        let session_id = session_id.to_owned();
-        Box::pin(self.call_once(move |client| async move {
+        call_once fn event_stream(session_id: &str) -> EventStream |client| {
             Ok(crate::opencode::sse::event_stream(client, session_id).await?)
-        }))
-    }
+        }
 
-    fn event_stream_global(&self, attached: AttachedSessions) -> BackendFuture<'_, EventStream> {
-        let conn = Arc::clone(&self.conn);
-        Box::pin(async move {
-            let client = conn
-                .client()
-                .ok_or_else(|| anyhow::anyhow!("OpenCode is not initialized"))?;
-            Ok(crate::opencode::sse::event_stream_with(
-                client,
-                attached,
-                move || conn.client().expect("OpenCode connection was initialized"),
-                false,
-                std::time::Duration::from_secs(1),
-            )
-            .await?)
-        })
-    }
-
-    fn permission_reply(
-        &self,
-        session_id: &str,
-        request_id: &str,
-        decision: dto::PermissionReply,
-    ) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let request_id = request_id.to_string();
-        Box::pin(self.call(async move |client| {
-            let req = dto::PermissionReplyRequest {
-                decision,
-                message: None,
-            };
-            client
-                .permission_reply(&session_id, &request_id, &req)
-                .await?;
+        call fn permission_reply(
+            session_id: &str,
+            request_id: &str,
+            decision: dto::PermissionReply,
+        ) -> () |client| {
+            let req = dto::PermissionReplyRequest { decision, message: None };
+            client.permission_reply(&session_id, &request_id, &req).await?;
             Ok(())
-        }))
-    }
+        }
 
-    fn form_reply(
-        &self,
-        session_id: &str,
-        form_id: &str,
-        req: &dto::FormReplyRequest,
-    ) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let form_id = form_id.to_string();
-        let req = req.clone();
-        Box::pin(
-            self.call(async move |client| {
-                Ok(client.form_reply(&session_id, &form_id, &req).await?)
-            }),
-        )
-    }
+        call fn form_reply(
+            session_id: &str,
+            form_id: &str,
+            req: &dto::FormReplyRequest,
+        ) -> () |client| {
+            Ok(client.form_reply(&session_id, &form_id, &req).await?)
+        }
 
-    fn form_cancel(
-        &self,
-        session_id: &str,
-        form_id: &str,
-        message: Option<&str>,
-    ) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let form_id = form_id.to_string();
-        let message = message.map(str::to_string);
-        Box::pin(self.call(async move |client| {
-            client
-                .form_cancel(&session_id, &form_id, message.as_deref())
-                .await?;
-            Ok(())
-        }))
-    }
+        call fn pending_jobs(session_id: &str) -> Vec<dto::JobInfo> |client| {
+            Ok(client.pending_jobs(&session_id).await?)
+        }
 
-    fn pending_jobs(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::JobInfo>> {
-        let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| Ok(client.pending_jobs(&session_id).await?)))
-    }
+        call fn active_sessions() -> std::collections::HashSet<String> |client| {
+            Ok(client.active_sessions().await?)
+        }
 
-    fn active_sessions(&self) -> BackendFuture<'_, std::collections::HashSet<String>> {
-        Box::pin(self.call(async |client| Ok(client.active_sessions().await?)))
-    }
+        call fn has_pending_permissions(session_id: &str) -> bool |client| {
+            Ok(!client.list_permissions(&session_id).await?.is_empty())
+        }
 
-    fn has_pending_permissions(&self, session_id: &str) -> BackendFuture<'_, bool> {
-        let session_id = session_id.to_string();
-        Box::pin(
-            self.call(async move |client| {
-                Ok(!client.list_permissions(&session_id).await?.is_empty())
-            }),
-        )
-    }
+        call fn inbox_empty(session_id: &str) -> bool |client| {
+            Ok(client.session_inbox(&session_id).await?.is_empty())
+        }
 
-    fn inbox_empty(&self, session_id: &str) -> BackendFuture<'_, bool> {
-        let session_id = session_id.to_string();
-        Box::pin(
-            self.call(async move |client| Ok(client.session_inbox(&session_id).await?.is_empty())),
-        )
-    }
+        call fn cancel_inbox_item(session_id: &str, inbox_id: &str) -> () |client| {
+            Ok(client.cancel_inbox(&session_id, &inbox_id).await?)
+        }
 
-    fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let inbox_id = inbox_id.to_string();
-        Box::pin(
-            self.call(async move |client| Ok(client.cancel_inbox(&session_id, &inbox_id).await?)),
-        )
-    }
+        call fn cancel_job(job_id: &str) -> () |client| {
+            Ok(client.cancel_job(&job_id).await?)
+        }
 
-    fn cancel_session_inbox(
-        &self,
-        session_id: &str,
-        local_inbox_id: Option<&str>,
-    ) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let local_inbox_id = local_inbox_id.map(str::to_string);
-        Box::pin(self.call(async move |client| {
-            if let Some(local) = &local_inbox_id {
-                let _ = client.cancel_inbox(&session_id, local).await;
-            }
-            loop {
-                if let Ok(items) = client.session_inbox(&session_id).await {
-                    let ids: std::collections::HashSet<_> = items
-                        .iter()
-                        .filter_map(|item| item.get("id")?.as_str())
-                        .collect();
-                    if ids.is_empty() {
-                        return Ok(());
-                    }
-                    for id in ids {
-                        let _ = client.cancel_inbox(&session_id, id).await;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }))
-    }
-
-    fn cancel_job(&self, job_id: &str) -> BackendFuture<'_, ()> {
-        let job_id = job_id.to_string();
-        Box::pin(self.call(async move |client| Ok(client.cancel_job(&job_id).await?)))
-    }
-
-    fn shell_output(
-        &self,
-        shell_id: &str,
-        cwd: &str,
-        cursor: Option<u64>,
-        limit: Option<u64>,
-    ) -> BackendFuture<'_, crate::opencode::api::ShellOutput> {
-        let shell_id = shell_id.to_string();
-        let cwd = cwd.to_string();
-        Box::pin(self.call(async move |client| {
+        call fn shell_output(
+            shell_id: &str,
+            cwd: &str,
+            cursor: Option<u64>,
+            limit: Option<u64>,
+        ) -> crate::opencode::api::ShellOutput |client| {
             Ok(client.shell_output(&shell_id, &cwd, cursor, limit).await?)
-        }))
-    }
+        }
 
-    fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-        let directory = directory.to_string();
-        self.best_effort(async move |c| c.commands(&directory).await)
-    }
+        call fn delete_session(session_id: &str) -> () |client| {
+            Ok(client.delete_session(&session_id).await?)
+        }
 
-    fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
-        let directory = directory.to_string();
-        Box::pin(async move {
-            let fetched = self
-                .best_effort(async move |c| {
-                    let scan_local_directories = is_local_base_url(c.base_url());
-                    let entries = c.config_in(&directory).await?;
-                    Ok((entries, scan_local_directories))
-                })
-                .await;
-            let Some((entries, scan_local_directories)) = fetched else {
-                return HashMap::new();
-            };
-            tokio::task::spawn_blocking(move || {
-                configured_argument_commands(&entries, scan_local_directories)
-            })
-            .await
-            .unwrap_or_default()
-        })
-    }
+        call fn set_session_title(session_id: &str, title: &str) -> () |client| {
+            Ok(client.patch_session(&session_id, Some(&title)).await?)
+        }
 
-    fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>> {
-        let directory = directory.to_string();
-        self.best_effort(async move |c| c.skills(&directory).await)
-    }
-
-    fn list_sessions(
-        &self,
-        directory: Option<&str>,
-        cursor: Option<&str>,
-    ) -> BackendFuture<'_, SessionList> {
-        let directory = directory.map(str::to_string);
-        let cursor = cursor.map(|c| dto::Cursor {
-            previous: None,
-            next: Some(c.to_string()),
-        });
-        Box::pin(self.call(async move |client| {
-            let env = client
-                .list_sessions(directory.as_deref(), cursor.as_ref())
-                .await?;
-            let next = env.cursor.and_then(|c| c.next);
-            Ok((env.data, next))
-        }))
-    }
-
-    fn delete_session(&self, session_id: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| Ok(client.delete_session(&session_id).await?)))
-    }
-
-    fn set_session_title(&self, session_id: &str, title: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let title = title.to_string();
-        Box::pin(
-            self.call(async move |client| {
-                Ok(client.patch_session(&session_id, Some(&title)).await?)
-            }),
-        )
-    }
-
-    fn fork_session(
-        &self,
-        session_id: &str,
-        boundary: Option<dto::ForkBoundary>,
-    ) -> BackendFuture<'_, dto::SessionInfo> {
-        use dto::ForkBoundary;
-
-        let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| {
+        call fn fork_session(
+            session_id: &str,
+            boundary: Option<dto::ForkBoundary>,
+        ) -> dto::SessionInfo |client| {
+            use dto::ForkBoundary;
             let before = match &boundary {
                 Some(ForkBoundary::Before(id)) => Some(id.as_str()),
                 _ => None,
@@ -666,20 +595,14 @@ impl OpenCodeBackend for HttpBackend {
                 if fork.id != session_id
                     && let Err(error) = client.delete_session(&fork.id).await
                 {
-                    anyhow::bail!(
-                        "could not remove rejected OpenCode fork {}: {error}",
-                        fork.id
-                    );
+                    anyhow::bail!("could not remove rejected OpenCode fork {}: {error}", fork.id);
                 }
                 return Err(dto::ForkBoundaryChanged.into());
             }
             Ok(fork)
-        }))
-    }
+        }
 
-    fn agents(&self, directory: &str) -> BackendFuture<'_, Vec<dto::AgentInfo>> {
-        let directory = directory.to_string();
-        Box::pin(self.call(async move |client| {
+        call fn agents(directory: &str) -> Vec<dto::AgentInfo> |client| {
             let agents = client.agents(&directory).await?;
             if !agents.is_empty() {
                 return Ok(agents);
@@ -696,70 +619,35 @@ impl OpenCodeBackend for HttpBackend {
                 }
             }
             Ok(agents)
-        }))
-    }
+        }
 
-    fn set_agent(&self, session_id: &str, agent: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let agent = agent.to_string();
-        Box::pin(
-            self.call(async move |client| {
-                Ok(client.set_session_agent(&session_id, &agent).await?)
-            }),
-        )
-    }
+        call fn set_agent(session_id: &str, agent: &str) -> () |client| {
+            Ok(client.set_session_agent(&session_id, &agent).await?)
+        }
 
-    fn put_instruction_entry(
-        &self,
-        session_id: &str,
-        key: &str,
-        value: &str,
-    ) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let key = key.to_string();
-        let value = value.to_string();
-        Box::pin(self.call(async move |client| {
-            Ok(client
-                .put_instruction_entry(&session_id, &key, &value)
-                .await?)
-        }))
-    }
+        call fn put_instruction_entry(
+            session_id: &str,
+            key: &str,
+            value: &str,
+        ) -> () |client| {
+            Ok(client.put_instruction_entry(&session_id, &key, &value).await?)
+        }
 
-    fn list_models(&self, directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>> {
-        let directory = directory.to_owned();
-        self.best_effort(async move |c| c.models(&directory).await)
-    }
+        call fn view_terminal(session_id: &str, message_id: &str) -> () |client| {
+            Ok(client.view_terminal(&session_id, &message_id).await?)
+        }
 
-    fn default_model(&self, directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>> {
-        let client = self.client();
-        let directory = directory.to_owned();
-        Box::pin(async move { client?.default_model(&directory).await.ok().flatten() })
-    }
+        call fn get_session(session_id: &str) -> dto::SessionInfo |client| {
+            Ok(client.get_session(&session_id).await?)
+        }
 
-    fn view_terminal(&self, session_id: &str, message_id: &str) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let message_id = message_id.to_string();
-        Box::pin(
-            self.call(async move |client| {
-                Ok(client.view_terminal(&session_id, &message_id).await?)
-            }),
-        )
-    }
+        call fn list_children(parent_id: &str) -> Vec<dto::SessionInfo> |client| {
+            Ok(client.list_children(&parent_id).await?)
+        }
 
-    fn get_session(&self, session_id: &str) -> BackendFuture<'_, dto::SessionInfo> {
-        let session_id = session_id.to_string();
-        Box::pin(self.call(async move |client| Ok(client.get_session(&session_id).await?)))
-    }
-
-    fn list_children(&self, parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>> {
-        let parent_id = parent_id.to_string();
-        Box::pin(self.call(async move |client| Ok(client.list_children(&parent_id).await?)))
-    }
-
-    fn set_model(&self, session_id: &str, model: &dto::ModelRef) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let model = model.clone();
-        Box::pin(self.call(async move |client| Ok(client.set_model(&session_id, &model).await?)))
+        call fn set_model(session_id: &str, model: &dto::ModelRef) -> () |client| {
+            Ok(client.set_model(&session_id, &model).await?)
+        }
     }
 }
 
@@ -1194,7 +1082,11 @@ mod tests {
                 200,
                 Some(r#"{"data":{"messageID":"msg_9","files":[]}}"#.into()),
             ),
-            ("DELETE /api/session/ses_x/revert HTTP/1.1".into(), 204, None),
+            (
+                "DELETE /api/session/ses_x/revert HTTP/1.1".into(),
+                204,
+                None,
+            ),
         ])
         .await;
         let backend = HttpBackend::new(client);
@@ -1204,7 +1096,9 @@ mod tests {
             .await
             .expect_err("a foreign boundary must not be committed");
         assert!(
-            error.to_string().contains("changed the staged revert boundary"),
+            error
+                .to_string()
+                .contains("changed the staged revert boundary"),
             "{error}"
         );
         let bodies = server.await.unwrap();
