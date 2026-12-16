@@ -605,7 +605,7 @@ impl Recovery {
             sessionID: session.to_owned(),
         };
         match record.kind.as_str() {
-            "user" => {
+            "user" | "synthetic" => {
                 emit(
                     created,
                     SessionEvent::InboxEnqueued(dto::InboxEnqueued {
@@ -832,4 +832,46 @@ where
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_record_restores_enqueue_start_and_delivery() {
+        let recovery = Recovery::new(Some(0), false, Duration::from_millis(1));
+        let record: dto::MessageRecord = serde_json::from_value(serde_json::json!({
+            "type": "synthetic",
+            "id": "msg_synthetic",
+            "text": "background result",
+            "time": { "created": 100 }
+        }))
+        .expect("synthetic record parses");
+
+        let mut events = Vec::new();
+        recovery.restore("ses_test", record, None, &mut events);
+
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[0].1,
+            SessionEvent::InboxEnqueued(enqueued)
+                if enqueued.inboxID == "msg_synthetic"
+                    && enqueued
+                        .item
+                        .as_ref()
+                        .and_then(|item| item.kind.as_deref())
+                        == Some("synthetic")
+        ));
+        assert!(matches!(
+            &events[1].1,
+            SessionEvent::ExecutionStarted(session) if session.sessionID == "ses_test"
+        ));
+        assert!(matches!(
+            &events[2].1,
+            SessionEvent::InboxDelivered(delivered)
+                if delivered.inboxID == "msg_synthetic"
+                    && delivered.sessionID == "ses_test"
+        ));
+    }
 }

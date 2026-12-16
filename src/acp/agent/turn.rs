@@ -299,6 +299,7 @@ impl AgentService {
                 events: mut stream,
             },
             inbox_id,
+            command_submitted,
         ) = match self
             .submit_prompt(
                 &req.session_id.0,
@@ -330,6 +331,10 @@ impl AgentService {
         let mut execution_observed = false;
         let mut first_delivery = false;
         let mut own_delivery = false;
+        let mut own_prompt_delivered = false;
+        let mut command_pending = command_submitted;
+        let mut own_command_inbox = None;
+        let mut synthetic_inboxes = HashSet::new();
         let mut detached_delivered = false;
         let mut completed_record = None;
         let cancelled_during_submit = cancelled();
@@ -531,6 +536,17 @@ impl AgentService {
                         own_delivery = false;
                         completed_record = None;
                     }
+                    dto::SessionEvent::InboxEnqueued(enqueued) => {
+                        let kind = enqueued.item.as_ref().and_then(|item| item.kind.as_deref());
+                        if kind == Some("synthetic") {
+                            synthetic_inboxes.insert(enqueued.inboxID.clone());
+                        } else if kind == Some("user")
+                            && std::mem::take(&mut command_pending)
+                            && own_command_inbox.is_none()
+                        {
+                            own_command_inbox = Some(enqueued.inboxID.clone());
+                        }
+                    }
                     dto::SessionEvent::InboxDelivered(delivery) => {
                         if std::mem::take(&mut first_delivery) {
                             self.publish_live_start(
@@ -541,14 +557,25 @@ impl AgentService {
                             )
                             .await?;
                         }
-                        if inbox_id.as_deref() == Some(delivery.inboxID.as_str()) {
+                        let synthetic = synthetic_inboxes.remove(&delivery.inboxID);
+                        let own = inbox_id.as_deref() == Some(delivery.inboxID.as_str())
+                            || own_command_inbox.as_deref() == Some(delivery.inboxID.as_str());
+                        let resumed =
+                            !own && own_prompt_delivered && execution_observed && synthetic;
+                        if own {
+                            own_prompt_delivered = true;
                             own_delivery = true;
                             if !cancelled_during_submit {
                                 detached_delivered = true;
                                 responder.started()?;
                             }
-                        } else if !own_delivery {
-                            execution_observed = false;
+                        } else if resumed {
+                            own_delivery = true;
+                        } else {
+                            own_prompt_delivered = false;
+                            if !own_delivery {
+                                execution_observed = false;
+                            }
                         }
                     }
                     _ if outcome.is_some() => {
@@ -997,7 +1024,7 @@ impl AgentService {
         (mut stream, recovered): (PromptStream, bool),
         detached: bool,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Option<(PromptStream, Option<String>)>, AcpError> {
+    ) -> Result<Option<(PromptStream, Option<String>, bool)>, AcpError> {
         let slash = detect_slash_command(text);
         let (command, skill_id) = match &slash {
             Some((name, args)) if name != "compact" => {
@@ -1078,7 +1105,8 @@ impl AgentService {
                 AcpError::internal_error().data("steering fallback did not return an inbox ID")
             );
         }
-        Ok(Some((stream, inbox_id)))
+        let command_submitted = command.is_some();
+        Ok(Some((stream, inbox_id, command_submitted)))
     }
 
     async fn finish_cancelled(

@@ -11562,6 +11562,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_marks_synthetic_resumed_terminal_as_viewed() {
+        let backend = MockBackend::new();
+        backend.set_prompt_inbox("msg_own_prompt");
+        let svc = Arc::new(
+            AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+        );
+        run_service(svc, backend, |backend, _, cx| async move {
+            initialize(&cx).await?;
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
+            let session = || dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            };
+
+            backend.push(dto::SessionEvent::ExecutionStarted(session()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_own_prompt".into(),
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session())),
+                message_id: "msg_first_idle".into(),
+            });
+
+            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_synthetic".into(),
+                sessionID: Some(sid.0.to_string()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("synthetic".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("background result".into()),
+                        files: None,
+                    }),
+                }),
+            }));
+            backend.push(dto::SessionEvent::ExecutionStarted(session()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_synthetic".into(),
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session())),
+                message_id: "msg_final_idle".into(),
+            });
+
+            let response = request(&cx, text_prompt(sid.clone(), "local prompt")).await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while backend.state().viewed_terminals.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("viewed terminal received");
+            assert_eq!(
+                backend.state().viewed_terminals,
+                vec![(sid.0.to_string(), "msg_final_idle".to_owned())]
+            );
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prompt_marks_command_terminal_as_viewed() {
+        let backend = MockBackend::new();
+        backend.set_commands(vec![serde_json::json!({ "name": "review" })]);
+        let svc = Arc::new(
+            AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+        );
+        run_service(svc, backend, |backend, _, cx| async move {
+            initialize(&cx).await?;
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
+            let session = || dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            };
+
+            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_command_inbox".into(),
+                sessionID: Some(sid.0.to_string()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("user".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("review changes".into()),
+                        files: None,
+                    }),
+                }),
+            }));
+            backend.push(dto::SessionEvent::ExecutionStarted(session()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_command_inbox".into(),
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session())),
+                message_id: "msg_command_idle".into(),
+            });
+
+            let response = request(&cx, text_prompt(sid.clone(), "/review changes")).await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while backend.state().viewed_terminals.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("viewed terminal received");
+            assert_eq!(
+                backend.state().viewed_terminals,
+                vec![(sid.0.to_string(), "msg_command_idle".to_owned())]
+            );
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prompt_does_not_mark_foreign_resumed_terminal_as_viewed() {
+        let backend = MockBackend::new();
+        backend.set_prompt_inbox("msg_own_prompt");
+        let svc = Arc::new(
+            AgentService::new(backend.clone()).with_job_poll_interval(Duration::from_millis(5)),
+        );
+        run_service(svc, backend, |backend, _, cx| async move {
+            initialize(&cx).await?;
+            let sid = request(&cx, NewSessionRequest::new(test_cwd()))
+                .await?
+                .session_id;
+            let session = || dto::SessionRef {
+                sessionID: sid.0.to_string(),
+            };
+
+            backend.push(dto::SessionEvent::ExecutionStarted(session()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_own_prompt".into(),
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session())),
+                message_id: "msg_own_idle".into(),
+            });
+
+            backend.push(dto::SessionEvent::ExecutionStarted(session()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_foreign_prompt".into(),
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session())),
+                message_id: "msg_foreign_idle".into(),
+            });
+
+            backend.push(dto::SessionEvent::InboxEnqueued(dto::InboxEnqueued {
+                inboxID: "msg_foreign_synthetic".into(),
+                sessionID: Some(sid.0.to_string()),
+                item: Some(dto::InboxEventItem {
+                    kind: Some("synthetic".into()),
+                    payload: Some(dto::InboxPayload {
+                        text: Some("foreign background result".into()),
+                        files: None,
+                    }),
+                }),
+            }));
+            backend.push(dto::SessionEvent::ExecutionStarted(session()));
+            backend.push(dto::SessionEvent::InboxDelivered(dto::InboxDelivered {
+                inboxID: "msg_foreign_synthetic".into(),
+                sessionID: sid.0.to_string(),
+            }));
+            backend.push(dto::SessionEvent::TerminalRecord {
+                event: Box::new(dto::SessionEvent::ExecutionSucceeded(session())),
+                message_id: "msg_foreign_synthetic_idle".into(),
+            });
+
+            let response = request(&cx, text_prompt(sid.clone(), "local prompt")).await?;
+            assert_eq!(response.stop_reason, acp::StopReason::EndTurn);
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(backend.state().viewed_terminals.is_empty());
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn local_turn_shows_external_prompt_once_at_delivery() {
         let backend = MockBackend::new();
         backend.set_prompt_inbox("msg_own_prompt");
