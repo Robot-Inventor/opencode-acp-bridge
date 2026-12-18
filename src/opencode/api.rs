@@ -696,9 +696,9 @@ impl OpencodeClient {
         self.directory_catalog("/model/default", directory).await
     }
 
-    pub async fn config(&self) -> Result<Vec<Value>, ApiError> {
-        let url = self.endpoint_url("/config");
-        self.send_json(Method::GET, url, None).await
+    pub async fn info(&self) -> Result<(), ApiError> {
+        let url = self.endpoint_url("/info");
+        self.send_unit(Method::GET, url, None).await
     }
 
     pub async fn config_in(&self, directory: &str) -> Result<Vec<Value>, ApiError> {

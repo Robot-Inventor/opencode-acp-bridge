@@ -87,7 +87,7 @@ To pin a specific server instead, pass the URL and password explicitly:
 
 A present-but-broken service file is surfaced as-is (never masked by the env
 fallback). The server is probed
-at `initialize` (`GET /api/config`) and failures are classified — unreachable,
+at `initialize` (`GET /api/info`) and failures are classified — unreachable,
 credentials rejected, HTTP status — with the connection source named in the
 message.
 

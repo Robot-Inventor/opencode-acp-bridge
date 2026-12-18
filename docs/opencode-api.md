@@ -51,6 +51,7 @@ Official `opencode acp` behavior was source-checked against the v2.5.1 tag
 | Skills | `GET /api/skill?location[directory]=<cwd>` | → `{location, data: Skill.Info[]}`; `Skill.Info = {id, name, description?, autoinvoke?, path, content}` (description optional, `name`/`id`/`path`/`content` required) |
 | Models | `GET /api/model` | → `{data: [{id, modelID, providerID, name}…]}` |
 | Providers | `GET /api/provider` | → `{data: [{id, name, activation, package, settings}…]}` |
+| Info | `GET /api/info` | → `{version, pid, hostname?, urls, paths: {tmp}, capabilities?}` (openapi `ServerInfo`); global server info — the connection probe hits this because it boots no Location |
 | Config | `GET /api/config` | → config documents array |
 | MCP add | `PUT /api/experimental/mcp/{server}` | (dev calls this `POST /mcp`) |
 | Client MCP attach | `GET /api/experimental/client-mcp?name=…&location[directory]=…` | WebSocket upgrade; one JSON-RPC message per text frame; the client hosts the server's tools while the socket stays open; `name` must match `^[a-zA-Z0-9_-]+$`; Basic auth. The bridge captures these coordinates at attach time (a supervisor restart on another port/password re-attaches at the next session setup) and speaks plain `ws://` only — `https` attach gets no client MCP tools yet |

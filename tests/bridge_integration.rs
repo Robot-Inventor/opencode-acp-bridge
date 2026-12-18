@@ -41,7 +41,7 @@ fn init_tracing() {
 
 async fn scratch_client() -> OpencodeClient {
     let client = OpencodeClient::new(SCRATCH, SCRATCH_PASSWORD).expect("valid scratch URL");
-    client.config().await.unwrap_or_else(|e| {
+    client.info().await.unwrap_or_else(|e| {
         panic!(
             "scratch server {SCRATCH} unreachable (restart per docs/opencode-api.md recipe): {e}"
         )
@@ -1023,7 +1023,7 @@ async fn wave5_aft_image_passthrough_e2e() {
 
     let client = OpencodeClient::new(&url, &password).expect("valid aft server URL");
     client
-        .config()
+        .info()
         .await
         .unwrap_or_else(|e| panic!("aft server {url} unreachable: {e}"));
 

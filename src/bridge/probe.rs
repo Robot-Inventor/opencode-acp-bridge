@@ -48,23 +48,35 @@ pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
 }
 
 pub async fn probe_server(client: &OpencodeClient, url: &str) -> Result<(), ProbeError> {
-    client
-        .config()
-        .await
-        .map(|_| ())
-        .map_err(|e| classify_probe_error(url, &e))
+    client.info().await.map_err(|e| classify_probe_error(url, &e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opencode::api::tests::mock_server;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn probe_pings_the_global_info_endpoint() {
+        let (client, server) = mock_server(vec![(
+            "GET /api/info HTTP/1.1".into(),
+            Some(r#"{"hostname":"127.0.0.1","version":"2.6.1"}"#.into()),
+        )])
+        .await;
+
+        probe_server(&client, "http://127.0.0.1:44041")
+            .await
+            .expect("probe succeeds");
+
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn transport_error_is_unreachable() {
         let err = ApiError::Transport {
             method: "GET".into(),
-            path: "/api/config".into(),
+            path: "/api/info".into(),
             source: crate::opencode::api::tests::connect_error().await,
         };
         let e = classify_probe_error("http://127.0.0.1:1", &err);
@@ -79,7 +91,7 @@ mod tests {
         let err = ApiError::Http {
             status: 401,
             method: "GET".into(),
-            path: "/api/config".into(),
+            path: "/api/info".into(),
             body: json!({"_tag": "UnauthorizedError"}).to_string(),
         };
         match classify_probe_error("http://h:1", &err) {
@@ -93,7 +105,7 @@ mod tests {
         let err = ApiError::Http {
             status: 500,
             method: "GET".into(),
-            path: "/api/config".into(),
+            path: "/api/info".into(),
             body: "boom".into(),
         };
         match classify_probe_error("http://h:1", &err) {
@@ -106,7 +118,7 @@ mod tests {
     fn decode_failure_is_other() {
         let err = ApiError::Decode {
             method: "GET".into(),
-            path: "/api/config".into(),
+            path: "/api/info".into(),
             source: serde_json::from_str::<u32>("nope").expect_err("invalid json"),
         };
         match classify_probe_error("http://h:1", &err) {
