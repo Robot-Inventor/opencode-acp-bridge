@@ -287,7 +287,7 @@ impl Recovery {
                 if !self.terminal.insert(message_id.clone()) {
                     return None;
                 }
-                if let Some(id) = crate::acp::updates::event_session_id(event) {
+                if let Some(id) = event.session_id() {
                     self.clear_executing(id);
                 }
             }
@@ -398,7 +398,7 @@ impl Recovery {
                         self.recovered_running.insert(session.sessionID.clone());
                     }
                     SessionEvent::TerminalRecord { event, message_id } => {
-                        if let Some(id) = crate::acp::updates::event_session_id(event) {
+                        if let Some(id) = event.session_id() {
                             self.recovered_execution
                                 .insert(id.to_owned(), (time, message_id.clone()));
                         }
@@ -479,6 +479,15 @@ impl Recovery {
         let mut records = Vec::new();
         let mut cursor = None;
         let mut seen = HashSet::new();
+        let changed = |value: &Value| {
+            ["created", "streamed", "ran", "completed"]
+                .iter()
+                .any(|field| {
+                    value["time"][*field]
+                        .as_u64()
+                        .is_some_and(|time| time >= since)
+                })
+        };
         'pages: loop {
             let page = retry("messages", session, backoff_base, || async {
                 Ok(client.message_page(session, cursor.as_deref()).await?)
@@ -502,15 +511,6 @@ impl Recovery {
                 {
                     break 'pages;
                 }
-                let changed = |value: &Value| {
-                    ["created", "streamed", "ran", "completed"]
-                        .iter()
-                        .any(|field| {
-                            value["time"][*field]
-                                .as_u64()
-                                .is_some_and(|time| time >= since)
-                        })
-                };
                 if !changed(&raw)
                     && !raw["content"]
                         .as_array()
@@ -782,8 +782,8 @@ impl Recovery {
 fn session_id(event: &SessionEvent) -> Option<&str> {
     match event {
         SessionEvent::SessionCreated(created) => created.sessionID.as_deref(),
-        SessionEvent::TerminalRecord { event, .. } => crate::acp::updates::event_session_id(event),
-        event => crate::acp::updates::event_session_id(event),
+        SessionEvent::TerminalRecord { event, .. } => event.session_id(),
+        event => event.session_id(),
     }
 }
 

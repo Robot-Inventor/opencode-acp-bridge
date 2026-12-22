@@ -3,7 +3,7 @@ use std::process::Stdio;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+use tokio_tungstenite::tungstenite::protocol::Message;
 
 use super::{PipeEnd, Socket, StdioServer};
 
@@ -192,26 +192,13 @@ pub(super) async fn pipe(name: &str, child: &mut McpChild, socket: &mut Socket) 
                         break PipeEnd::Child;
                     }
                 }
-                Some(Ok(Message::Ping(payload))) => {
-                    if sink.send(Message::Pong(payload)).await.is_err() {
-                        break PipeEnd::Socket;
+                frame => {
+                    if let Some(end) =
+                        super::handle_socket_frame(name, frame, &mut sink).await
+                    {
+                        break end;
                     }
                 }
-                Some(Ok(Message::Close(frame))) => {
-                    let close = frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned()));
-                    tracing::info!(
-                        server = %name,
-                        ?close,
-                        "opencode closed the client MCP socket; its tools are withdrawn"
-                    );
-                    break PipeEnd::Socket;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    tracing::warn!(server = %name, %error, "the client MCP socket failed");
-                    break PipeEnd::Socket;
-                }
-                None => break PipeEnd::Socket,
             },
         }
     };

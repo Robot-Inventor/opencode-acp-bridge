@@ -88,16 +88,15 @@ fn has_visible_entity(
     older: &[MessageRecord],
     project: impl Fn(&[MessageRecord]) -> Vec<SessionUpdate>,
 ) -> bool {
+    let end = older
+        .iter()
+        .position(|record| record.kind == "idle")
+        .unwrap_or(older.len());
     let mut timeline = Timeline::default();
-    for record in older.iter().take_while(|record| record.kind != "idle") {
-        for update in project(std::slice::from_ref(record)) {
-            timeline.observe(&update);
-        }
-        if timeline.changed {
-            return true;
-        }
+    for update in project(&older[..end]) {
+        timeline.observe(&update);
     }
-    false
+    timeline.changed
 }
 
 #[derive(Default)]

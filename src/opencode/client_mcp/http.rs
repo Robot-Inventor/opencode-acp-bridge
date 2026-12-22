@@ -192,12 +192,7 @@ impl HttpRelay {
                 if event.data.trim().is_empty() {
                     continue;
                 }
-                let answer = serde_json::from_str::<Value>(&event.data).ok();
-                if let Some(value) = &answer
-                    && method == "initialize"
-                {
-                    self.remember_protocol(value);
-                }
+                let answer = self.json_for_answer(&event.data, method);
                 let answered = answer
                     .as_ref()
                     .is_some_and(|value| answers(value, request_id));
@@ -219,27 +214,31 @@ impl HttpRelay {
             }
             return Ok(Vec::new());
         }
-        let reply = serde_json::from_str::<Value>(&body);
-        if let Ok(value) = &reply
-            && method == "initialize"
-        {
-            self.remember_protocol(value);
-        }
-        match &reply {
-            Ok(value) if request_id.is_none() || answers(value, request_id) => {}
-            Ok(_) => {
-                return Err(anyhow::anyhow!(
-                    "the MCP server answered a request with another message"
-                ));
+        let reply = self.json_for_answer(&body, method);
+        if request_id.is_some() {
+            match &reply {
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "the MCP server answered with a non-JSON body"
+                    ));
+                }
+                Some(value) if !answers(value, request_id) => {
+                    return Err(anyhow::anyhow!(
+                        "the MCP server answered a request with another message"
+                    ));
+                }
+                Some(_) => {}
             }
-            Err(_) if request_id.is_some() => {
-                return Err(anyhow::anyhow!(
-                    "the MCP server answered with a non-JSON body"
-                ));
-            }
-            Err(_) => {}
         }
         Ok(vec![body])
+    }
+
+    fn json_for_answer(&self, data: &str, method: &str) -> Option<Value> {
+        let value = serde_json::from_str::<Value>(data).ok()?;
+        if method == "initialize" {
+            self.remember_protocol(&value);
+        }
+        Some(value)
     }
 
     fn remember_protocol(&self, value: &Value) {

@@ -124,30 +124,25 @@ fn step_tokens(step: &dto::MessageRecord) -> f64 {
 
 fn turn_steps(history: &[dto::MessageRecord], message_index: usize) -> Vec<&dto::MessageRecord> {
     let end = message_index + 1;
-    let start = (input_index(history, end) + 1) as usize;
-    history[start..end]
-        .iter()
-        .filter(|record| record.kind == "assistant")
-        .collect()
-}
-
-fn input_index(history: &[dto::MessageRecord], end: usize) -> isize {
     let legacy = history.iter().all(|record| record.kind != "idle");
-    let mut input: isize = -1;
+    let mut start = 0;
     for index in (0..end).rev() {
         let record = &history[index];
         if record.kind == "idle" {
-            return input;
+            break;
         }
         if record.kind != "user" && record.kind != "synthetic" {
             continue;
         }
+        start = index + 1;
         if legacy {
-            return index as isize;
+            break;
         }
-        input = index as isize;
     }
-    input
+    history[start..end]
+        .iter()
+        .filter(|record| record.kind == "assistant")
+        .collect()
 }
 
 #[cfg(test)]

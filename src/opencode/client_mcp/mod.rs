@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::opencode::api::AUTH_USER;
@@ -215,13 +216,12 @@ impl ClientMcpRegistry {
             .filter(|key| key.0 == directory && !declared.contains(key.1.as_str()))
             .cloned()
             .collect();
-        for key in stale {
-            tracing::info!(name = %key.1, directory = %key.0, "client MCP server no longer declared; detaching");
-            if let Some(entry) = attached.remove(&key) {
-                self.stop(entry).await;
-                tracing::debug!(name = %key.1, directory = %key.0, "client MCP server detached");
-            }
-        }
+        self.detach_entries(
+            &mut attached,
+            stale,
+            "client MCP server no longer declared; detaching",
+        )
+        .await;
         for (server, sender) in servers {
             let key = (directory.to_string(), server.name().to_string());
             let target = Target {
@@ -276,9 +276,23 @@ impl ClientMcpRegistry {
             .filter(|key| key.0 == directory)
             .cloned()
             .collect();
+        self.detach_entries(
+            &mut attached,
+            keys,
+            "no sessions remain in the directory; detaching client MCP server",
+        )
+        .await;
+    }
+
+    async fn detach_entries(
+        &self,
+        attached: &mut HashMap<(String, String), Attached>,
+        keys: Vec<(String, String)>,
+        reason: &str,
+    ) {
         for key in keys {
             if let Some(entry) = attached.remove(&key) {
-                tracing::info!(name = %key.1, directory = %key.0, "no sessions remain in the directory; detaching client MCP server");
+                tracing::info!(name = %key.1, directory = %key.0, "{reason}");
                 self.stop(entry).await;
             }
         }
@@ -321,14 +335,13 @@ impl ClientMcpRegistry {
                 // The child is only spawned once a socket exists, so an
                 // unreachable opencode never leaves it running with undrained
                 // pipes; a broken command then fails inside the pump.
-                let child = match &socket {
-                    Some(_) => {
-                        Some(McpChild::spawn(server, &target.directory).map_err(|error| {
-                            anyhow::anyhow!("spawning {}: {error}", server.command.display())
-                        })?)
-                    }
-                    None => None,
-                };
+                let child = socket
+                    .as_ref()
+                    .map(|_| McpChild::spawn(server, &target.directory))
+                    .transpose()
+                    .map_err(|error| {
+                        anyhow::anyhow!("spawning {}: {error}", server.command.display())
+                    })?;
                 tokio::spawn(pump_stdio(target.clone(), server.clone(), socket, child))
             }
             ClientServer::Http(server) => {
@@ -398,7 +411,10 @@ fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<re
 struct ReconnectBudget(u32);
 
 impl ReconnectBudget {
-    async fn open(&mut self, target: &Target) -> Option<Socket> {
+    async fn next(&mut self, target: &Target, initial: &mut Option<Socket>) -> Option<Socket> {
+        if let Some(socket) = initial.take() {
+            return Some(socket);
+        }
         while self.0 > 0 {
             self.0 -= 1;
             tokio::time::sleep(RECONNECT_DELAY).await;
@@ -434,12 +450,8 @@ async fn pump_stdio(
 ) {
     let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
-        let mut current = match socket.take() {
-            Some(socket) => socket,
-            None => match budget.open(&target).await {
-                Some(socket) => socket,
-                None => break,
-            },
+        let Some(mut current) = budget.next(&target, &mut socket).await else {
+            break;
         };
         if child.is_none() {
             child = match McpChild::spawn(&server, &target.directory) {
@@ -467,12 +479,8 @@ async fn pump_stdio(
 async fn pump_http(target: Target, server: HttpServer, mut socket: Option<Socket>) {
     let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
-        let mut current = match socket.take() {
-            Some(socket) => socket,
-            None => match budget.open(&target).await {
-                Some(socket) => socket,
-                None => break,
-            },
+        let Some(mut current) = budget.next(&target, &mut socket).await else {
+            break;
         };
         let opened = tokio::time::Instant::now();
         let relay = Arc::new(HttpRelay::new(&server));
@@ -490,12 +498,8 @@ async fn pump_acp(
 ) {
     let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
-        let mut current = match socket.take() {
-            Some(socket) => socket,
-            None => match budget.open(&target).await {
-                Some(socket) => socket,
-                None => break,
-            },
+        let Some(mut current) = budget.next(&target, &mut socket).await else {
+            break;
         };
         let opened = tokio::time::Instant::now();
         let relay = Arc::new(acp::AcpRelay::new(
@@ -516,6 +520,43 @@ pub(crate) enum PipeEnd {
 type Exchange =
     Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<String>, serde_json::Value>> + Send + Sync>;
 
+type SocketFrame = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
+
+async fn handle_socket_frame<S>(
+    name: &str,
+    frame: SocketFrame,
+    sink: &mut S,
+) -> Option<PipeEnd>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    match frame {
+        Some(Ok(Message::Ping(payload))) => sink
+            .send(Message::Pong(payload))
+            .await
+            .is_err()
+            .then_some(PipeEnd::Socket),
+        Some(Ok(Message::Close(frame))) => {
+            let close = frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned()));
+            tracing::info!(
+                server = %name,
+                ?close,
+                "opencode closed the client MCP socket; its tools are withdrawn"
+            );
+            Some(PipeEnd::Socket)
+        }
+        Some(Ok(_)) => None,
+        Some(Err(error)) => {
+            tracing::warn!(server = %name, %error, "the client MCP socket failed");
+            Some(PipeEnd::Socket)
+        }
+        None => Some(PipeEnd::Socket),
+    }
+}
+
 async fn relay_socket(
     name: &str,
     request_label: &'static str,
@@ -526,7 +567,6 @@ async fn relay_socket(
     >,
 ) -> PipeEnd {
     use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
     let (mut sink, mut stream) = socket.split();
     let (outbound, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -565,26 +605,11 @@ async fn relay_socket(
                             }
                         });
                     }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            break PipeEnd::Socket;
+                    frame => {
+                        if let Some(end) = handle_socket_frame(name, frame, &mut sink).await {
+                            break end;
                         }
                     }
-                    Some(Ok(Message::Close(frame))) => {
-                        let close = frame.map(|CloseFrame { code, reason }| (code, reason.as_str().to_owned()));
-                        tracing::info!(
-                            server = %name,
-                            ?close,
-                            "opencode closed the client MCP socket; its tools are withdrawn"
-                        );
-                        break PipeEnd::Socket;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        tracing::warn!(server = %name, %error, "the client MCP socket failed");
-                        break PipeEnd::Socket;
-                    }
-                    None => break PipeEnd::Socket,
                 }
             }
             Some(reply) = replies.recv() => {

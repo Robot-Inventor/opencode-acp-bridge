@@ -125,17 +125,21 @@ fn spawn_daemon() -> Result<(), String> {
 }
 
 async fn probe_candidate(url: String, password: String) -> Result<(), ProbeError> {
-    let client = OpencodeClient::new(&url, &password).map_err(|e| match e {
-        ApiError::BadBase { given, detail } => ProbeError::Other {
-            url: given,
-            detail: format!("invalid server URL: {detail}"),
-        },
-        e => ProbeError::Other {
-            url: url.clone(),
-            detail: e.to_string(),
+    let client = OpencodeClient::new(&url, &password).map_err(|e| ProbeError::Other {
+        url: url.clone(),
+        detail: match e {
+            ApiError::BadBase { detail, .. } => format!("invalid server URL: {detail}"),
+            e => e.to_string(),
         },
     })?;
     probe_server(&client, &url).await
+}
+
+fn registration_password(reg: &Registration, cfg: Option<&ConnectionConfig>) -> String {
+    reg.password
+        .clone()
+        .or_else(|| cfg.map(|cfg| cfg.password.clone()))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -317,10 +321,7 @@ impl Supervisor {
 
         let (poll, budget) = self.io.start_timing();
         if let Some(reg) = self.io.read_registration() {
-            let password = reg
-                .password
-                .or_else(|| cfg.as_ref().map(|c| c.password.clone()))
-                .unwrap_or_default();
+            let password = registration_password(&reg, cfg.as_ref());
             if matches!(
                 timeout_at(
                     (Instant::now() + Duration::from_secs(2)).min(deadline),
@@ -345,11 +346,7 @@ impl Supervisor {
 
         loop {
             if let Some(reg) = self.io.read_registration() {
-                let password = reg
-                    .password
-                    .clone()
-                    .or_else(|| cfg.as_ref().map(|c| c.password.clone()))
-                    .unwrap_or_default();
+                let password = registration_password(&reg, cfg.as_ref());
                 match timeout_at(deadline, self.io.probe(&reg.url, &password)).await {
                     Ok(Ok(())) => {
                         return self.adopt(ConnectionConfig {

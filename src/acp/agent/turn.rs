@@ -6,6 +6,24 @@ struct PromptStream {
 }
 
 impl AgentService {
+    pub(super) fn spawn_turn(
+        self: &Arc<Self>,
+        req: acp::PromptRequest,
+        responder: PromptResponder,
+        cx: ConnectionTo<Client>,
+    ) -> Result<(), AcpError> {
+        let svc = Arc::clone(self);
+        let session_id = req.session_id.clone();
+        let task_cx = cx.clone();
+        cx.spawn(async move {
+            let mut terminal_to_view = None;
+            svc.run_prompt(req, responder, task_cx, &mut terminal_to_view)
+                .await?;
+            view_terminal_after(terminal_to_view, &session_id).await;
+            Ok(())
+        })
+    }
+
     pub(super) async fn steer(
         self: &Arc<Self>,
         req: acp::PromptRequest,
@@ -101,7 +119,7 @@ impl AgentService {
                         dto::SessionEvent::StreamDisconnected => return Ok(Some(failed.clone())),
                         event => event,
                     };
-                    if updates::event_session_id(event) != Some(session_id) {
+                    if event.session_id() != Some(session_id) {
                         continue;
                     }
                     match event {
@@ -133,22 +151,13 @@ impl AgentService {
             {
                 return Ok(Some(no_running_turn));
             }
-            let svc = Arc::clone(self);
-            let cx_task = cx.clone();
-            let turn_session_id = req.session_id.clone();
             let responder = PromptResponder::Steering {
                 started: Some((responder.take().expect("steering responder"), serial)),
                 cancel_epoch,
                 session_id: req.session_id.clone(),
                 cx: cx.clone(),
             };
-            cx.spawn(async move {
-                let mut terminal_to_view = None;
-                svc.run_prompt(req, responder, cx_task, &mut terminal_to_view)
-                    .await?;
-                view_terminal_after(terminal_to_view, &turn_session_id).await;
-                Ok(())
-            })?;
+            self.spawn_turn(req, responder, cx.clone())?;
             Ok::<_, anyhow::Error>(None)
         }
         .await;
@@ -521,7 +530,7 @@ impl AgentService {
                 }
                 event => (event, None),
             };
-            let event_sid = updates::event_session_id(&event).map(str::to_string);
+            let event_sid = event.session_id().map(str::to_string);
             let outcome = updates::stop_update(&event);
             if event_sid.as_deref() == Some(parent_sid) {
                 match &event {

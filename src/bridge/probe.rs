@@ -23,27 +23,23 @@ pub enum ProbeError {
 }
 
 pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
+    let url = url.to_owned();
+    let detail = err.to_string();
     if err.is_connect_transport() {
-        return ProbeError::Unreachable {
-            url: url.into(),
-            detail: err.to_string(),
-        };
+        return ProbeError::Unreachable { url, detail };
     }
     match err.http_status() {
         Some(status @ (401 | 403)) => ProbeError::Auth {
-            url: url.into(),
+            url,
             status,
-            detail: err.to_string(),
+            detail,
         },
         Some(status) => ProbeError::Http {
-            url: url.into(),
+            url,
             status,
-            detail: err.to_string(),
+            detail,
         },
-        None => ProbeError::Other {
-            url: url.into(),
-            detail: err.to_string(),
-        },
+        None => ProbeError::Other { url, detail },
     }
 }
 

@@ -63,39 +63,11 @@ type StreamError = EventStreamError<reqwest::Error>;
 async fn open_event_stream(
     client: &OpencodeClient,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>, ApiError> {
-    let resp = timeout(EVENT_STREAM_OPEN_TIMEOUT, event_response(client))
+    let request = crate::opencode::api::send_request(client.event_request(), "GET", "/api/event");
+    let resp = timeout(EVENT_STREAM_OPEN_TIMEOUT, request)
         .await
         .map_err(|_| ApiError::EventStreamTimeout(EVENT_STREAM_OPEN_TIMEOUT))??;
     Ok(Box::pin(resp.bytes_stream().eventsource()))
-}
-
-async fn event_response(client: &OpencodeClient) -> Result<reqwest::Response, ApiError> {
-    let resp = client
-        .event_request()
-        .send()
-        .await
-        .map_err(|source| ApiError::Transport {
-            method: "GET".to_string(),
-            path: "/api/event".to_string(),
-            source,
-        })?;
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(500)
-            .collect();
-        return Err(ApiError::Http {
-            status,
-            method: "GET".to_string(),
-            path: "/api/event".to_string(),
-            body,
-        });
-    }
-    Ok(resp)
 }
 
 pub(crate) fn backoff(attempt: u32) -> Duration {

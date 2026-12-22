@@ -35,6 +35,12 @@ fn restored_modes(
         .map(|id| acp::SessionModeState::new(id.to_owned(), modes))
 }
 
+fn sorted_pairs<T>(items: &[T], pair: impl Fn(&T) -> (String, String)) -> Vec<(String, String)> {
+    let mut pairs: Vec<_> = items.iter().map(pair).collect();
+    pairs.sort();
+    pairs
+}
+
 const SYSTEM_PROMPT_ENTRY_KEY: &str = "acp-system-prompt";
 
 const MAX_SYSTEM_PROMPT_BYTES: usize = 256 * 1024;
@@ -50,9 +56,6 @@ fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpErro
         }
         _ => return Err(invalid("unsupported systemPrompt mode")),
     }
-    if prompt.content.is_empty() {
-        return Err(invalid("systemPrompt.content must not be empty"));
-    }
     let mut text = String::new();
     for block in &prompt.content {
         match block {
@@ -62,9 +65,6 @@ fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpErro
     }
     if text.is_empty() {
         return Err(invalid("systemPrompt.content must not be empty"));
-    }
-    if text.len() > MAX_SYSTEM_PROMPT_BYTES {
-        return Err(invalid("systemPrompt content exceeds the 256 KiB limit"));
     }
     match serde_json::to_vec(&text) {
         Ok(bytes) if bytes.len() <= MAX_SYSTEM_PROMPT_BYTES => Ok(text),
@@ -108,51 +108,32 @@ impl AgentService {
         let mut declared: Vec<ClientServer> = Vec::new();
         for server in servers {
             let (raw_name, converted) = match server {
-                acp::McpServer::Stdio(stdio) => {
-                    let mut env: Vec<(String, String)> = stdio
-                        .env
-                        .iter()
-                        .map(|env| (env.name.clone(), env.value.clone()))
-                        .collect();
-                    env.sort();
-                    let name = client_mcp::sanitized_server_name(&stdio.name);
-                    (
-                        stdio.name.as_str(),
-                        ClientServer::Stdio(StdioServer {
-                            name: name.clone(),
-                            command: stdio.command.clone(),
-                            args: stdio.args.clone(),
-                            env,
+                acp::McpServer::Stdio(stdio) => (
+                    stdio.name.as_str(),
+                    ClientServer::Stdio(StdioServer {
+                        name: client_mcp::sanitized_server_name(&stdio.name),
+                        command: stdio.command.clone(),
+                        args: stdio.args.clone(),
+                        env: sorted_pairs(&stdio.env, |env| (env.name.clone(), env.value.clone())),
+                    }),
+                ),
+                acp::McpServer::Http(server) => (
+                    server.name.as_str(),
+                    ClientServer::Http(HttpServer {
+                        name: client_mcp::sanitized_server_name(&server.name),
+                        url: server.url.clone(),
+                        headers: sorted_pairs(&server.headers, |header| {
+                            (header.name.clone(), header.value.clone())
                         }),
-                    )
-                }
-                acp::McpServer::Http(server) => {
-                    let mut headers: Vec<(String, String)> = server
-                        .headers
-                        .iter()
-                        .map(|header| (header.name.clone(), header.value.clone()))
-                        .collect();
-                    headers.sort();
-                    let name = client_mcp::sanitized_server_name(&server.name);
-                    (
-                        server.name.as_str(),
-                        ClientServer::Http(HttpServer {
-                            name: name.clone(),
-                            url: server.url.clone(),
-                            headers,
-                        }),
-                    )
-                }
-                acp::McpServer::Acp(server) => {
-                    let name = client_mcp::sanitized_server_name(&server.name);
-                    (
-                        server.name.as_str(),
-                        ClientServer::Acp(AcpServer {
-                            name: name.clone(),
-                            server_id: server.server_id.0.to_string(),
-                        }),
-                    )
-                }
+                    }),
+                ),
+                acp::McpServer::Acp(server) => (
+                    server.name.as_str(),
+                    ClientServer::Acp(AcpServer {
+                        name: client_mcp::sanitized_server_name(&server.name),
+                        server_id: server.server_id.0.to_string(),
+                    }),
+                ),
                 acp::McpServer::Sse(server) => {
                     tracing::info!(name = %server.name, "sse MCP servers are not supported; ignored");
                     continue;
@@ -562,9 +543,7 @@ impl AgentService {
             tracing::info!(session = %req.session_id, "ACP session/close (unknown session — no-op)");
             return responder.respond(acp::CloseSessionResponse::new());
         };
-        entry.begin_cancel();
-        self.cancel_session_work(&req.session_id.0, &entry).await;
-        entry.end_cancel();
+        self.cancel_session(&req.session_id, &entry).await;
         self.reconcile_client_mcp_directory(&entry.cwd).await;
         tracing::info!(session = %req.session_id, "ACP session/close -> unregistered (opencode session kept)");
         responder.respond(acp::CloseSessionResponse::new())
@@ -887,7 +866,8 @@ impl AgentService {
         cwd: Option<&str>,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
-        if self.subagent_supported.load(Ordering::SeqCst) {
+        let subagents = self.subagent_supported.load(Ordering::SeqCst);
+        if subagents {
             let announce_cwd = cwd.unwrap_or_default();
             for child in children {
                 notify(
@@ -905,7 +885,7 @@ impl AgentService {
         for update in updates {
             notify(cx, session_id, update)?;
         }
-        if self.subagent_supported.load(Ordering::SeqCst) {
+        if subagents {
             for child in children {
                 let child_session = acp::SessionId::from(child.session_id.clone());
                 for update in self.replay_updates(&child.records, false, &[], cwd) {
@@ -1085,16 +1065,11 @@ impl AgentService {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
         });
-        let by_id: HashMap<_, _> = children
-            .iter()
-            .enumerate()
-            .map(|(index, child)| (child.id.as_str(), index))
-            .collect();
         let mut calls_by_child = vec![Vec::new(); children.len()];
         let mut fresh_calls = Vec::new();
         for (call_id, continuation) in calls {
             match continuation {
-                Some(id) => match by_id.get(id.as_str()).copied() {
+                Some(id) => match children.iter().position(|child| child.id == id) {
                     Some(index) => calls_by_child[index].push(call_id),
                     None => tracing::warn!(
                         parent = %parent_id,

@@ -246,14 +246,14 @@ fn enum_option(option: &FormOption) -> EnumOption {
 pub fn answer(
     form: &FormInfo,
     content: &BTreeMap<String, ElicitationContentValue>,
-) -> Option<Map<String, Value>> {
+) -> Map<String, Value> {
     let mut out = Map::new();
     for field in &form.fields {
         if let Some(value) = field_answer(field, content) {
             out.insert(field.key().to_string(), value);
         }
     }
-    Some(out)
+    out
 }
 
 fn field_answer(
@@ -598,7 +598,7 @@ mod tests {
             "q1".to_string(),
             ElicitationContentValue::String("hi".into()),
         )]);
-        let answer = answer(&form, &content).expect("accepted content maps");
+        let answer = answer(&form, &content);
         assert_eq!(
             answer.get("q0"),
             Some(&json!("answer")),
@@ -628,7 +628,7 @@ mod tests {
                 ElicitationContentValue::String("z".into()),
             ),
         ]);
-        let answer0 = answer(&form, &content).expect("accepted content maps");
+        let answer0 = answer(&form, &content);
         assert_eq!(answer0.get("q0"), Some(&json!("fast")));
         assert_eq!(answer0.get("q1"), Some(&json!(["x", "z"])));
         let content = BTreeMap::from([
@@ -641,13 +641,13 @@ mod tests {
                 ElicitationContentValue::String("custom".into()),
             ),
         ]);
-        let answers = answer(&form, &content).expect("accepted content maps");
+        let answers = answer(&form, &content);
         assert_eq!(answers.get("q0"), Some(&json!("custom")));
         let content = BTreeMap::from([(
             "q1_custom".to_string(),
             ElicitationContentValue::String("z".into()),
         )]);
-        let answers0 = answer(&form, &content).expect("accepted content maps");
+        let answers0 = answer(&form, &content);
         assert_eq!(answers0.get("q1"), Some(&json!(["z"])));
     }
 
@@ -662,7 +662,7 @@ mod tests {
             ("q1".to_string(), ElicitationContentValue::Boolean(true)),
             ("q2".to_string(), ElicitationContentValue::Integer(4)),
         ]);
-        let answer = answer(&form, &content).expect("accepted content maps");
+        let answer = answer(&form, &content);
         assert_eq!(answer.len(), 2);
         assert_eq!(answer.get("q1"), Some(&json!(true)));
         assert_eq!(answer.get("q2"), Some(&json!(4)));

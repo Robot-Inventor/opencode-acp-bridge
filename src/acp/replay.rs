@@ -7,7 +7,7 @@ use crate::acp::agent::basename_of;
 use crate::dto::{AttachmentFile, MessageRecord, Part, ToolState};
 
 use super::updates::{
-    compaction_marker, single_diff_location, subagent_reference, text_chunk, tool_result_blocks,
+    compaction_marker, completed_tool_fields, subagent_reference, text_chunk, tool_result_blocks,
     tool_update,
 };
 
@@ -47,28 +47,22 @@ pub fn replay_updates(
             "assistant" => {
                 let mut reasoning_ordinal = 0u32;
                 for part in record.content.iter().flatten() {
-                    if matches!(part, Part::Reasoning { .. }) {
+                    let ordinal = if matches!(part, Part::Reasoning { .. }) {
+                        let ordinal = reasoning_ordinal;
                         reasoning_ordinal += 1;
-                        out.extend(assistant_part(
-                            part,
-                            &record.id,
-                            reasoning_ordinal - 1,
-                            no_aft,
-                            plan_supported,
-                            children,
-                            cwd,
-                        ));
+                        ordinal
                     } else {
-                        out.extend(assistant_part(
-                            part,
-                            &record.id,
-                            0,
-                            no_aft,
-                            plan_supported,
-                            children,
-                            cwd,
-                        ));
-                    }
+                        0
+                    };
+                    out.extend(assistant_part(
+                        part,
+                        &record.id,
+                        ordinal,
+                        no_aft,
+                        plan_supported,
+                        children,
+                        cwd,
+                    ));
                 }
             }
             "idle" | "model-switched" => continue,
@@ -119,30 +113,25 @@ pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<
 fn compaction_replay_update(record: &MessageRecord, supported: bool) -> Option<SessionUpdate> {
     use agent_client_protocol::v1::schema::{CompactionStatus, CompactionUpdate};
 
-    match record.status.as_deref() {
-        Some("completed") => {
-            if supported {
-                let mut update =
-                    CompactionUpdate::new(record.id.clone(), CompactionStatus::Completed);
-                if let Some(text) = record.summary.as_deref().filter(|t| !t.is_empty()) {
-                    update = update
-                        .summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
-                }
-                Some(SessionUpdate::CompactionUpdate(update))
-            } else {
-                Some(compaction_replay_marker(record))
-            }
+    let status = record.status.as_deref()?;
+    if !matches!(status, "completed" | "failed") {
+        return None;
+    }
+    if !supported {
+        return Some(compaction_replay_marker(record));
+    }
+    if status == "completed" {
+        let mut update = CompactionUpdate::new(record.id.clone(), CompactionStatus::Completed);
+        if let Some(text) = record.summary.as_deref().filter(|t| !t.is_empty()) {
+            update = update.summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
         }
-        Some("failed") => Some(if supported {
-            let mut update = CompactionUpdate::new(record.id.clone(), CompactionStatus::Failed);
-            if let Some(message) = record.error.as_ref().and_then(|e| e.message.as_deref()) {
-                update = update.error(message.to_string());
-            }
-            SessionUpdate::CompactionUpdate(update)
-        } else {
-            compaction_replay_marker(record)
-        }),
-        _ => None,
+        Some(SessionUpdate::CompactionUpdate(update))
+    } else {
+        let mut update = CompactionUpdate::new(record.id.clone(), CompactionStatus::Failed);
+        if let Some(message) = record.error.as_ref().and_then(|e| e.message.as_deref()) {
+            update = update.error(message.to_string());
+        }
+        Some(SessionUpdate::CompactionUpdate(update))
     }
 }
 
@@ -241,13 +230,7 @@ fn tool_part(
                 no_aft,
                 cwd,
             );
-            let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
-            if let Some(loc) = single_diff_location(&blocks) {
-                fields = fields.locations(vec![loc]);
-            }
-            if !blocks.is_empty() {
-                fields = fields.content(Some(blocks));
-            }
+            let fields = completed_tool_fields(blocks, false);
             out.push(tool_update_for_child(id, fields, child));
             if let Some(plan) = super::updates::plan_update_of(name, Some(input), plan_supported) {
                 out.push(plan);

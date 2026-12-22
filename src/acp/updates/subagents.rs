@@ -8,9 +8,7 @@ use agent_client_protocol::v1::schema::{
 
 use crate::dto;
 
-use super::{
-    MappingState, compaction_marker, event_session_id, text_chunk, to_updates, to_updates_annotated,
-};
+use super::{MappingState, compaction_marker_for, text_chunk, to_updates, to_updates_annotated};
 
 pub const SUBAGENT_META_KEY: &str = "subagent_session_info";
 
@@ -148,16 +146,9 @@ pub struct ChildTrack {
     card_settled: bool,
 }
 
-fn record_counted(
-    set: &mut std::collections::HashSet<String>,
-    entries: &mut usize,
-    id: &str,
-) -> usize {
+fn record_counted(set: &mut std::collections::HashSet<String>, entries: &mut usize, id: &str) {
     if set.insert(id.to_string()) {
         *entries += 1;
-        1
-    } else {
-        0
     }
 }
 
@@ -170,12 +161,12 @@ impl ChildTrack {
         }
     }
 
-    pub fn record_message(&mut self, id: &str) -> usize {
-        record_counted(&mut self.counted_messages, &mut self.entries, id)
+    pub fn record_message(&mut self, id: &str) {
+        record_counted(&mut self.counted_messages, &mut self.entries, id);
     }
 
-    pub fn record_tool(&mut self, id: &str) -> usize {
-        record_counted(&mut self.counted_tools, &mut self.entries, id)
+    pub fn record_tool(&mut self, id: &str) {
+        record_counted(&mut self.counted_tools, &mut self.entries, id);
     }
 
     pub fn push_card_line(&mut self, label: String) {
@@ -209,19 +200,23 @@ impl ChildTrack {
         self.announced_start = Some(start);
     }
 
+    fn attach_call(&mut self, call_id: &str) {
+        self.parent_call = Some(call_id.to_string());
+        self.active_call = Some(call_id.to_string());
+        self.mark_announced(self.entries);
+    }
+
     pub fn buffer(&mut self, event: dto::SessionEvent) -> bool {
-        if self.pending.len() >= PENDING_CAP {
+        let full = self.pending.len() >= PENDING_CAP;
+        if full {
             tracing::warn!(
                 child = %self.child_id,
                 "subagent pending buffer full — dropping oldest buffered child event"
             );
             self.pending.pop_front();
-            self.pending.push_back(event);
-            false
-        } else {
-            self.pending.push_back(event);
-            true
         }
+        self.pending.push_back(event);
+        !full
     }
 
     pub fn drain(&mut self) -> Vec<dto::SessionEvent> {
@@ -308,6 +303,12 @@ impl SubagentTracker {
         self.unpaired_calls.retain(|c| c.call_id != call_id);
     }
 
+    fn take_unpaired(&mut self, matches: impl FnMut(&UnpairedCall) -> bool) -> Option<String> {
+        let index = self.unpaired_calls.iter().position(matches)?;
+        let call = self.unpaired_calls.remove(index).expect("indexed entry");
+        Some(call.call_id)
+    }
+
     pub fn mark_child_finished(&mut self, child_id: &str, end: ChildEnd) -> Option<Settle> {
         let track = self.children.get_mut(child_id)?;
         if track.finished.is_some() {
@@ -350,13 +351,10 @@ impl SubagentTracker {
             }
             return (None, None);
         }
-        track.parent_call = Some(call_id.to_string());
-        track.active_call = Some(call_id.to_string());
         if track.title.is_empty() {
             track.title = title.to_string();
         }
-        let start = track.entries;
-        track.mark_announced(start);
+        track.attach_call(call_id);
         let settle = match track.finished {
             Some(end) if !track.card_settled => {
                 track.card_settled = true;
@@ -379,6 +377,13 @@ impl SubagentTracker {
         {
             return None;
         }
+        let matched_call = self
+            .take_unpaired(|c| {
+                c.candidate
+                    .as_ref()
+                    .is_some_and(|(child, _)| child == child_id)
+            })
+            .or_else(|| self.take_unpaired(|c| c.candidate.is_none()));
         let track = self
             .children
             .entry(child_id.to_string())
@@ -386,41 +391,11 @@ impl SubagentTracker {
         if track.title.is_empty() {
             track.title = title.to_string();
         }
-        let candidate_call = self
-            .unpaired_calls
-            .iter()
-            .position(|c| {
-                c.candidate
-                    .as_ref()
-                    .is_some_and(|(child, _)| child == child_id)
-            })
-            .map(|index| {
-                self.unpaired_calls
-                    .remove(index)
-                    .expect("indexed entry")
-                    .call_id
-            });
-        let matched_call = match candidate_call {
-            Some(call_id) => Some(call_id),
-            None => self
-                .unpaired_calls
-                .iter()
-                .position(|c| c.candidate.is_none())
-                .map(|index| {
-                    self.unpaired_calls
-                        .remove(index)
-                        .expect("indexed entry")
-                        .call_id
-                }),
-        };
         match matched_call {
             Some(call_id) => {
                 self.call_to_child
                     .insert(call_id.clone(), child_id.to_string());
-                track.parent_call = Some(call_id.clone());
-                track.active_call = Some(call_id.clone());
-                let start = track.entries;
-                track.mark_announced(start);
+                track.attach_call(&call_id);
                 Some((child_id.to_string(), call_id))
             }
             None => {
@@ -504,14 +479,7 @@ pub fn track_event(
             let title = created.title.clone().unwrap_or_default();
             match tracker.pair_created(child_id, &title) {
                 Some((child_id, call_id)) if !call_id.is_empty() => {
-                    let meta = tracker
-                        .child(&child_id)
-                        .expect("paired child tracked")
-                        .meta_open();
-                    TrackerOutcome {
-                        announce: Some((child_id, call_id, meta)),
-                        ..TrackerOutcome::default()
-                    }
+                    announce_outcome(tracker, child_id, call_id)
                 }
                 _ => TrackerOutcome::default(),
             }
@@ -569,7 +537,7 @@ pub fn track_event(
         dto::SessionEvent::ExecutionSucceeded(_)
         | dto::SessionEvent::ExecutionFailed(_)
         | dto::SessionEvent::ExecutionInterrupted(_) => {
-            let Some(sid) = event_session_id(event) else {
+            let Some(sid) = event.session_id() else {
                 return TrackerOutcome::default();
             };
             let Some(end) = child_end_of(event) else {
@@ -595,12 +563,15 @@ fn pair_from_input(
     else {
         return TrackerOutcome::default();
     };
-    let title = spawner_display_title("subagent", Some(input));
-    let observed_spawner = tracker
+    let Some(unpaired) = tracker
         .unpaired_calls
         .iter()
-        .any(|c| c.call_id == call_id);
-    if observed_spawner && tracker.is_verified_child(child) {
+        .position(|c| c.call_id == call_id)
+    else {
+        return TrackerOutcome::default();
+    };
+    let title = spawner_display_title("subagent", Some(input));
+    if tracker.is_verified_child(child) {
         return pair_announce(tracker, call_id, child, Some(&title));
     }
     // Tool input is model-authored and published before the server validates
@@ -608,13 +579,7 @@ fn pair_from_input(
     // spawner call: routing and permission forwarding stay disabled until a
     // verified origin (a session.created for this parent, a replayed server
     // child list, or the running tool's own progress) confirms the pairing.
-    if let Some(entry) = tracker
-        .unpaired_calls
-        .iter_mut()
-        .find(|c| c.call_id == call_id)
-    {
-        entry.candidate = Some((child.to_string(), title));
-    }
+    tracker.unpaired_calls[unpaired].candidate = Some((child.to_string(), title));
     TrackerOutcome::default()
 }
 
@@ -653,6 +618,21 @@ fn terminal_call(tracker: &mut SubagentTracker, id: &str) -> TrackerOutcome {
     }
 }
 
+fn announce_outcome(
+    tracker: &SubagentTracker,
+    child_id: String,
+    call_id: String,
+) -> TrackerOutcome {
+    let meta = tracker
+        .child(&child_id)
+        .expect("paired child tracked")
+        .meta_open();
+    TrackerOutcome {
+        announce: Some((child_id, call_id, meta)),
+        ..TrackerOutcome::default()
+    }
+}
+
 fn pair_announce(
     tracker: &mut SubagentTracker,
     call_id: &str,
@@ -667,17 +647,10 @@ fn pair_announce(
         .unwrap_or_default();
     let (announce, settle) = tracker.pair_direct(call_id, child, &title);
     match announce {
-        Some((child_id, call_id)) => {
-            let meta = tracker
-                .child(&child_id)
-                .expect("paired child tracked")
-                .meta_open();
-            TrackerOutcome {
-                announce: Some((child_id, call_id, meta)),
-                settle,
-                ..TrackerOutcome::default()
-            }
-        }
+        Some((child_id, call_id)) => TrackerOutcome {
+            settle,
+            ..announce_outcome(tracker, child_id, call_id)
+        },
         None => TrackerOutcome {
             reference_only: Some((child.to_string(), call_id.to_string())),
             settle,
@@ -718,33 +691,11 @@ pub fn to_child_updates(
             track.record_message(&d.base.assistantMessageID);
             (to_updates(event, state), None)
         }
-        dto::SessionEvent::CompactionStarted(c) => (
-            vec![compaction_marker(
-                "started",
-                c.inputID.as_ref(),
-                c.reason.as_ref(),
-                None,
-            )],
-            None,
-        ),
-        dto::SessionEvent::CompactionEnded(c) => (
-            vec![compaction_marker(
-                "ended",
-                c.inputID.as_ref(),
-                c.reason.as_ref(),
-                None,
-            )],
-            None,
-        ),
-        dto::SessionEvent::CompactionFailed(c) => (
-            vec![compaction_marker(
-                "failed",
-                c.inputID.as_ref(),
-                c.reason.as_ref(),
-                c.error.as_ref(),
-            )],
-            None,
-        ),
+        dto::SessionEvent::CompactionStarted(_)
+        | dto::SessionEvent::CompactionEnded(_)
+        | dto::SessionEvent::CompactionFailed(_) => {
+            (compaction_marker_for(event).into_iter().collect(), None)
+        }
         dto::SessionEvent::CompactionDelta(_) => (vec![], None),
         other => (to_updates(other, state), None),
     }

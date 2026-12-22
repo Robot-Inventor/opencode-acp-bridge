@@ -1035,25 +1035,14 @@ impl AgentService {
                     let cancel_epoch = svc
                         .session_entry(&req.session_id)
                         .map_or(0, |entry| entry.cancel_epoch.load(Ordering::Acquire));
-                    let svc = Arc::clone(&svc);
-                    let cx_task = cx.clone();
-                    cx.spawn(async move {
-                        let session_id = req.session_id.clone();
-                        let mut terminal_to_view = None;
-                        svc.run_prompt(
-                            req,
-                            PromptResponder::Client {
-                                responder,
-                                cancel_epoch,
-                            },
-                            cx_task,
-                            &mut terminal_to_view,
-                        )
-                        .await?;
-                        view_terminal_after(terminal_to_view, &session_id).await;
-                        Ok(())
-                    })?;
-                    Ok(())
+                    svc.spawn_turn(
+                        req,
+                        PromptResponder::Client {
+                            responder,
+                            cancel_epoch,
+                        },
+                        cx,
+                    )
                 }
             },
             on_receive_request!(),
@@ -1065,10 +1054,10 @@ impl AgentService {
                             responder: Responder<serde_json::Value>,
                             cx: ConnectionTo<Client>| {
                     let svc = Arc::clone(&svc);
-                    let cx_task = cx.clone();
+                    let task_cx = cx.clone();
                     cx.spawn(async move {
                         let mut responder = Some(responder);
-                        let outcome = svc.steer(req.0, cx_task, &mut responder).await;
+                        let outcome = svc.steer(req.0, task_cx, &mut responder).await;
                         match (responder, outcome) {
                             (Some(responder), Ok(Some(outcome))) => responder.respond(outcome),
                             (Some(responder), Err(error)) => responder.respond_with_error(error),
@@ -1135,36 +1124,35 @@ impl AgentService {
                     .fork(acp::SessionForkCapabilities::new())
                     .system_prompt(acp::SessionSystemPromptCapabilities::new()),
             );
-        let session = req.client_capabilities.session.as_ref();
-        let config_options_supported = session.is_some_and(|s| s.config_options.is_some());
-        self.config_options_supported
-            .store(config_options_supported, Ordering::SeqCst);
-        self.cursors_supported.store(
-            session.is_some_and(|s| s.cursors.is_some()),
-            Ordering::SeqCst,
-        );
-        tracing::debug!(config_options_supported, "initialize: client capabilities");
-        let form_elicitation_supported = req
-            .client_capabilities
+        let client = &req.client_capabilities;
+        let session = client.session.as_ref();
+        let config_options = session.is_some_and(|s| s.config_options.is_some());
+        let cursors = session.is_some_and(|s| s.cursors.is_some());
+        let form_elicitation = client
             .elicitation
+            .as_ref()
             .is_some_and(|e| e.form.is_some());
+        let subagents = client.subagents.is_some();
+        let compaction = session.is_some_and(|s| s.compaction.is_some());
+        let plan = client.plan.is_some();
+        self.config_options_supported
+            .store(config_options, Ordering::SeqCst);
+        self.cursors_supported.store(cursors, Ordering::SeqCst);
         self.form_elicitation_supported
-            .store(form_elicitation_supported, Ordering::SeqCst);
-        tracing::debug!(
-            form_elicitation_supported,
-            "initialize: elicitation capability"
-        );
-        let subagent_supported = req.client_capabilities.subagents.is_some();
-        self.subagent_supported
-            .store(subagent_supported, Ordering::SeqCst);
-        tracing::debug!(subagent_supported, "initialize: subagents capability");
-        let compaction_supported = session.is_some_and(|s| s.compaction.is_some());
+            .store(form_elicitation, Ordering::SeqCst);
+        self.subagent_supported.store(subagents, Ordering::SeqCst);
         self.compaction_supported
-            .store(compaction_supported, Ordering::SeqCst);
-        tracing::debug!(compaction_supported, "initialize: compaction capability");
-        let plan_supported = req.client_capabilities.plan.is_some();
-        self.plan_supported.store(plan_supported, Ordering::SeqCst);
-        tracing::debug!(plan_supported, "initialize: plan capability");
+            .store(compaction, Ordering::SeqCst);
+        self.plan_supported.store(plan, Ordering::SeqCst);
+        tracing::debug!(
+            config_options,
+            cursors,
+            form_elicitation,
+            subagents,
+            compaction,
+            plan,
+            "initialize: client capabilities"
+        );
         let info = acp::Implementation::new(
             "opencode-acp-bridge",
             concat!("opencode ", env!("CARGO_PKG_VERSION")),
@@ -1436,10 +1424,7 @@ impl AgentService {
             Some(resource) => format!("{}: {}", asked.action, resource),
             None => asked.action.clone(),
         };
-        let mut input = serde_json::Map::new();
-        if let Some(meta) = &asked.metadata {
-            input.extend(meta.clone());
-        }
+        let mut input = asked.metadata.clone().unwrap_or_default();
         if let Some(serde_json::Value::Object(cached_obj)) = state.tool_input(&tool_call_id) {
             input.extend(cached_obj.clone());
         }
@@ -1455,41 +1440,33 @@ impl AgentService {
         let tool_name = state.tool_name(&tool_call_id);
         let name = tool_name.unwrap_or(&asked.action);
         let input_value = serde_json::Value::Object(input.clone());
-        let locations: Vec<acp::ToolCallLocation> = {
-            let preview_paths: Vec<String> = previews
+        let mut seen = HashSet::new();
+        let mut locations: Vec<acp::ToolCallLocation> = previews
+            .iter()
+            .filter_map(|p| match p {
+                acp::ToolCallContent::Diff(d) => Some(d.path.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .filter(|p| seen.insert(p.clone()))
+            .map(acp::ToolCallLocation::new)
+            .collect();
+        if locations.is_empty() {
+            locations = updates::tool_locations(name, &input_value, cwd);
+        }
+        if locations.is_empty() {
+            locations = asked
+                .resources
                 .iter()
-                .filter_map(|p| match p {
-                    acp::ToolCallContent::Diff(d) => Some(d.path.to_string_lossy().into_owned()),
-                    _ => None,
-                })
+                .filter(|r| r.as_str() != "*")
+                .cloned()
+                .map(acp::ToolCallLocation::new)
                 .collect();
-            if !preview_paths.is_empty() {
-                let mut seen = std::collections::HashSet::new();
-                preview_paths
-                    .into_iter()
-                    .filter(|p| seen.insert(p.clone()))
-                    .map(acp::ToolCallLocation::new)
-                    .collect()
-            } else {
-                let derived = updates::tool_locations(name, &input_value, cwd);
-                if !derived.is_empty() {
-                    derived
-                } else {
-                    asked
-                        .resources
-                        .iter()
-                        .filter(|r| r.as_str() != "*")
-                        .cloned()
-                        .map(acp::ToolCallLocation::new)
-                        .collect()
-                }
-            }
-        };
+        }
         let mut fields = acp::ToolCallUpdateFields::new()
             .title(title)
             .status(acp::ToolCallStatus::Pending)
             .kind(updates::tool_kind(name))
-            .raw_input(serde_json::Value::Object(input.clone()))
+            .raw_input(input_value)
             .locations(locations);
         if let Some(name) = tool_name {
             fields = fields.name(name);
@@ -1585,7 +1562,7 @@ impl AgentService {
                 acp::ElicitationAction::Accept(accept) => accept
                     .content
                     .as_ref()
-                    .and_then(|c| crate::acp::form::answer(&created.form, c)),
+                    .map(|c| crate::acp::form::answer(&created.form, c)),
                 _ => None,
             },
             Err(e) => {
@@ -1812,16 +1789,12 @@ impl AgentService {
         let _permit = entry.catalog_reload.lock().await;
         let commands = self.backend.list_commands(&entry.cwd).await;
         let skills = self.backend.list_skills(&entry.cwd).await;
-        let argument_commands = self.backend.argument_commands(&entry.cwd).await;
-        let Some((commands, skills)) = (match (commands, skills) {
-            (Some(c), Some(s)) => Some((c, s)),
-            (Some(c), None) => Some((c, Vec::new())),
-            (None, Some(s)) => Some((Vec::new(), s)),
-            (None, None) => None,
-        }) else {
+        if commands.is_none() && skills.is_none() {
             tracing::warn!(session = %session_id, "commands push skipped: no command catalog");
             return;
-        };
+        }
+        let argument_commands = self.backend.argument_commands(&entry.cwd).await;
+        let (commands, skills) = (commands.unwrap_or_default(), skills.unwrap_or_default());
         let available = build_available_commands(&commands, &skills, &argument_commands);
         let sessions = self.sessions.lock().expect("sessions lock");
         if !sessions
@@ -2004,6 +1977,12 @@ impl AgentService {
         );
     }
 
+    async fn cancel_session(&self, session_id: &acp::SessionId, entry: &SessionEntry) {
+        entry.begin_cancel();
+        self.cancel_session_work(&session_id.0, entry).await;
+        entry.end_cancel();
+    }
+
     async fn cancel(
         &self,
         session_id: acp::SessionId,
@@ -2012,10 +1991,8 @@ impl AgentService {
         let Some(entry) = self.session_entry(&session_id) else {
             return Ok(());
         };
-        entry.begin_cancel();
         tracing::info!(session = %session_id, "session/cancel received");
-        self.cancel_session_work(&session_id.0, &entry).await;
-        entry.end_cancel();
+        self.cancel_session(&session_id, &entry).await;
         Ok(())
     }
 }

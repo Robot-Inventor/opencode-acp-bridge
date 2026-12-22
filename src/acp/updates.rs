@@ -24,7 +24,7 @@ use super::diff;
 #[derive(Debug, Default)]
 pub struct MappingState {
     tool_titles: HashMap<String, String>,
-    pub(crate) tool_inputs: HashMap<String, serde_json::Value>,
+    tool_inputs: HashMap<String, serde_json::Value>,
     open_tools: HashSet<String>,
     /// Zed requires a ToolCall declaration before the first update for each id.
     introduced_tools: HashSet<String>,
@@ -35,7 +35,7 @@ pub struct MappingState {
     pub terminal_streams: HashMap<String, Arc<TerminalStream>>,
     pub terminal_registry: Arc<std::sync::Mutex<Vec<Arc<TerminalStream>>>>,
     shell_terminal: bool,
-    pub last_step_used: Option<u64>,
+    last_step_used: Option<u64>,
     compaction_supported: bool,
     plan_supported: bool,
     pub(super) open_compaction: Arc<Mutex<Option<String>>>,
@@ -327,11 +327,15 @@ impl MappingState {
 }
 
 fn usage_total(u: &dto::Usage) -> u64 {
+    let (cache_read, cache_write) = u
+        .cache
+        .as_ref()
+        .map_or((0, 0), |c| (c.read.unwrap_or(0), c.write.unwrap_or(0)));
     u.input.unwrap_or(0)
         + u.output.unwrap_or(0)
         + u.reasoning.unwrap_or(0)
-        + u.cache.as_ref().map_or(0, |c| c.read.unwrap_or(0))
-        + u.cache.as_ref().map_or(0, |c| c.write.unwrap_or(0))
+        + cache_read
+        + cache_write
 }
 
 pub fn to_updates(event: &dto::SessionEvent, state: &mut MappingState) -> Vec<SessionUpdate> {
@@ -384,21 +388,12 @@ pub fn to_updates_annotated(
                 &serde_json::Value::Null,
             )]
         }),
-        dto::SessionEvent::CompactionStarted(c) => {
-            if state.compaction_supported {
-                let id = state.open_compaction_id(c.inputID.as_ref());
-                vec![SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                    id,
-                    CompactionStatus::InProgress,
-                ))]
-            } else {
-                vec![compaction_marker(
-                    "started",
-                    c.inputID.as_ref(),
-                    c.reason.as_ref(),
-                    None,
-                )]
-            }
+        dto::SessionEvent::CompactionStarted(c) if state.compaction_supported => {
+            let id = state.open_compaction_id(c.inputID.as_ref());
+            vec![SessionUpdate::CompactionUpdate(CompactionUpdate::new(
+                id,
+                CompactionStatus::InProgress,
+            ))]
         }
         dto::SessionEvent::CompactionDelta(d) => {
             if state.compaction_supported && !d.text.is_empty() {
@@ -413,55 +408,36 @@ pub fn to_updates_annotated(
                 vec![]
             }
         }
-        dto::SessionEvent::CompactionEnded(c) => {
-            if state.compaction_supported {
-                let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
-                let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
-                if let Some(text) = c.text.as_deref().filter(|t| !t.is_empty()) {
-                    update = update
-                        .summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
-                } else if had_progress {
-                    update = update.summary(Vec::new());
-                }
-                vec![SessionUpdate::CompactionUpdate(update)]
-            } else {
-                vec![compaction_marker(
-                    "ended",
-                    c.inputID.as_ref(),
-                    c.reason.as_ref(),
-                    None,
-                )]
+        dto::SessionEvent::CompactionEnded(c) if state.compaction_supported => {
+            let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
+            let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
+            if let Some(text) = c.text.as_deref().filter(|t| !t.is_empty()) {
+                update =
+                    update.summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
+            } else if had_progress {
+                update = update.summary(Vec::new());
             }
+            vec![SessionUpdate::CompactionUpdate(update)]
         }
-        dto::SessionEvent::CompactionFailed(c) => {
-            if state.compaction_supported {
-                let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
-                let mut update = CompactionUpdate::new(id, CompactionStatus::Failed);
-                if had_progress {
-                    update = update.summary(Vec::new());
-                }
-                if let Some(message) = c.error.as_ref().and_then(|e| e.message.as_deref()) {
-                    update = update.error(message.to_string());
-                }
-                vec![SessionUpdate::CompactionUpdate(update)]
-            } else {
-                vec![compaction_marker(
-                    "failed",
-                    c.inputID.as_ref(),
-                    c.reason.as_ref(),
-                    c.error.as_ref(),
-                )]
+        dto::SessionEvent::CompactionFailed(c) if state.compaction_supported => {
+            let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
+            let mut update = CompactionUpdate::new(id, CompactionStatus::Failed);
+            if had_progress {
+                update = update.summary(Vec::new());
             }
-        }
-
-        dto::SessionEvent::StepEnded(s) => {
-            if let Some(t) = &s.tokens {
-                state.last_step_used = Some(usage_total(t));
+            if let Some(message) = c.error.as_ref().and_then(|e| e.message.as_deref()) {
+                update = update.error(message.to_string());
             }
-            vec![]
+            vec![SessionUpdate::CompactionUpdate(update)]
         }
-        dto::SessionEvent::StepFailed(s) => {
-            if let Some(t) = &s.tokens {
+        dto::SessionEvent::CompactionStarted(_)
+        | dto::SessionEvent::CompactionEnded(_)
+        | dto::SessionEvent::CompactionFailed(_) => {
+            compaction_marker_for(event).into_iter().collect()
+        }
+        dto::SessionEvent::StepEnded(dto::StepEnded { tokens, .. })
+        | dto::SessionEvent::StepFailed(dto::StepFailed { tokens, .. }) => {
+            if let Some(t) = tokens {
                 state.last_step_used = Some(usage_total(t));
             }
             vec![]
@@ -494,16 +470,13 @@ pub fn count_entry_records(records: &[crate::dto::MessageRecord]) -> usize {
         .map(|r| match r.kind.as_str() {
             "user" => 1,
             "assistant" => {
-                1 + r
+                let tools = r
                     .content
-                    .as_ref()
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter(|p| matches!(p, crate::dto::Part::Tool { .. }))
-                            .count()
-                    })
-                    .unwrap_or(0)
+                    .iter()
+                    .flatten()
+                    .filter(|p| matches!(p, crate::dto::Part::Tool { .. }))
+                    .count();
+                1 + tools
             }
             _ => 0,
         })
@@ -597,7 +570,13 @@ fn to_tool_updates(
             let title = t.metadata.as_ref().and_then(|m| m.title.as_deref());
             let mut out = Vec::with_capacity(2);
             out.extend(state.finish_tool(&id, ToolCallStatus::Completed, title));
-            let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+            let blocks = tool_result_blocks(
+                t.content.as_deref().unwrap_or_default(),
+                &t.metadata,
+                state.no_aft,
+                Some(&state.cwd),
+            );
+            let mut fields = completed_tool_fields(blocks, t.content.is_some());
             if let Some(title) = title {
                 let name = state.tool_name(&id).unwrap_or_default();
                 fields = fields.title(if is_spawner_name(name) {
@@ -605,18 +584,6 @@ fn to_tool_updates(
                 } else {
                     title.to_owned()
                 });
-            }
-            let blocks = tool_result_blocks(
-                t.content.as_deref().unwrap_or_default(),
-                &t.metadata,
-                state.no_aft,
-                Some(&state.cwd),
-            );
-            if t.content.is_some() || !blocks.is_empty() {
-                if let Some(loc) = single_diff_location(&blocks) {
-                    fields = fields.locations(vec![loc]);
-                }
-                fields = fields.content(Some(blocks));
             }
             let mut terminal_exit: Option<serde_json::Map<String, serde_json::Value>> = None;
             if let Some(stream) = state.terminal_streams.remove(&id) {
@@ -760,11 +727,27 @@ pub(super) fn failed_tool_fields(
 }
 
 fn info_update_with_meta(key: &str, value: &serde_json::Value) -> SessionUpdate {
-    let mut meta = serde_json::Map::new();
-    meta.insert(key.to_string(), value.clone());
-    let mut update = SessionInfoUpdate::new();
-    update.meta = Some(meta);
-    SessionUpdate::SessionInfoUpdate(update)
+    let meta = serde_json::Map::from_iter([(key.to_string(), value.clone())]);
+    SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta))
+}
+
+pub(super) fn compaction_marker_for(event: &dto::SessionEvent) -> Option<SessionUpdate> {
+    let (status, input_id, reason, error) = match event {
+        dto::SessionEvent::CompactionStarted(c) => {
+            ("started", c.inputID.as_ref(), c.reason.as_ref(), None)
+        }
+        dto::SessionEvent::CompactionEnded(c) => {
+            ("ended", c.inputID.as_ref(), c.reason.as_ref(), None)
+        }
+        dto::SessionEvent::CompactionFailed(c) => (
+            "failed",
+            c.inputID.as_ref(),
+            c.reason.as_ref(),
+            c.error.as_ref(),
+        ),
+        _ => return None,
+    };
+    Some(compaction_marker(status, input_id, reason, error))
 }
 
 pub(super) fn compaction_marker(
@@ -836,10 +819,6 @@ pub fn stop_update(event: &dto::SessionEvent) -> Option<TurnEnd> {
         dto::SessionEvent::ExecutionFailed(f) => Some(failure_outcome(&f.error)),
         _ => None,
     }
-}
-
-pub fn event_session_id(event: &dto::SessionEvent) -> Option<&str> {
-    event.session_id()
 }
 
 pub(crate) fn text_chunk(text: &str, message_id: &str) -> ContentChunk {
@@ -930,7 +909,7 @@ pub(crate) fn tool_kind(name: &str) -> ToolKind {
 
 pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<ToolCallLocation> {
     let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
+    let path = match lower.as_str() {
         "bash" | "shell" => {
             let workdir = str_field(input, "workdir").or_else(|| str_field(input, "cwd"));
             let resolved = match workdir {
@@ -938,27 +917,34 @@ pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<T
                 Some(w) => Path::new(cwd).join(w).to_string_lossy().into_owned(),
                 None => cwd.to_string(),
             };
-            if resolved.is_empty() {
-                Vec::new()
-            } else {
-                vec![ToolCallLocation::new(resolved)]
-            }
+            (!resolved.is_empty()).then_some(resolved)
         }
         "read"
         | "grep"
         | "glob"
         | "context"
         | "context7_resolve_library_id"
-        | "context7_get_library_docs" => str_field(input, "path")
-            .map(|p| vec![ToolCallLocation::new(p)])
-            .unwrap_or_default(),
+        | "context7_get_library_docs" => str_field(input, "path"),
         "edit" | "write" | "patch" | "apply_patch" => str_field(input, "path")
             .or_else(|| str_field(input, "filePath"))
-            .or_else(|| str_field(input, "filepath"))
-            .map(|p| vec![ToolCallLocation::new(p)])
-            .unwrap_or_default(),
-        _ => Vec::new(),
+            .or_else(|| str_field(input, "filepath")),
+        _ => None,
+    };
+    path.into_iter().map(ToolCallLocation::new).collect()
+}
+
+pub(super) fn completed_tool_fields(
+    blocks: Vec<ToolCallContent>,
+    include_empty: bool,
+) -> ToolCallUpdateFields {
+    let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+    if let Some(location) = single_diff_location(&blocks) {
+        fields = fields.locations(vec![location]);
     }
+    if include_empty || !blocks.is_empty() {
+        fields = fields.content(Some(blocks));
+    }
+    fields
 }
 
 fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCallContent> {
@@ -1644,7 +1630,7 @@ mod tests {
         });
         for ev in [&asked, &replied] {
             assert_eq!(
-                event_session_id(ev),
+                ev.session_id(),
                 Some("ses_x"),
                 "permission events filter by session"
             );
@@ -3407,7 +3393,7 @@ mod tests {
             if let Some(settle) = out.settle {
                 settles.push((settle.call_id, settle.child_id, settle.end));
             }
-            let sid = event_session_id(ev);
+            let sid = ev.session_id();
             if sid == Some(child)
                 && let Some(track) = tracker.child_mut(child)
             {
@@ -3737,7 +3723,7 @@ mod tests {
         });
         let mut state = MappingState::new();
         assert!(to_updates(&event, &mut state).is_empty());
-        assert_eq!(event_session_id(&event), Some("ses_x"));
+        assert_eq!(event.session_id(), Some("ses_x"));
         let outcome = step_failed_outcome(&event).expect("step outcome");
         assert!(
             matches!(outcome, TurnEnd::AuthRequired { .. }),

@@ -64,17 +64,7 @@ where
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionCreateRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelRef>,
     pub location: Location,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -326,13 +316,7 @@ pub struct FormInfo {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct FormReplied {
-    pub id: String,
-    pub sessionID: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FormCancelled {
+pub struct FormStatus {
     pub id: String,
     pub sessionID: String,
 }
@@ -567,7 +551,6 @@ pub struct EventEnvelope {
     pub kind: String,
     pub location: Option<Location>,
     pub data: Value,
-    pub durable: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -899,8 +882,8 @@ pub enum SessionEvent {
     InboxDelivered(InboxDelivered),
     InboxCancelled(InboxDelivered),
     FormCreated(FormCreated),
-    FormReplied(FormReplied),
-    FormCancelled(FormCancelled),
+    FormReplied(FormStatus),
+    FormCancelled(FormStatus),
     RevertCommitted(RevertCommitted),
 }
 
@@ -994,8 +977,8 @@ event_table! {
     "session.inbox.delivered" => InboxDelivered(InboxDelivered) |e| Some(&e.sessionID),
     "session.inbox.cancelled" => InboxCancelled(InboxDelivered) |e| Some(&e.sessionID),
     "form.created" => FormCreated(FormCreated) |e| Some(&e.form.sessionID),
-    "form.replied" => FormReplied(FormReplied) |e| Some(&e.sessionID),
-    "form.cancelled" => FormCancelled(FormCancelled) |e| Some(&e.sessionID),
+    "form.replied" => FormReplied(FormStatus) |e| Some(&e.sessionID),
+    "form.cancelled" => FormCancelled(FormStatus) |e| Some(&e.sessionID),
     "session.revert.committed" => RevertCommitted(RevertCommitted) |e| Some(&e.sessionID),
     CatalogUpdated(CatalogUpdated) |_| None,
 }

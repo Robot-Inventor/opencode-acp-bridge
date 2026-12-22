@@ -120,19 +120,14 @@ impl AgentService {
                 directory = ?catalog.location.as_ref().map(|l| &l.directory),
                 "catalog source changed — reloading command/skill catalogs"
             );
-            let directory = catalog.location.as_ref().map(|l| l.directory.clone());
+            let directory = catalog.location.as_ref().map(|l| l.directory.as_str());
             let targets: Vec<acp::SessionId> = {
                 let sessions = self.sessions.lock().expect("sessions lock");
-                let matched = directory
-                    .as_deref()
-                    .map(|dir| {
-                        sessions
-                            .iter()
-                            .filter(|(_, e)| e.cwd == dir)
-                            .map(|(id, _)| id.clone())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let matched: Vec<_> = sessions
+                    .iter()
+                    .filter(|(_, entry)| directory.is_none_or(|dir| entry.cwd == dir))
+                    .map(|(id, _)| id.clone())
+                    .collect();
                 if matched.is_empty() {
                     sessions.keys().cloned().collect()
                 } else {
@@ -196,7 +191,7 @@ impl AgentService {
             return Ok(());
         }
 
-        let Some(session_id) = updates::event_session_id(event) else {
+        let Some(session_id) = event.session_id() else {
             return Ok(());
         };
 
@@ -308,15 +303,10 @@ impl AgentService {
             return Ok(());
         }
 
-        if matches!(
-            event,
-            dto::SessionEvent::ExecutionSucceeded(_)
-                | dto::SessionEvent::ExecutionFailed(_)
-                | dto::SessionEvent::ExecutionInterrupted(_)
-        ) {
+        if let Some(stop) = updates::stop_update(event) {
             if let Some(mut state) = projectors.remove(&session_id) {
-                let status = match updates::stop_update(event) {
-                    Some(updates::TurnEnd::Cancelled) => acp::CompactionStatus::Cancelled,
+                let status = match stop {
+                    updates::TurnEnd::Cancelled => acp::CompactionStatus::Cancelled,
                     _ => acp::CompactionStatus::Failed,
                 };
                 if let Some(update) = state.settle_compaction(status) {
@@ -354,12 +344,7 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         let child_sid = acp::SessionId::from(child_id.to_string());
-        if matches!(
-            event,
-            dto::SessionEvent::ExecutionSucceeded(_)
-                | dto::SessionEvent::ExecutionFailed(_)
-                | dto::SessionEvent::ExecutionInterrupted(_)
-        ) {
+        if updates::stop_update(event).is_some() {
             projectors.remove(&child_sid);
             let Some(end) = updates::child_end_of(event) else {
                 return Ok(());

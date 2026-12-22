@@ -243,6 +243,14 @@ fn takes_arguments(template: &str) -> bool {
 }
 
 macro_rules! backend_methods {
+    ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = |$client:ident| $expr:expr; )*) => {
+        $(
+            fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
+                $(let $arg = $arg.to_owned();)*
+                Box::pin(self.$call(async move |$client| Ok($expr.await?)))
+            }
+        )*
+    };
     ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty |$client:ident| $body:block )*) => {
         $(
             fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
@@ -295,23 +303,6 @@ impl OpenCodeBackend for HttpBackend {
         })
     }
 
-    fn form_cancel(
-        &self,
-        session_id: &str,
-        form_id: &str,
-        message: Option<&str>,
-    ) -> BackendFuture<'_, ()> {
-        let session_id = session_id.to_string();
-        let form_id = form_id.to_string();
-        let message = message.map(str::to_string);
-        Box::pin(self.call(async move |client| {
-            client
-                .form_cancel(&session_id, &form_id, message.as_deref())
-                .await?;
-            Ok(())
-        }))
-    }
-
     fn cancel_session_inbox(
         &self,
         session_id: &str,
@@ -338,25 +329,6 @@ impl OpenCodeBackend for HttpBackend {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-        }))
-    }
-
-    fn list_sessions(
-        &self,
-        directory: Option<&str>,
-        cursor: Option<&str>,
-    ) -> BackendFuture<'_, SessionList> {
-        let directory = directory.map(str::to_string);
-        let cursor = cursor.map(|c| dto::Cursor {
-            previous: None,
-            next: Some(c.to_string()),
-        });
-        Box::pin(self.call(async move |client| {
-            let env = client
-                .list_sessions(directory.as_deref(), cursor.as_ref())
-                .await?;
-            let next = env.cursor.and_then(|c| c.next);
-            Ok((env.data, next))
         }))
     }
 
@@ -406,7 +378,6 @@ impl OpenCodeBackend for HttpBackend {
         call fn create_session(cwd: &str) -> String |client| {
             let req = SessionCreateRequest {
                 location: Location { directory: cwd.clone() },
-                ..Default::default()
             };
             Ok(client.create_session(&req).await?.id)
         }
@@ -433,11 +404,6 @@ impl OpenCodeBackend for HttpBackend {
             Ok(inbox_id(client.prompt(&session_id, &req).await?))
         }
 
-        call fn interrupt(session_id: &str) -> () |client| {
-            client.interrupt(&session_id).await?;
-            Ok(())
-        }
-
         call_once fn command(
             session_id: &str,
             name: &str,
@@ -458,17 +424,6 @@ impl OpenCodeBackend for HttpBackend {
 
         call_once fn compact(session_id: &str) -> Option<String> |client| {
             Ok(inbox_id(client.compact(&session_id).await?))
-        }
-
-        call fn messages(session_id: &str) -> Vec<dto::MessageRecord> |client| {
-            client.all_messages(&session_id).await
-        }
-
-        call fn cursor_messages(
-            session_id: &str,
-            full_history: bool,
-        ) -> Vec<dto::MessageRecord> |client| {
-            client.cursor_messages(&session_id, full_history).await
         }
 
         call_once fn rewind_session(session_id: &str, message_id: &str) -> () |client| {
@@ -523,53 +478,12 @@ impl OpenCodeBackend for HttpBackend {
             Ok(())
         }
 
-        call fn form_reply(
-            session_id: &str,
-            form_id: &str,
-            req: &dto::FormReplyRequest,
-        ) -> () |client| {
-            Ok(client.form_reply(&session_id, &form_id, &req).await?)
-        }
-
-        call fn pending_jobs(session_id: &str) -> Vec<dto::JobInfo> |client| {
-            Ok(client.pending_jobs(&session_id).await?)
-        }
-
-        call fn active_sessions() -> std::collections::HashSet<String> |client| {
-            Ok(client.active_sessions().await?)
-        }
-
         call fn has_pending_permissions(session_id: &str) -> bool |client| {
             Ok(!client.list_permissions(&session_id).await?.is_empty())
         }
 
         call fn inbox_empty(session_id: &str) -> bool |client| {
             Ok(client.session_inbox(&session_id).await?.is_empty())
-        }
-
-        call fn cancel_inbox_item(session_id: &str, inbox_id: &str) -> () |client| {
-            Ok(client.cancel_inbox(&session_id, &inbox_id).await?)
-        }
-
-        call fn cancel_job(job_id: &str) -> () |client| {
-            Ok(client.cancel_job(&job_id).await?)
-        }
-
-        call fn shell_output(
-            shell_id: &str,
-            cwd: &str,
-            cursor: Option<u64>,
-            limit: Option<u64>,
-        ) -> crate::opencode::api::ShellOutput |client| {
-            Ok(client.shell_output(&shell_id, &cwd, cursor, limit).await?)
-        }
-
-        call fn delete_session(session_id: &str) -> () |client| {
-            Ok(client.delete_session(&session_id).await?)
-        }
-
-        call fn set_session_title(session_id: &str, title: &str) -> () |client| {
-            Ok(client.patch_session(&session_id, Some(&title)).await?)
         }
 
         call fn fork_session(
@@ -621,10 +535,6 @@ impl OpenCodeBackend for HttpBackend {
             Ok(agents)
         }
 
-        call fn set_agent(session_id: &str, agent: &str) -> () |client| {
-            Ok(client.set_session_agent(&session_id, &agent).await?)
-        }
-
         call fn put_instruction_entry(
             session_id: &str,
             key: &str,
@@ -632,22 +542,60 @@ impl OpenCodeBackend for HttpBackend {
         ) -> () |client| {
             Ok(client.put_instruction_entry(&session_id, &key, &value).await?)
         }
+    }
 
-        call fn view_terminal(session_id: &str, message_id: &str) -> () |client| {
-            Ok(client.view_terminal(&session_id, &message_id).await?)
-        }
+    backend_methods! {
+        call fn interrupt(session_id: &str) -> () = |client| client.interrupt(&session_id);
+        call fn messages(session_id: &str) -> Vec<dto::MessageRecord> = |client| client.all_messages(&session_id);
+        call fn cursor_messages(session_id: &str, full_history: bool) -> Vec<dto::MessageRecord> = |client| client.cursor_messages(&session_id, full_history);
+        call fn form_reply(session_id: &str, form_id: &str, req: &dto::FormReplyRequest) -> () = |client| client.form_reply(&session_id, &form_id, &req);
+        call fn pending_jobs(session_id: &str) -> Vec<dto::JobInfo> = |client| client.pending_jobs(&session_id);
+        call fn active_sessions() -> std::collections::HashSet<String> = |client| client.active_sessions();
+        call fn cancel_inbox_item(session_id: &str, inbox_id: &str) -> () = |client| client.cancel_inbox(&session_id, &inbox_id);
+        call fn cancel_job(job_id: &str) -> () = |client| client.cancel_job(&job_id);
+        call fn shell_output(shell_id: &str, cwd: &str, cursor: Option<u64>, limit: Option<u64>) -> crate::opencode::api::ShellOutput = |client| client.shell_output(&shell_id, &cwd, cursor, limit);
+        call fn delete_session(session_id: &str) -> () = |client| client.delete_session(&session_id);
+        call fn set_session_title(session_id: &str, title: &str) -> () = |client| client.patch_session(&session_id, Some(&title));
+        call fn set_agent(session_id: &str, agent: &str) -> () = |client| client.set_session_agent(&session_id, &agent);
+        call fn view_terminal(session_id: &str, message_id: &str) -> () = |client| client.view_terminal(&session_id, &message_id);
+        call fn get_session(session_id: &str) -> dto::SessionInfo = |client| client.get_session(&session_id);
+        call fn list_children(parent_id: &str) -> Vec<dto::SessionInfo> = |client| client.list_children(&parent_id);
+        call fn set_model(session_id: &str, model: &dto::ModelRef) -> () = |client| client.set_model(&session_id, &model);
+    }
 
-        call fn get_session(session_id: &str) -> dto::SessionInfo |client| {
-            Ok(client.get_session(&session_id).await?)
-        }
+    fn form_cancel(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        message: Option<&str>,
+    ) -> BackendFuture<'_, ()> {
+        let (session_id, form_id) = (session_id.to_string(), form_id.to_string());
+        let message = message.map(str::to_string);
+        Box::pin(self.call(async move |client| {
+            client
+                .form_cancel(&session_id, &form_id, message.as_deref())
+                .await?;
+            Ok(())
+        }))
+    }
 
-        call fn list_children(parent_id: &str) -> Vec<dto::SessionInfo> |client| {
-            Ok(client.list_children(&parent_id).await?)
-        }
-
-        call fn set_model(session_id: &str, model: &dto::ModelRef) -> () |client| {
-            Ok(client.set_model(&session_id, &model).await?)
-        }
+    fn list_sessions(
+        &self,
+        directory: Option<&str>,
+        cursor: Option<&str>,
+    ) -> BackendFuture<'_, SessionList> {
+        let directory = directory.map(str::to_string);
+        let cursor = cursor.map(|c| dto::Cursor {
+            previous: None,
+            next: Some(c.to_string()),
+        });
+        Box::pin(self.call(async move |client| {
+            let env = client
+                .list_sessions(directory.as_deref(), cursor.as_ref())
+                .await?;
+            let next = env.cursor.and_then(|c| c.next);
+            Ok((env.data, next))
+        }))
     }
 }
 
