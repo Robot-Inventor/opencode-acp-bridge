@@ -1,22 +1,16 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use serde_json::{Map, Value};
-use tokio::sync::mpsc::UnboundedReceiver;
-
+use super::{AcpTransport, NotificationRoutes, PipeEnd, Socket};
 use agent_client_protocol::v1::schema as acp_schema;
 use agent_client_protocol::{Error as AcpError, ErrorCode};
-
-use super::{AcpTransport, NotificationRoutes, PipeEnd, Socket};
-
+use serde_json::{Map, Value};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::mpsc::UnboundedReceiver;
 const PROTOCOL_VERSION: &str = "2026-07-28";
-
 pub(super) struct AcpRelay {
     transport: AcpTransport,
     server_id: String,
     name: String,
 }
-
 impl AcpRelay {
     pub(super) fn new(server_id: String, name: String, transport: AcpTransport) -> Self {
         Self {
@@ -25,7 +19,6 @@ impl AcpRelay {
             name,
         }
     }
-
     async fn exchange(&self, message: &str) -> Result<Vec<String>, AcpError> {
         let parsed: Value = serde_json::from_str(message).map_err(|error| {
             AcpError::new(
@@ -38,8 +31,7 @@ impl AcpRelay {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let id = parsed.get("id").cloned();
-        let Some(id) = id else {
+        let Some(id) = parsed.get("id").cloned() else {
             // The binding has no MCP initialization and no notification
             // forwarding from the MCP client, so notification traffic stops here.
             if method != "notifications/initialized" {
@@ -79,21 +71,23 @@ impl AcpRelay {
             Some(Value::Object(meta)) => meta,
             _ => Map::new(),
         };
-        meta.insert(
-            "io.modelcontextprotocol/protocolVersion".to_owned(),
-            Value::String(PROTOCOL_VERSION.to_owned()),
-        );
-        meta.insert(
-            "io.modelcontextprotocol/clientCapabilities".to_owned(),
-            Value::Object(Map::new()),
-        );
-        meta.insert(
-            "io.modelcontextprotocol/clientInfo".to_owned(),
-            serde_json::json!({
-                "name": "opencode-acp-bridge",
-                "version": env!("CARGO_PKG_VERSION"),
-            }),
-        );
+        meta.extend([
+            (
+                "io.modelcontextprotocol/protocolVersion".to_owned(),
+                Value::String(PROTOCOL_VERSION.to_owned()),
+            ),
+            (
+                "io.modelcontextprotocol/clientCapabilities".to_owned(),
+                Value::Object(Map::new()),
+            ),
+            (
+                "io.modelcontextprotocol/clientInfo".to_owned(),
+                serde_json::json!({
+                    "name": "opencode-acp-bridge",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+            ),
+        ]);
         params.insert("_meta".to_owned(), Value::Object(meta));
         // The binding wants a fresh logical request ID per operation; opencode's
         // JSON-RPC id stays local to its WebSocket.
@@ -107,8 +101,8 @@ impl AcpRelay {
             request_id: logical_id.clone(),
         };
         let mut request =
-            acp_schema::MessageMcpRequest::new(self.server_id.clone(), logical_id, method);
-        request = request.params(params);
+            acp_schema::MessageMcpRequest::new(self.server_id.clone(), logical_id, method)
+                .params(params);
         let session = parsed
             .pointer("/params/_meta/ai.opencode~1sessionID")
             .and_then(Value::as_str);
@@ -140,24 +134,20 @@ impl AcpRelay {
         }])
     }
 }
-
 struct RouteGuard {
     routes: Arc<NotificationRoutes>,
     server_id: String,
     request_id: String,
 }
-
 impl Drop for RouteGuard {
     fn drop(&mut self) {
         self.routes.unregister(&self.server_id, &self.request_id);
     }
 }
-
 fn next_logical_id() -> String {
     static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
     format!("acp-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
 }
-
 pub(super) async fn relay(
     name: &str,
     relay: Arc<AcpRelay>,

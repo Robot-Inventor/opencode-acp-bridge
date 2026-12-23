@@ -99,7 +99,7 @@ pub(crate) fn user_file_link(file: &AttachmentFile, message_id: &str) -> Option<
     let name = file
         .name
         .clone()
-        .or_else(|| basename_of(Some(uri)))
+        .or_else(|| basename_of(uri))
         .unwrap_or_else(|| "file".to_string());
     let mut link = ResourceLink::new(name, uri.to_string());
     if let Some(mime) = &file.mime {

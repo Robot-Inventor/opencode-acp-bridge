@@ -18,45 +18,44 @@ impl AgentService {
         let attached: AttachedSessions = {
             let agent = Arc::downgrade(&self);
             Arc::new(move |gap_start| {
-                agent.upgrade().map_or_else(Vec::new, |agent| {
-                    agent
-                        .sessions
-                        .lock()
-                        .expect("sessions lock")
-                        .iter()
-                        .filter(|(_, entry)| {
-                            gap_start.is_none() || !entry.in_turn.load(Ordering::Acquire)
-                        })
-                        .flat_map(|(id, entry)| {
-                            let mut attached = vec![(id.0.to_string(), None)];
-                            attached.extend(entry.recovery_floors.iter().map(|(id, floor)| {
-                                (id.clone(), Some(RecoveryFloor::Loaded(floor.clone())))
-                            }));
-                            if gap_start.is_some_and(|start| {
+                let Some(agent) = agent.upgrade() else {
+                    return Vec::new();
+                };
+                let sessions = agent.sessions.lock().expect("sessions lock");
+                sessions
+                    .iter()
+                    .filter(|(_, entry)| {
+                        gap_start.is_none() || !entry.in_turn.load(Ordering::Acquire)
+                    })
+                    .flat_map(|(id, entry)| {
+                        let mut attached = vec![(id.0.to_string(), None)];
+                        attached.extend(entry.recovery_floors.iter().map(|(id, floor)| {
+                            (id.clone(), Some(RecoveryFloor::Loaded(floor.clone())))
+                        }));
+                        if gap_start.is_some_and(|start| {
+                            entry
+                                .last_local_turn
+                                .lock()
+                                .expect("local turn lock")
+                                .is_some_and(|finished| finished >= start)
+                        }) {
+                            attached.extend(
                                 entry
-                                    .last_local_turn
+                                    .local_terminals
                                     .lock()
-                                    .expect("local turn lock")
-                                    .is_some_and(|finished| finished >= start)
-                            }) {
-                                attached.extend(
-                                    entry
-                                        .local_terminals
-                                        .lock()
-                                        .expect("local terminal lock")
-                                        .iter()
-                                        .map(|(id, terminal)| {
-                                            (
-                                                id.clone(),
-                                                Some(RecoveryFloor::Terminal(terminal.clone())),
-                                            )
-                                        }),
-                                );
-                            }
-                            attached
-                        })
-                        .collect()
-                })
+                                    .expect("local terminal lock")
+                                    .iter()
+                                    .map(|(id, terminal)| {
+                                        (
+                                            id.clone(),
+                                            Some(RecoveryFloor::Terminal(terminal.clone())),
+                                        )
+                                    }),
+                            );
+                        }
+                        attached
+                    })
+                    .collect()
             })
         };
         let mut stream = loop {
@@ -121,19 +120,16 @@ impl AgentService {
                 "catalog source changed — reloading command/skill catalogs"
             );
             let directory = catalog.location.as_ref().map(|l| l.directory.as_str());
-            let targets: Vec<acp::SessionId> = {
-                let sessions = self.sessions.lock().expect("sessions lock");
-                let matched: Vec<_> = sessions
-                    .iter()
-                    .filter(|(_, entry)| directory.is_none_or(|dir| entry.cwd == dir))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if matched.is_empty() {
-                    sessions.keys().cloned().collect()
-                } else {
-                    matched
-                }
-            };
+            let sessions = self.sessions.lock().expect("sessions lock");
+            let mut targets: Vec<_> = sessions
+                .iter()
+                .filter(|(_, entry)| directory.is_none_or(|dir| entry.cwd == dir))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if targets.is_empty() {
+                targets = sessions.keys().cloned().collect();
+            }
+            drop(sessions);
             for session_id in targets {
                 self.spawn_commands_push(&session_id, cx, false);
             }
@@ -150,9 +146,9 @@ impl AgentService {
                     "background listener learned a child session"
                 );
                 let parent_sid = acp::SessionId::from(parent_id.to_string());
-                let parent_entry = self.session_entry(&parent_sid);
-                if let Some(parent_entry) =
-                    parent_entry.filter(|e| !e.in_turn.load(Ordering::Acquire))
+                if let Some(parent_entry) = self
+                    .session_entry(&parent_sid)
+                    .filter(|e| !e.in_turn.load(Ordering::Acquire))
                 {
                     let outcome = {
                         let mut tracker = parent_entry.subagents.lock().expect("subagents lock");
@@ -172,12 +168,11 @@ impl AgentService {
             }
             return Ok(());
         }
-
         if matches!(
             event,
             dto::SessionEvent::ModelUpdated(_) | dto::SessionEvent::ProviderUpdated(_)
         ) {
-            let idle: Vec<(acp::SessionId, Arc<SessionEntry>)> = self
+            let idle: Vec<_> = self
                 .sessions
                 .lock()
                 .expect("sessions lock")
@@ -190,11 +185,9 @@ impl AgentService {
             }
             return Ok(());
         }
-
         let Some(session_id) = event.session_id() else {
             return Ok(());
         };
-
         if let dto::SessionEvent::RevertCommitted(revert) = event {
             let Some(entry) = self.session_entry(&acp::SessionId::from(revert.sessionID.clone()))
             else {
@@ -215,7 +208,6 @@ impl AgentService {
             );
             return Ok(());
         }
-
         if let Some(parent_id) = child_parents.get(session_id) {
             let parent_sid = acp::SessionId::from(parent_id.clone());
             let child_sid = acp::SessionId::from(session_id.to_string());
@@ -225,16 +217,21 @@ impl AgentService {
                     return Ok(());
                 }
                 return self
-                    .route_background_child(event, session_id, &parent_entry, projectors, cx)
+                    .route_background_child(
+                        event,
+                        session_id,
+                        &parent_sid,
+                        &parent_entry,
+                        projectors,
+                        cx,
+                    )
                     .await;
             }
         }
-
         let session_id = acp::SessionId::from(session_id.to_string());
         let Some(entry) = self.session_entry(&session_id) else {
             return Ok(());
         };
-
         let (ready_prompt, stage_remote_turn) = {
             let mut inbox = entry.remote_inbox.lock().expect("remote inbox lock");
             let stage = inbox.background_starts_user_turn(event);
@@ -261,11 +258,9 @@ impl AgentService {
             }
             return Ok(());
         }
-
         if entry.in_turn.load(Ordering::Acquire) {
             return Ok(());
         }
-
         let mut tracker_outcome = {
             let mut tracker = entry.subagents.lock().expect("subagents lock");
             updates::track_event(&mut tracker, event, session_id.0.as_ref())
@@ -281,7 +276,6 @@ impl AgentService {
             .await?;
         }
         self.publish_tracker_completion(&session_id, &entry, &tracker_outcome, cx)?;
-
         if let dto::SessionEvent::InboxEnqueued(inbox) = event {
             if self.show_synthetic
                 && let Some(payload) = inbox
@@ -295,14 +289,12 @@ impl AgentService {
             }
             return Ok(());
         }
-
         if self
             .track_agent_model(&session_id, event, &entry, cx, true)
             .await?
         {
             return Ok(());
         }
-
         if let Some(stop) = updates::stop_update(event) {
             if let Some(mut state) = projectors.remove(&session_id) {
                 let status = match stop {
@@ -318,7 +310,6 @@ impl AgentService {
             }
             return Ok(());
         }
-
         let state = projectors
             .entry(session_id.clone())
             .or_insert_with(|| self.background_mapping_state(&session_id, &entry));
@@ -339,6 +330,7 @@ impl AgentService {
         self: &Arc<Self>,
         event: &dto::SessionEvent,
         child_id: &str,
+        parent_sid: &acp::SessionId,
         parent_entry: &Arc<SessionEntry>,
         projectors: &mut HashMap<acp::SessionId, updates::MappingState>,
         cx: &ConnectionTo<Client>,
@@ -353,21 +345,16 @@ impl AgentService {
                 let mut tracker = parent_entry.subagents.lock().expect("subagents lock");
                 tracker.mark_child_finished(child_id, end)
             };
-            if let Some(settle) = settle
-                && let Some(parent_sid) = self.attached_session_id(parent_entry)
-            {
-                self.settle_subagent_card(&parent_sid, &settle, parent_entry, cx)?;
+            if let Some(settle) = settle {
+                self.settle_subagent_card(parent_sid, &settle, parent_entry, cx)?;
             }
             return Ok(());
         }
         let child_state = projectors.entry(child_sid.clone()).or_insert_with(|| {
             self.mapping_state(parent_entry, parent_entry.replayed_message(child_id))
         });
-        if self.zed_git_add
-            && matches!(event, dto::SessionEvent::StepEnded(_))
-            && let Some(root_sid) = self.attached_session_id(parent_entry)
-        {
-            self.collect_step_files(&root_sid.0, event, parent_entry);
+        if self.zed_git_add && matches!(event, dto::SessionEvent::StepEnded(_)) {
+            self.collect_step_files(&parent_sid.0, event, parent_entry);
         }
         let Some((child_updates, card)) = parent_entry.project_child(event, child_id, child_state)
         else {
@@ -376,24 +363,13 @@ impl AgentService {
         let registered_inbox = self.project_registered_child_inbox(event, &child_sid, cx)?;
         publish_child_updates(child_updates, &child_sid, registered_inbox, cx)?;
         if let Some(card) = card
-            && let Some(parent_sid) = self.attached_session_id(parent_entry).filter(|sid| {
-                projectors
-                    .get(sid)
-                    .is_some_and(|state| state.is_introduced(&card.0))
-            })
+            && projectors
+                .get(parent_sid)
+                .is_some_and(|state| state.is_introduced(&card.0))
         {
-            notify(cx, &parent_sid, self.child_card_update(child_id, card))?;
+            notify(cx, parent_sid, self.child_card_update(child_id, card))?;
         }
         Ok(())
-    }
-
-    fn attached_session_id(&self, entry: &Arc<SessionEntry>) -> Option<acp::SessionId> {
-        self.sessions
-            .lock()
-            .expect("sessions lock")
-            .iter()
-            .find(|(_, candidate)| Arc::ptr_eq(candidate, entry))
-            .map(|(id, _)| id.clone())
     }
 
     async fn background_announce(
@@ -413,7 +389,7 @@ impl AgentService {
             .is_ok()
         {
             for event in entry.drain_child(child_id) {
-                self.route_background_child(&event, child_id, entry, projectors, cx)
+                self.route_background_child(&event, child_id, parent_sid, entry, projectors, cx)
                     .await?;
             }
         }

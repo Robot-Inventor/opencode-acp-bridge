@@ -20,17 +20,14 @@ impl AgentService {
         let Some(entry) = self.session_entry(&req.session_id) else {
             return responder.respond_with_error(invalid("set_mode: unknown session"));
         };
-        let switch_guard = entry.switch_lock.lock().await;
+        let mode = req.mode_id.0.to_string();
         if let Err(e) = self
-            .switch_agent(&entry, &req.session_id.0, &req.mode_id.0)
+            .switch_agent_logged(&entry, &req.session_id.0, &mode)
             .await
         {
-            tracing::error!(error = %e, session = %req.session_id, mode = %req.mode_id, "set_agent failed");
             return responder
                 .respond_with_internal_error(format!("opencode agent switch failed: {e}"));
         }
-        let mode = req.mode_id.0.to_string();
-        drop(switch_guard);
         tracing::info!(session = %req.session_id, mode, "session/set_mode -> opencode agent");
         responder.respond(acp::SetSessionModeResponse::new())?;
         notify(
@@ -85,7 +82,14 @@ impl AgentService {
                     .await
                     .unwrap_or_default();
                 let switch_guard = entry.switch_lock.lock().await;
-                let (current, _) = entry.config_model(&mut models);
+                let current = {
+                    let mode = entry.mode.lock().expect("mode lock");
+                    let model = entry.model.lock().expect("model lock").clone();
+                    entry
+                        .model_defaults
+                        .apply(&mut models, mode.as_deref(), model)
+                }
+                .0;
                 let model = if let Some((provider, id)) = target {
                     let Some(model) = find_model(&models, provider, id) else {
                         drop(switch_guard);
@@ -135,10 +139,20 @@ impl AgentService {
 
                 if let Err(e) = self.backend.set_model(&req.session_id.0, &model).await {
                     let message = if target.is_some() {
-                        tracing::error!(error = %e, session = %req.session_id, model = %value, "set_model failed");
+                        tracing::error!(
+                            error = %e,
+                            session = %req.session_id,
+                            model = %value,
+                            "set_model failed"
+                        );
                         format!("model switch failed: {e}")
                     } else {
-                        tracing::error!(error = %e, session = %req.session_id, effort = value, "set_model(effort) failed");
+                        tracing::error!(
+                            error = %e,
+                            session = %req.session_id,
+                            effort = value,
+                            "set_model(effort) failed"
+                        );
                         format!("reasoning effort switch failed: {e}")
                     };
                     return reject(responder, message).await;
@@ -146,9 +160,17 @@ impl AgentService {
                 *entry.model.lock().expect("model lock") = Some(model);
                 drop(switch_guard);
                 if target.is_some() {
-                    tracing::info!(session = %req.session_id, model = %value, "set_config_option(model) -> opencode");
+                    tracing::info!(
+                        session = %req.session_id,
+                        model = %value,
+                        "set_config_option(model) -> opencode"
+                    );
                 } else {
-                    tracing::info!(session = %req.session_id, effort = value, "set_config_option(reasoning_effort) -> opencode");
+                    tracing::info!(
+                        session = %req.session_id,
+                        effort = value,
+                        "set_config_option(reasoning_effort) -> opencode"
+                    );
                 }
                 None
             }
@@ -156,16 +178,19 @@ impl AgentService {
                 return reject(responder, "invalid agent value: empty".into()).await;
             }
             "agent" => {
-                let switch_guard = entry.switch_lock.lock().await;
-                if let Err(e) = self.switch_agent(&entry, &req.session_id.0, value).await {
-                    tracing::error!(error = %e, session = %req.session_id, mode = %value, "set_agent failed");
+                if let Err(e) = self
+                    .switch_agent_logged(&entry, &req.session_id.0, value)
+                    .await
+                {
                     return responder
                         .respond_with_internal_error(format!("opencode agent switch failed: {e}"));
                 }
-                let mode = value.to_string();
-                drop(switch_guard);
-                tracing::info!(session = %req.session_id, mode, "set_config_option(agent) -> opencode agent");
-                Some(mode)
+                tracing::info!(
+                    session = %req.session_id,
+                    mode = value,
+                    "set_config_option(agent) -> opencode agent"
+                );
+                Some(value.to_string())
             }
             other => {
                 return responder.respond_with_error(invalid(format!(
@@ -193,13 +218,7 @@ impl AgentService {
         if !self.config_options_supported.load(Ordering::SeqCst) {
             return Vec::new();
         }
-        let agents = match self.backend.agents(&entry.cwd).await {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!(error = %e, "config options: agents fetch failed — agent option omitted");
-                Vec::new()
-            }
-        };
+        let agents = self.fetch_agents(&entry.cwd).await;
         let models = self.backend.list_models(&entry.cwd).await;
         let catalog_available = models.is_some();
         let mut models = models.unwrap_or_default();
@@ -240,15 +259,23 @@ impl AgentService {
         let _ = notify(cx, session_id, update);
     }
 
-    async fn switch_agent(
+    async fn switch_agent_logged(
         &self,
         entry: &SessionEntry,
         session_id: &str,
         agent: &str,
-    ) -> Result<(), anyhow::Error> {
-        self.backend.set_agent(session_id, agent).await?;
-        *entry.mode.lock().expect("mode lock") = Some(agent.to_string());
-        Ok(())
+    ) -> Result<(), String> {
+        let _guard = entry.switch_lock.lock().await;
+        match self.backend.set_agent(session_id, agent).await {
+            Ok(()) => {
+                *entry.mode.lock().expect("mode lock") = Some(agent.to_string());
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(error = %e, session = %session_id, mode = %agent, "set_agent failed");
+                Err(e.to_string())
+            }
+        }
     }
 
     pub(super) async fn track_agent_model(
@@ -319,18 +346,11 @@ impl AgentService {
         if any_changed {
             self.push_config_options(session_id, entry, cx).await;
         }
-        Ok(matches!(
+        let is_selection = matches!(
             event,
             dto::SessionEvent::AgentSelected(_) | dto::SessionEvent::ModelSelected(_)
-        ) && (!remote || event_agent.is_some() || event_model.is_some()))
-    }
-}
-
-impl SessionEntry {
-    fn config_model(&self, models: &mut Vec<dto::ModelInfo>) -> (Option<dto::ModelRef>, bool) {
-        let mode = self.mode.lock().expect("mode lock");
-        let model = self.model.lock().expect("model lock").clone();
-        self.model_defaults.apply(models, mode.as_deref(), model)
+        );
+        Ok(is_selection && (!remote || event_agent.is_some() || event_model.is_some()))
     }
 }
 
@@ -427,7 +447,7 @@ pub(super) fn restored_selection(
     records: &[dto::MessageRecord],
     agents: &[dto::AgentInfo],
 ) -> (Option<String>, Option<dto::ModelRef>) {
-    let last = last_assistant_record(records);
+    let last = records.iter().rev().find(|r| r.kind == "assistant");
     let agent = info
         .and_then(|info| info.agent.clone())
         .or_else(|| last.and_then(|r| r.agent.clone()))
@@ -436,10 +456,6 @@ pub(super) fn restored_selection(
         .and_then(|info| info.model.clone())
         .or_else(|| last.and_then(|r| r.model.clone()));
     (agent, model)
-}
-
-fn last_assistant_record(records: &[dto::MessageRecord]) -> Option<&dto::MessageRecord> {
-    records.iter().rev().find(|r| r.kind == "assistant")
 }
 
 fn track_mode(entry: &SessionEntry, agent: &str) -> bool {
@@ -534,10 +550,7 @@ pub(super) fn build_config_options(
         if current_model.is_none()
             && let Some(first) = groups.first_mut()
         {
-            first.options.insert(
-                0,
-                acp::SessionConfigSelectOption::new("__default__", "Default"),
-            );
+            first.options.insert(0, default_option());
         }
         options.push(
             acp::SessionConfigOption::select(
@@ -553,13 +566,10 @@ pub(super) fn build_config_options(
     let current_model_info =
         current_model.and_then(|current| find_model(models, &current.providerID, &current.id));
     if let Some(model) = current_model_info {
-        let current_variant = current_model.and_then(|m| m.effort());
+        let current_variant = current_model.and_then(dto::ModelRef::effort);
         let has_variants = !model.variants.is_empty();
         if has_variants || current_variant.is_some() || missing_model_details {
-            let mut values = vec![acp::SessionConfigSelectOption::new(
-                "__default__",
-                "Default",
-            )];
+            let mut values = vec![default_option()];
             if let Some(variant) = current_variant
                 && !model.variants.iter().any(|v| v.id == variant)
             {
@@ -592,6 +602,10 @@ pub(super) fn build_config_options(
     }
 
     options
+}
+
+fn default_option() -> acp::SessionConfigSelectOption {
+    acp::SessionConfigSelectOption::new("__default__", "Default")
 }
 
 fn effort_label(id: &str) -> String {

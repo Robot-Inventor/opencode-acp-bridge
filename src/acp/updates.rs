@@ -53,7 +53,6 @@ impl TerminalStream {
     pub fn take_drained(&self) -> Option<oneshot::Receiver<()>> {
         self.drained_rx.lock().expect("drained lock").take()
     }
-
     pub fn set_drained(&self, rx: oneshot::Receiver<()>) {
         *self.drained_rx.lock().expect("drained lock") = Some(rx);
     }
@@ -63,7 +62,6 @@ impl MappingState {
     pub fn knows_tool(&self, id: &str) -> bool {
         self.tool_titles.contains_key(id)
     }
-
     pub fn tool_name(&self, id: &str) -> Option<&str> {
         self.tool_titles.get(id).map(String::as_str)
     }
@@ -135,35 +133,32 @@ impl MappingState {
         self.no_aft = no_aft;
         self
     }
-
     pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
         self.cwd = cwd.into();
         self
     }
-
     pub fn with_context_limit(mut self, limit: Option<u64>) -> Self {
         self.context_limit = limit;
         self
     }
-
     pub fn with_shell_terminal(mut self, shell_terminal: bool) -> Self {
         self.shell_terminal = shell_terminal;
         self
     }
-
     pub fn with_compaction(mut self, compaction_supported: bool) -> Self {
         self.compaction_supported = compaction_supported;
         self
     }
-
     pub fn with_plan(mut self, plan_supported: bool) -> Self {
         self.plan_supported = plan_supported;
         self
     }
 
     fn open_compaction_id(&self, wire_id: Option<&String>) -> String {
-        let mut open = self.open_compaction.lock().expect("compaction lock");
-        open.get_or_insert_with(|| wire_id.cloned().unwrap_or_else(Self::new_compaction_id))
+        self.open_compaction
+            .lock()
+            .expect("compaction lock")
+            .get_or_insert_with(|| wire_id.cloned().unwrap_or_else(Self::new_compaction_id))
             .clone()
     }
 
@@ -177,10 +172,11 @@ impl MappingState {
     fn take_compaction_id(&self, wire_id: Option<&String>) -> (String, bool) {
         let open = self.open_compaction.lock().expect("compaction lock").take();
         let had_progress = open.is_some();
-        let id = open
-            .or_else(|| wire_id.cloned())
-            .unwrap_or_else(Self::new_compaction_id);
-        (id, had_progress)
+        (
+            open.or_else(|| wire_id.cloned())
+                .unwrap_or_else(Self::new_compaction_id),
+            had_progress,
+        )
     }
 
     fn new_compaction_id() -> String {
@@ -202,11 +198,9 @@ impl MappingState {
     pub fn tool_input(&self, tool_call_id: &str) -> Option<&serde_json::Value> {
         self.tool_inputs.get(tool_call_id)
     }
-
     pub(crate) fn is_introduced(&self, tool_call_id: &str) -> bool {
         self.introduced_tools.contains(tool_call_id)
     }
-
     pub(crate) fn open_tool(&mut self, id: impl Into<String>) {
         self.open_tools.insert(id.into());
     }
@@ -300,14 +294,10 @@ impl MappingState {
             call = call.raw_input(input);
         }
         if let Some(term) = terminal {
-            let mut info = serde_json::Map::new();
-            info.insert(
-                "terminal_id".into(),
-                serde_json::Value::String(term.terminal_id.clone()),
-            );
-            info.insert("cwd".into(), serde_json::Value::String(term.cwd));
-            let mut meta = serde_json::Map::new();
-            meta.insert("terminal_info".into(), serde_json::Value::Object(info));
+            let meta = serde_json::Map::from_iter([(
+                "terminal_info".into(),
+                serde_json::json!({"terminal_id": term.terminal_id.clone(), "cwd": term.cwd}),
+            )]);
             call = call
                 .meta(meta)
                 .content(vec![ToolCallContent::Terminal(Terminal::new(
@@ -320,7 +310,6 @@ impl MappingState {
     pub fn retry_meta(&self) -> Option<&serde_json::Value> {
         self.retry.as_ref()
     }
-
     fn take_retry(&mut self) -> Option<serde_json::Value> {
         self.retry.take()
     }
@@ -370,7 +359,7 @@ pub fn to_updates_annotated(
         dto::SessionEvent::RetryScheduled(r) => {
             let mut obj = serde_json::Map::new();
             if let Some(attempt) = r.attempt {
-                obj.insert("attempt".into(), serde_json::Value::from(attempt));
+                obj.insert("attempt".into(), attempt.into());
             }
             if let Some(next) = &r.nextRetryAt {
                 obj.insert("nextRetryAt".into(), next.clone());
@@ -382,12 +371,11 @@ pub fn to_updates_annotated(
             state.retry = Some(obj.clone());
             vec![info_update_with_meta("opencode/retry", &obj)]
         }
-        dto::SessionEvent::StepStarted(_) => state.take_retry().map_or_else(Vec::new, |_| {
-            vec![info_update_with_meta(
-                "opencode/retry",
-                &serde_json::Value::Null,
-            )]
-        }),
+        dto::SessionEvent::StepStarted(_) => state
+            .take_retry()
+            .map(|_| info_update_with_meta("opencode/retry", &serde_json::Value::Null))
+            .into_iter()
+            .collect(),
         dto::SessionEvent::CompactionStarted(c) if state.compaction_supported => {
             let id = state.open_compaction_id(c.inputID.as_ref());
             vec![SessionUpdate::CompactionUpdate(CompactionUpdate::new(
@@ -395,27 +383,28 @@ pub fn to_updates_annotated(
                 CompactionStatus::InProgress,
             ))]
         }
-        dto::SessionEvent::CompactionDelta(d) => {
-            if state.compaction_supported && !d.text.is_empty() {
-                let id = state.open_compaction_id(None);
-                vec![SessionUpdate::CompactionSummaryChunk(
-                    CompactionSummaryChunk::new(
-                        id,
-                        ContentBlock::Text(TextContent::new(d.text.clone())),
-                    ),
-                )]
-            } else {
-                vec![]
-            }
+        dto::SessionEvent::CompactionDelta(d)
+            if state.compaction_supported && !d.text.is_empty() =>
+        {
+            let id = state.open_compaction_id(None);
+            vec![SessionUpdate::CompactionSummaryChunk(
+                CompactionSummaryChunk::new(
+                    id,
+                    ContentBlock::Text(TextContent::new(d.text.clone())),
+                ),
+            )]
         }
         dto::SessionEvent::CompactionEnded(c) if state.compaction_supported => {
             let (id, had_progress) = state.take_compaction_id(c.inputID.as_ref());
+            let summary = c
+                .text
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| vec![ContentBlock::Text(TextContent::new(t.to_string()))])
+                .or_else(|| had_progress.then(Vec::new));
             let mut update = CompactionUpdate::new(id, CompactionStatus::Completed);
-            if let Some(text) = c.text.as_deref().filter(|t| !t.is_empty()) {
-                update =
-                    update.summary(vec![ContentBlock::Text(TextContent::new(text.to_string()))]);
-            } else if had_progress {
-                update = update.summary(Vec::new());
+            if let Some(summary) = summary {
+                update = update.summary(summary);
             }
             vec![SessionUpdate::CompactionUpdate(update)]
         }
@@ -442,7 +431,6 @@ pub fn to_updates_annotated(
             }
             vec![]
         }
-
         dto::SessionEvent::UsageUpdated(u) => {
             let (Some(used), Some(size)) = (state.last_step_used, state.context_limit) else {
                 return vec![];
@@ -450,10 +438,11 @@ pub fn to_updates_annotated(
             if used == 0 || size == 0 {
                 return vec![];
             }
-            let mut usage = UsageUpdate::new(used, size);
-            if let Some(cost) = u.cost {
-                usage = usage.cost(Cost::new(cost, "USD"));
-            }
+            let usage = UsageUpdate::new(used, size);
+            let usage = match u.cost {
+                Some(cost) => usage.cost(Cost::new(cost, "USD")),
+                None => usage,
+            };
             vec![SessionUpdate::UsageUpdate(usage)]
         }
         dto::SessionEvent::Renamed(r) => vec![SessionUpdate::SessionInfoUpdate(
@@ -470,13 +459,12 @@ pub fn count_entry_records(records: &[crate::dto::MessageRecord]) -> usize {
         .map(|r| match r.kind.as_str() {
             "user" => 1,
             "assistant" => {
-                let tools = r
+                1 + r
                     .content
                     .iter()
                     .flatten()
                     .filter(|p| matches!(p, crate::dto::Part::Tool { .. }))
-                    .count();
-                1 + tools
+                    .count()
             }
             _ => 0,
         })
@@ -491,68 +479,58 @@ fn to_tool_updates(
     match event {
         dto::SessionEvent::ToolInputStarted(t) => {
             let id = t.base.id.clone();
-            let learned_name = !state.tool_titles.contains_key(&id) && !t.name.is_empty();
+            let learned_name = !state.knows_tool(&id) && !t.name.is_empty();
             if learned_name {
                 state.tool_titles.insert(id.clone(), t.name.clone());
             }
             if state.is_introduced(&id) {
-                return if learned_name {
-                    vec![tool_update(
-                        &id,
-                        ToolCallUpdateFields::new().name(t.name.clone()),
-                    )]
-                } else {
-                    Vec::new()
-                };
+                return learned_name
+                    .then(|| tool_update(&id, ToolCallUpdateFields::new().name(t.name.clone())))
+                    .into_iter()
+                    .collect();
             }
             state.open_tool(id.clone());
             if is_spawner_name(&t.name) {
                 return Vec::new();
             }
-            let mut out = Vec::with_capacity(2);
-            out.extend(state.introduce_tool(
+            let decl = state.introduce_tool(
                 &id,
                 t.name.clone(),
                 tool_kind(&t.name),
                 ToolCallStatus::Pending,
                 None,
                 shell_terminal(state, &id, &t.name),
-            ));
-            out.push(tool_update(
+            );
+            let pending = tool_update(
                 &id,
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::Pending)
                     .title(t.name.clone()),
-            ));
-            out
+            );
+            decl.into_iter().chain([pending]).collect()
         }
         dto::SessionEvent::ToolInputEnded(t) => {
             let id = t.base.id.clone();
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&t.text) {
                 state.tool_inputs.insert(id.clone(), parsed);
             }
-            let mut out = Vec::with_capacity(2);
             let raw_input = serde_json::Value::String(t.text.clone());
-            if let Some(decl) =
-                state.introduce_tool_from_input(&id, ToolCallStatus::Pending, raw_input.clone())
-            {
-                out.push(decl);
-            }
-            out.push(tool_update(
-                &id,
-                ToolCallUpdateFields::new().raw_input(raw_input),
-            ));
-            out
+            let decl =
+                state.introduce_tool_from_input(&id, ToolCallStatus::Pending, raw_input.clone());
+            decl.into_iter()
+                .chain([tool_update(
+                    &id,
+                    ToolCallUpdateFields::new().raw_input(raw_input),
+                )])
+                .collect()
         }
         dto::SessionEvent::ToolCalled(t) => {
             let id = t.base.id.clone();
             state.tool_inputs.insert(id.clone(), t.input.clone());
-            let mut out = Vec::with_capacity(2);
-            if let Some(decl) =
-                state.introduce_tool_from_input(&id, ToolCallStatus::InProgress, t.input.clone())
-            {
-                out.push(decl);
-            }
+            let mut out: Vec<_> = state
+                .introduce_tool_from_input(&id, ToolCallStatus::InProgress, t.input.clone())
+                .into_iter()
+                .collect();
             let name = state.tool_name(&id).unwrap_or_default();
             let mut fields = ToolCallUpdateFields::new()
                 .status(ToolCallStatus::InProgress)
@@ -585,18 +563,19 @@ fn to_tool_updates(
                     title.to_owned()
                 });
             }
-            let mut terminal_exit: Option<serde_json::Map<String, serde_json::Value>> = None;
+            let mut terminal_exit = None;
             if let Some(stream) = state.terminal_streams.remove(&id) {
                 let terminal_id = &stream.terminal_id;
-                if let Some(exit) = t.metadata.as_ref().and_then(|m| m.exit) {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("terminal_id".into(), terminal_id.clone().into());
-                    obj.insert("exit_code".into(), exit.into());
+                terminal_exit = t.metadata.as_ref().and_then(|m| m.exit).map(|exit| {
+                    let mut obj = serde_json::Map::from_iter([
+                        ("terminal_id".into(), terminal_id.clone().into()),
+                        ("exit_code".into(), exit.into()),
+                    ]);
                     if let Some(signal) = t.metadata.as_ref().and_then(|m| m.signal.clone()) {
                         obj.insert("signal".into(), signal.into());
                     }
-                    terminal_exit = Some(obj);
-                }
+                    obj
+                });
                 if !stream.streamed.load(Ordering::SeqCst) {
                     let fallback: String = t
                         .content
@@ -609,14 +588,12 @@ fn to_tool_updates(
                     }
                 }
             }
-            out.push(match terminal_exit {
-                Some(exit) => {
-                    let mut meta = completion_meta.cloned().unwrap_or_default();
-                    meta.insert("terminal_exit".into(), serde_json::Value::Object(exit));
-                    tool_update_meta(&id, fields, Some(&meta))
-                }
-                None => tool_update_meta(&id, fields, completion_meta),
-            });
+            let mut meta = completion_meta.cloned();
+            if let Some(exit) = terminal_exit {
+                meta.get_or_insert_with(serde_json::Map::new)
+                    .insert("terminal_exit".into(), serde_json::Value::Object(exit));
+            }
+            out.push(tool_update_meta(&id, fields, meta.as_ref()));
             if let Some(plan) = plan_update_of(
                 state.tool_name(&id).unwrap_or_default(),
                 state.tool_input(&id),
@@ -628,8 +605,10 @@ fn to_tool_updates(
         }
         dto::SessionEvent::ToolFailed(t) => {
             let id = t.base.id.clone();
-            let mut out = Vec::with_capacity(2);
-            out.extend(state.finish_tool(&id, ToolCallStatus::Failed, None));
+            let mut out: Vec<_> = state
+                .finish_tool(&id, ToolCallStatus::Failed, None)
+                .into_iter()
+                .collect();
             let fields = failed_tool_fields(
                 state.tool_name(&id).unwrap_or_default(),
                 state.tool_input(&id).unwrap_or(&serde_json::Value::Null),
@@ -654,9 +633,9 @@ pub(crate) fn plan_update_of(
     if !name.eq_ignore_ascii_case("todowrite") {
         return None;
     }
-
-    let todos = input?.get("todos")?.as_array()?;
-    let entries = todos
+    let entries = input?
+        .get("todos")?
+        .as_array()?
         .iter()
         .filter_map(|todo| {
             let content = todo.get("content")?.as_str()?;
@@ -677,7 +656,6 @@ pub(crate) fn plan_update_of(
             Some(PlanEntry::new(content.to_string(), priority, status))
         })
         .collect();
-
     Some(if identified {
         SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::items(
             "opencode-todo",
@@ -704,16 +682,12 @@ pub(super) fn failed_tool_fields(
     blocks.push(ToolCallContent::from(ContentBlock::Text(TextContent::new(
         message.to_owned(),
     ))));
-
-    let mut raw_output = match serde_json::to_value(metadata) {
-        Ok(serde_json::Value::Object(mut entries)) => {
-            entries.retain(|_, value| !value.is_null());
-            entries
-        }
-        _ => serde_json::Map::new(),
-    };
+    let mut raw_output = serde_json::to_value(metadata)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    raw_output.retain(|_, value| !value.is_null());
     raw_output.insert("error".into(), message.into());
-
     let mut fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::Failed)
         .kind(tool_kind(name))
@@ -806,9 +780,10 @@ pub(crate) fn failure_outcome(error: &dto::StructuredError) -> TurnEnd {
 }
 
 pub fn step_failed_outcome(event: &dto::SessionEvent) -> Option<TurnEnd> {
-    match event {
-        dto::SessionEvent::StepFailed(s) => Some(failure_outcome(&s.error)),
-        _ => None,
+    if let dto::SessionEvent::StepFailed(s) = event {
+        Some(failure_outcome(&s.error))
+    } else {
+        None
     }
 }
 
@@ -834,12 +809,11 @@ pub(crate) fn tool_update_meta(
     fields: ToolCallUpdateFields,
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> SessionUpdate {
-    match meta {
-        Some(meta) => SessionUpdate::ToolCallUpdate(
-            ToolCallUpdate::new(tool_call_id.to_string(), fields).meta(meta.clone()),
-        ),
-        None => tool_update(tool_call_id, fields),
+    let mut call = ToolCallUpdate::new(tool_call_id.to_string(), fields);
+    if let Some(meta) = meta {
+        call = call.meta(meta.clone());
     }
+    SessionUpdate::ToolCallUpdate(call)
 }
 
 pub(crate) fn terminal_output_update(
@@ -847,11 +821,10 @@ pub(crate) fn terminal_output_update(
     terminal_id: &str,
     data: String,
 ) -> SessionUpdate {
-    let mut output = serde_json::Map::new();
-    output.insert("terminal_id".into(), terminal_id.into());
-    output.insert("data".into(), data.into());
-    let mut meta = serde_json::Map::new();
-    meta.insert("terminal_output".into(), serde_json::Value::Object(output));
+    let meta = serde_json::Map::from_iter([(
+        "terminal_output".into(),
+        serde_json::json!({"terminal_id": terminal_id, "data": data}),
+    )]);
     SessionUpdate::ToolCallUpdate(
         ToolCallUpdate::new(call_id.to_string(), ToolCallUpdateFields::new()).meta(meta),
     )
@@ -863,19 +836,33 @@ pub struct TerminalAttach {
     pub cwd: String,
 }
 
+pub(crate) fn tool_kind(name: &str) -> ToolKind {
+    if is_spawner_name(name) {
+        return ToolKind::Think;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" => ToolKind::Execute,
+        "read" => ToolKind::Read,
+        "grep"
+        | "glob"
+        | "context"
+        | "context7_resolve_library_id"
+        | "context7_get_library_docs" => ToolKind::Search,
+        "edit" | "apply_patch" | "patch" | "write" => ToolKind::Edit,
+        "webfetch" => ToolKind::Fetch,
+        _ => ToolKind::Other,
+    }
+}
+
 pub fn is_shell(name: &str) -> bool {
-    name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("shell")
+    matches!(tool_kind(name), ToolKind::Execute)
 }
 
 pub fn shell_terminal(state: &MappingState, id: &str, name: &str) -> Option<TerminalAttach> {
-    if state.shell_terminal && is_shell(name) {
-        Some(TerminalAttach {
-            terminal_id: format!("term_{id}"),
-            cwd: state.cwd.clone(),
-        })
-    } else {
-        None
-    }
+    (state.shell_terminal && is_shell(name)).then(|| TerminalAttach {
+        terminal_id: format!("term_{id}"),
+        cwd: state.cwd.clone(),
+    })
 }
 
 fn str_field(v: &serde_json::Value, key: &str) -> Option<String> {
@@ -891,41 +878,23 @@ pub(crate) fn shell_command_title(name: &str, input: &serde_json::Value) -> Opti
     str_field(input, "command").or_else(|| str_field(input, "cmd"))
 }
 
-pub(crate) fn tool_kind(name: &str) -> ToolKind {
-    match name.to_ascii_lowercase().as_str() {
-        "bash" | "shell" => ToolKind::Execute,
-        "webfetch" => ToolKind::Fetch,
-        "edit" | "apply_patch" | "patch" | "write" => ToolKind::Edit,
-        "grep"
-        | "glob"
-        | "context"
-        | "context7_resolve_library_id"
-        | "context7_get_library_docs" => ToolKind::Search,
-        "read" => ToolKind::Read,
-        "task" | "subagent" => ToolKind::Think,
-        _ => ToolKind::Other,
-    }
-}
-
 pub fn tool_locations(name: &str, input: &serde_json::Value, cwd: &str) -> Vec<ToolCallLocation> {
-    let lower = name.to_ascii_lowercase();
-    let path = match lower.as_str() {
-        "bash" | "shell" => {
+    let path = match tool_kind(name) {
+        ToolKind::Execute => {
             let workdir = str_field(input, "workdir").or_else(|| str_field(input, "cwd"));
-            let resolved = match workdir {
-                Some(w) if Path::new(&w).is_absolute() => w,
-                Some(w) => Path::new(cwd).join(w).to_string_lossy().into_owned(),
-                None => cwd.to_string(),
-            };
+            let resolved = workdir
+                .map(|w| {
+                    if Path::new(&w).is_absolute() {
+                        w
+                    } else {
+                        Path::new(cwd).join(w).to_string_lossy().into_owned()
+                    }
+                })
+                .unwrap_or_else(|| cwd.to_string());
             (!resolved.is_empty()).then_some(resolved)
         }
-        "read"
-        | "grep"
-        | "glob"
-        | "context"
-        | "context7_resolve_library_id"
-        | "context7_get_library_docs" => str_field(input, "path"),
-        "edit" | "write" | "patch" | "apply_patch" => str_field(input, "path")
+        ToolKind::Read | ToolKind::Search => str_field(input, "path"),
+        ToolKind::Edit => str_field(input, "path")
             .or_else(|| str_field(input, "filePath"))
             .or_else(|| str_field(input, "filepath")),
         _ => None,
@@ -955,30 +924,21 @@ fn image_content_block(part: &dto::ToolContent, no_aft: bool) -> Option<ToolCall
         return None;
     };
     let uri_prefix: String = uri.chars().take(40).collect();
-    let skip = |mime: &str, reason: &str| {
-        tracing::warn!(
-            mime = mime,
-            uri_prefix,
-            "file content block skipped: {reason}"
-        );
+    let skip = |mime: Option<&str>, reason: &str| {
+        tracing::warn!(mime = ?mime, uri_prefix, "file content block skipped: {reason}");
         None
     };
     let Some(mime_type) = mime.as_deref() else {
-        tracing::warn!(
-            mime = ?mime,
-            uri_prefix,
-            "file content block skipped: missing mime"
-        );
-        return None;
+        return skip(None, "missing mime");
     };
     if !mime_type.starts_with("image/") {
-        return skip(mime_type, "non-image mime (only image/* maps)");
+        return skip(Some(mime_type), "non-image mime (only image/* maps)");
     }
     let Some((prefix, payload)) = uri.split_once(";base64,") else {
-        return skip(mime_type, "uri is not a base64 data-URI");
+        return skip(Some(mime_type), "uri is not a base64 data-URI");
     };
     if !prefix.starts_with("data:") {
-        return skip(mime_type, "uri does not start with data:");
+        return skip(Some(mime_type), "uri does not start with data:");
     }
     Some(ToolCallContent::from(ContentBlock::Image(
         ImageContent::new(payload.to_string(), mime_type.to_string()).uri(uri.clone()),
@@ -997,16 +957,10 @@ pub fn tool_result_blocks(
             ToolContent::Text { text } => blocks.push(ToolCallContent::from(ContentBlock::Text(
                 TextContent::new(text.clone()),
             ))),
-            ToolContent::File { .. } => {
-                if let Some(block) = image_content_block(part, no_aft) {
-                    blocks.push(block);
-                }
-            }
-            ToolContent::Unknown => {
-                tracing::warn!(
-                    "unrecognized tool result content block variant dropped (serde(other))"
-                );
-            }
+            ToolContent::File { .. } => blocks.extend(image_content_block(part, no_aft)),
+            ToolContent::Unknown => tracing::warn!(
+                "unrecognized tool result content block variant dropped (serde(other))"
+            ),
         }
     }
     if let Some(meta) = metadata {
@@ -1021,10 +975,10 @@ pub fn single_diff_location(blocks: &[ToolCallContent]) -> Option<ToolCallLocati
         _ => None,
     });
     let d = diffs.next()?;
-    if diffs.next().is_some() {
-        return None;
-    }
-    Some(ToolCallLocation::new(d.path.clone()))
+    diffs
+        .next()
+        .is_none()
+        .then(|| ToolCallLocation::new(d.path.clone()))
 }
 
 #[cfg(test)]

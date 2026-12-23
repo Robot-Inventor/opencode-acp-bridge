@@ -44,7 +44,10 @@ pub fn classify_probe_error(url: &str, err: &ApiError) -> ProbeError {
 }
 
 pub async fn probe_server(client: &OpencodeClient, url: &str) -> Result<(), ProbeError> {
-    client.info().await.map_err(|e| classify_probe_error(url, &e))
+    client
+        .info()
+        .await
+        .map_err(|e| classify_probe_error(url, &e))
 }
 
 #[cfg(test)]

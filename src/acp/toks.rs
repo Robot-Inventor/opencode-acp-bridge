@@ -40,6 +40,7 @@ pub fn tokens_per_second(history: &[dto::MessageRecord], message_index: usize) -
         return None;
     }
     let mut total_ms = 0.0;
+    let mut output = 0.0;
     for step in &steps {
         let time = step.time.as_ref()?;
         let streamed = time.streamed?;
@@ -57,8 +58,8 @@ pub fn tokens_per_second(history: &[dto::MessageRecord], message_index: usize) -
             }
         };
         total_ms += duration_ms;
+        output += step_tokens(step);
     }
-    let output: f64 = steps.iter().map(|step| step_tokens(step)).sum();
     if output <= 0.0 || total_ms <= 0.0 {
         return None;
     }
@@ -87,11 +88,10 @@ fn cache_rate(history: &[dto::MessageRecord], message_index: usize) -> Option<f6
 }
 
 fn hidden_reasoning(step: &dto::MessageRecord) -> bool {
-    let reasoning = step
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.reasoning)
-        .unwrap_or_default();
+    let Some(tokens) = step.tokens.as_ref() else {
+        return false;
+    };
+    let reasoning = tokens.reasoning.unwrap_or_default();
     if reasoning == 0 {
         return false;
     }
@@ -109,17 +109,10 @@ fn hidden_reasoning(step: &dto::MessageRecord) -> bool {
 }
 
 fn step_tokens(step: &dto::MessageRecord) -> f64 {
-    let output = step
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.output)
-        .unwrap_or_default();
-    let reasoning = step
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.reasoning)
-        .unwrap_or_default();
-    (output + reasoning) as f64
+    let Some(tokens) = step.tokens.as_ref() else {
+        return 0.0;
+    };
+    (tokens.output.unwrap_or_default() + tokens.reasoning.unwrap_or_default()) as f64
 }
 
 fn turn_steps(history: &[dto::MessageRecord], message_index: usize) -> Vec<&dto::MessageRecord> {

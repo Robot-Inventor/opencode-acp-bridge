@@ -21,26 +21,20 @@ pub fn is_spawner_name(name: &str) -> bool {
 }
 
 pub(crate) fn spawner_display_title(name: &str, input: Option<&serde_json::Value>) -> String {
-    let description = input
+    input
         .and_then(|i| i.get("description"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match description {
-        Some(d) => truncate_title(d),
-        None => name.to_string(),
-    }
+        .filter(|s| !s.is_empty())
+        .map(truncate_title)
+        .unwrap_or_else(|| name.to_string())
 }
 
 fn truncate_title(s: &str) -> String {
-    let count = s.chars().count();
-    if count <= 80 {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(80).collect();
-        out.push('…');
-        out
+    if s.chars().count() <= 80 {
+        return s.to_string();
     }
+    format!("{}…", s.chars().take(80).collect::<String>())
 }
 
 pub fn subagent_announce(child_id: &str, title: &str, cwd: &str, running: bool) -> SessionUpdate {
@@ -99,14 +93,11 @@ pub fn subagent_card_settle(
 ) -> SessionUpdate {
     let status = match end {
         ChildEnd::Succeeded => ToolCallStatus::Completed,
-        ChildEnd::Failed | ChildEnd::Cancelled => ToolCallStatus::Failed,
+        _ => ToolCallStatus::Failed,
     };
+    let fields = ToolCallUpdateFields::new().status(status);
     SessionUpdate::ToolCallUpdate(
-        ToolCallUpdate::new(
-            call_id.to_string(),
-            ToolCallUpdateFields::new().status(status),
-        )
-        .meta(meta.clone()),
+        ToolCallUpdate::new(call_id.to_string(), fields).meta(meta.clone()),
     )
 }
 
@@ -115,15 +106,15 @@ pub fn subagent_meta(
     start: usize,
     end: Option<usize>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut info = serde_json::Map::new();
-    info.insert("session_id".into(), serde_json::Value::from(session_id));
-    info.insert("message_start_index".into(), serde_json::Value::from(start));
-    info.insert(
-        "message_end_index".into(),
-        end.map_or(serde_json::Value::Null, serde_json::Value::from),
-    );
     let mut meta = serde_json::Map::new();
-    meta.insert(SUBAGENT_META_KEY.into(), serde_json::Value::Object(info));
+    meta.insert(
+        SUBAGENT_META_KEY.into(),
+        serde_json::json!({
+            "session_id": session_id,
+            "message_start_index": start,
+            "message_end_index": end.map_or(serde_json::Value::Null, serde_json::Value::from),
+        }),
+    );
     meta
 }
 
@@ -146,12 +137,6 @@ pub struct ChildTrack {
     card_settled: bool,
 }
 
-fn record_counted(set: &mut std::collections::HashSet<String>, entries: &mut usize, id: &str) {
-    if set.insert(id.to_string()) {
-        *entries += 1;
-    }
-}
-
 impl ChildTrack {
     pub(super) fn new(child_id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
@@ -162,11 +147,15 @@ impl ChildTrack {
     }
 
     pub fn record_message(&mut self, id: &str) {
-        record_counted(&mut self.counted_messages, &mut self.entries, id);
+        if self.counted_messages.insert(id.to_string()) {
+            self.entries += 1;
+        }
     }
 
     pub fn record_tool(&mut self, id: &str) {
-        record_counted(&mut self.counted_tools, &mut self.entries, id);
+        if self.counted_tools.insert(id.to_string()) {
+            self.entries += 1;
+        }
     }
 
     pub fn push_card_line(&mut self, label: String) {
@@ -188,14 +177,16 @@ impl ChildTrack {
     }
 
     pub fn meta_closed(&self) -> serde_json::Map<String, serde_json::Value> {
-        let start = self.announced_start.unwrap_or(self.entries);
-        subagent_meta(&self.child_id, start, Some(self.entries.saturating_sub(1)))
+        subagent_meta(
+            &self.child_id,
+            self.announced_start.unwrap_or(self.entries),
+            Some(self.entries.saturating_sub(1)),
+        )
     }
 
     pub fn should_announce(&self, start: usize) -> bool {
         self.announced_start != Some(start)
     }
-
     pub fn mark_announced(&mut self, start: usize) {
         self.announced_start = Some(start);
     }
@@ -206,9 +197,21 @@ impl ChildTrack {
         self.mark_announced(self.entries);
     }
 
-    pub fn buffer(&mut self, event: dto::SessionEvent) -> bool {
-        let full = self.pending.len() >= PENDING_CAP;
-        if full {
+    fn settle_if_pending(&mut self, call_id: &str) -> Option<Settle> {
+        if self.card_settled {
+            return None;
+        }
+        let end = self.finished?;
+        self.card_settled = true;
+        Some(Settle {
+            call_id: call_id.to_owned(),
+            child_id: self.child_id.clone(),
+            end,
+        })
+    }
+
+    pub fn buffer(&mut self, event: dto::SessionEvent) {
+        if self.pending.len() >= PENDING_CAP {
             tracing::warn!(
                 child = %self.child_id,
                 "subagent pending buffer full — dropping oldest buffered child event"
@@ -216,7 +219,6 @@ impl ChildTrack {
             self.pending.pop_front();
         }
         self.pending.push_back(event);
-        !full
     }
 
     pub fn drain(&mut self) -> Vec<dto::SessionEvent> {
@@ -243,7 +245,6 @@ impl SubagentTracker {
     pub fn with_replayed_links(links: impl Iterator<Item = (String, String)>) -> Self {
         let replayed_links: HashMap<String, String> = links.collect();
         let known_children = replayed_links.values().cloned().collect();
-
         Self {
             replayed_links,
             known_children,
@@ -275,38 +276,39 @@ impl SubagentTracker {
     pub fn call_child(&self, call_id: &str) -> Option<&str> {
         self.call_to_child.get(call_id).map(String::as_str)
     }
-
     pub fn is_child(&self, session_id: &str) -> bool {
         self.children.contains_key(session_id)
     }
-
     pub fn child(&self, child_id: &str) -> Option<&ChildTrack> {
         self.children.get(child_id)
     }
 
     pub fn child_display_title(&self, child_id: &str) -> String {
         self.child(child_id)
-            .map(|t| t.title.clone())
+            .map(|t| t.title.as_str())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Subagent".to_string())
+            .unwrap_or("Subagent")
+            .to_string()
     }
 
     pub fn child_mut(&mut self, child_id: &str) -> Option<&mut ChildTrack> {
         self.children.get_mut(child_id)
     }
-
     pub fn child_end(&self, child_id: &str) -> Option<ChildEnd> {
         self.child(child_id).and_then(|t| t.finished)
     }
-
     fn retire_unpaired(&mut self, call_id: &str) {
         self.unpaired_calls.retain(|c| c.call_id != call_id);
     }
 
     fn take_unpaired(&mut self, matches: impl FnMut(&UnpairedCall) -> bool) -> Option<String> {
         let index = self.unpaired_calls.iter().position(matches)?;
-        let call = self.unpaired_calls.remove(index).expect("indexed entry");
-        Some(call.call_id)
+        Some(
+            self.unpaired_calls
+                .remove(index)
+                .expect("indexed entry")
+                .call_id,
+        )
     }
 
     pub fn mark_child_finished(&mut self, child_id: &str, end: ChildEnd) -> Option<Settle> {
@@ -316,15 +318,7 @@ impl SubagentTracker {
         }
         track.finished = Some(end);
         let call_id = track.active_call.clone()?;
-        if !track.card_settled {
-            track.card_settled = true;
-            return Some(Settle {
-                call_id,
-                child_id: child_id.to_string(),
-                end,
-            });
-        }
-        None
+        track.settle_if_pending(&call_id)
     }
 
     fn pair_direct(
@@ -342,30 +336,20 @@ impl SubagentTracker {
             .or_insert_with(|| ChildTrack::new(child_id, title));
         if track.parent_call.is_some() {
             let start = track.entries;
-            if track.should_announce(start) {
-                track.mark_announced(start);
-                track.active_call = Some(call_id.to_string());
-                track.finished = None;
-                track.card_settled = false;
-                return (Some((child_id.to_string(), call_id.to_string())), None);
+            if !track.should_announce(start) {
+                return (None, None);
             }
-            return (None, None);
+            track.mark_announced(start);
+            track.active_call = Some(call_id.to_string());
+            track.finished = None;
+            track.card_settled = false;
+            return (Some((child_id.to_string(), call_id.to_string())), None);
         }
         if track.title.is_empty() {
             track.title = title.to_string();
         }
         track.attach_call(call_id);
-        let settle = match track.finished {
-            Some(end) if !track.card_settled => {
-                track.card_settled = true;
-                Some(Settle {
-                    call_id: call_id.to_string(),
-                    child_id: child_id.to_string(),
-                    end,
-                })
-            }
-            _ => None,
-        };
+        let settle = track.settle_if_pending(call_id);
         (Some((child_id.to_string(), call_id.to_string())), settle)
     }
 
@@ -391,20 +375,17 @@ impl SubagentTracker {
         if track.title.is_empty() {
             track.title = title.to_string();
         }
-        match matched_call {
-            Some(call_id) => {
-                self.call_to_child
-                    .insert(call_id.clone(), child_id.to_string());
-                track.attach_call(&call_id);
-                Some((child_id.to_string(), call_id))
-            }
-            None => {
-                tracing::warn!(
-                    child = %child_id,
-                    "child session created without a matching spawner call observed — buffering its events"
-                );
-                Some((child_id.to_string(), String::new()))
-            }
+        if let Some(call_id) = matched_call {
+            self.call_to_child
+                .insert(call_id.clone(), child_id.to_string());
+            track.attach_call(&call_id);
+            Some((child_id.to_string(), call_id))
+        } else {
+            tracing::warn!(
+                child = %child_id,
+                "child session created without a matching spawner call observed — buffering its events"
+            );
+            Some((child_id.to_string(), String::new()))
         }
     }
 }
@@ -450,17 +431,7 @@ pub struct Settle {
 }
 
 fn input_session_id(input: &serde_json::Value) -> Option<&str> {
-    input
-        .as_object()
-        .and_then(|o| o.get("sessionID"))
-        .and_then(|v| v.as_str())
-}
-
-/// A linkage target is only a CHILD when it is another session: the shell
-/// tool's `tool.progress` metadata echoes the CALLING session's own id
-/// (`sessionID: <parent>`), which must never pair the parent with itself.
-fn links_child(parent_id: &str, candidate: &str) -> bool {
-    candidate != parent_id
+    input.as_object()?.get("sessionID")?.as_str()
 }
 
 pub fn track_event(
@@ -470,14 +441,14 @@ pub fn track_event(
 ) -> TrackerOutcome {
     match event {
         dto::SessionEvent::SessionCreated(created) => {
-            let Some(child_id) = created.sessionID.as_deref() else {
+            let Some(child_id) = created
+                .sessionID
+                .as_deref()
+                .filter(|_| created.parentID.as_deref() == Some(parent_id))
+            else {
                 return TrackerOutcome::default();
             };
-            if created.parentID.as_deref() != Some(parent_id) {
-                return TrackerOutcome::default();
-            }
-            let title = created.title.clone().unwrap_or_default();
-            match tracker.pair_created(child_id, &title) {
+            match tracker.pair_created(child_id, created.title.as_deref().unwrap_or_default()) {
                 Some((child_id, call_id)) if !call_id.is_empty() => {
                     announce_outcome(tracker, child_id, call_id)
                 }
@@ -507,7 +478,8 @@ pub fn track_event(
                 .metadata
                 .as_ref()
                 .and_then(|m| m.sessionID.as_deref())
-                .filter(|c| !c.is_empty() && links_child(parent_id, c))
+                // The shell tool echoes the calling session's own id here; never pair a parent with itself.
+                .filter(|c| !c.is_empty() && *c != parent_id)
             else {
                 return TrackerOutcome::default();
             };
@@ -559,7 +531,7 @@ fn pair_from_input(
         return TrackerOutcome::default();
     }
     let Some(child) = input_session_id(input)
-        .filter(|candidate| !candidate.is_empty() && links_child(parent_id, candidate))
+        .filter(|candidate| !candidate.is_empty() && *candidate != parent_id)
     else {
         return TrackerOutcome::default();
     };
@@ -584,13 +556,13 @@ fn pair_from_input(
 }
 
 fn settle_outcome(tracker: &mut SubagentTracker, child: &str, end: ChildEnd) -> TrackerOutcome {
-    match tracker.mark_child_finished(child, end) {
-        Some(settle) => TrackerOutcome {
+    tracker
+        .mark_child_finished(child, end)
+        .map(|settle| TrackerOutcome {
             settle: Some(settle),
             ..TrackerOutcome::default()
-        },
-        None => TrackerOutcome::default(),
-    }
+        })
+        .unwrap_or_default()
 }
 
 fn terminal_call(tracker: &mut SubagentTracker, id: &str) -> TrackerOutcome {
@@ -646,16 +618,17 @@ fn pair_announce(
         .or_else(|| title_hint.map(str::to_string))
         .unwrap_or_default();
     let (announce, settle) = tracker.pair_direct(call_id, child, &title);
-    match announce {
-        Some((child_id, call_id)) => TrackerOutcome {
+    if let Some((child_id, call_id)) = announce {
+        TrackerOutcome {
             settle,
             ..announce_outcome(tracker, child_id, call_id)
-        },
-        None => TrackerOutcome {
+        }
+    } else {
+        TrackerOutcome {
             reference_only: Some((child.to_string(), call_id.to_string())),
             settle,
             ..TrackerOutcome::default()
-        },
+        }
     }
 }
 
@@ -718,9 +691,7 @@ fn child_tool_boundary(
     track: &mut ChildTrack,
 ) -> Option<(String, Vec<ToolCallContent>)> {
     match event {
-        dto::SessionEvent::ToolInputStarted(t) => {
-            track.push_card_line(t.name.clone());
-        }
+        dto::SessionEvent::ToolInputStarted(t) => track.push_card_line(t.name.clone()),
         dto::SessionEvent::ToolCalled(t) => {
             let name = state.tool_name(&t.base.id).unwrap_or("tool").to_string();
             let arg = t
@@ -737,6 +708,5 @@ fn child_tool_boundary(
         }
         _ => return None,
     }
-    let parent_call = track.parent_call.clone()?;
-    Some((parent_call, track.card_content()))
+    Some((track.parent_call.clone()?, track.card_content()))
 }

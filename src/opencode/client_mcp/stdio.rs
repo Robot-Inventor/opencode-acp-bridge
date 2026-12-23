@@ -1,12 +1,9 @@
-use std::process::Stdio;
-
+use super::{PipeEnd, Socket, StdioServer};
 use futures_util::{SinkExt, StreamExt};
+use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio_tungstenite::tungstenite::protocol::Message;
-
-use super::{PipeEnd, Socket, StdioServer};
-
 /// A spawned MCP server. On Windows the direct child can be a batch shim that
 /// hosts the real server as a grandchild, so the whole process tree is put in
 /// a job object that kills it when the handle drops. On Unix the child leads
@@ -18,7 +15,6 @@ pub(super) struct McpChild {
     #[cfg(unix)]
     group: Option<i32>,
 }
-
 impl McpChild {
     pub(super) fn spawn(server: &StdioServer, directory: &str) -> std::io::Result<Self> {
         // The client may name a bare executable (`npx`): Windows resolves PATH
@@ -28,8 +24,7 @@ impl McpChild {
         // wrapping it in `cmd /c` would break paths with spaces. The job object
         // below ends the real server when the shim's cmd.exe is killed, and
         // well-behaved servers also exit on stdin EOF.
-        let has_separator = server.command.components().count() > 1;
-        let command = if has_separator {
+        let command = if server.command.components().count() > 1 {
             server.command.clone()
         } else {
             which::which(&server.command).unwrap_or_else(|_| server.command.clone())
@@ -68,7 +63,6 @@ impl McpChild {
         })
     }
 }
-
 #[cfg(unix)]
 impl Drop for McpChild {
     fn drop(&mut self) {
@@ -82,7 +76,6 @@ impl Drop for McpChild {
         }
     }
 }
-
 /// Puts `child` in a job that terminates the whole tree when the handle drops.
 ///
 /// The assignment races a shim that launches its real server between
@@ -97,7 +90,6 @@ fn job_kill_on_close(child: &Child) -> std::io::Result<std::os::windows::io::Own
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
-
     let Some(child_handle) = child.raw_handle() else {
         return Err(std::io::Error::other("the child process has no handle"));
     };
@@ -124,7 +116,6 @@ fn job_kill_on_close(child: &Child) -> std::io::Result<std::os::windows::io::Own
         Ok(job)
     }
 }
-
 pub(super) async fn pipe(name: &str, child: &mut McpChild, socket: &mut Socket) -> PipeEnd {
     let mut stdin = child
         .child
@@ -159,7 +150,11 @@ pub(super) async fn pipe(name: &str, child: &mut McpChild, socket: &mut Socket) 
                 stdin.flush().await
             };
             if let Err(error) = delivery.await {
-                tracing::warn!(server = %writer_name, %error, "writing to the client MCP server's stdin failed");
+                tracing::warn!(
+                    server = %writer_name,
+                    %error,
+                    "writing to the client MCP server's stdin failed"
+                );
                 break;
             }
         }
@@ -192,13 +187,9 @@ pub(super) async fn pipe(name: &str, child: &mut McpChild, socket: &mut Socket) 
                         break PipeEnd::Child;
                     }
                 }
-                frame => {
-                    if let Some(end) =
-                        super::handle_socket_frame(name, frame, &mut sink).await
-                    {
-                        break end;
-                    }
-                }
+                frame => if let Some(end) = super::handle_socket_frame(name, frame, &mut sink).await {
+                    break end;
+                },
             },
         }
     };

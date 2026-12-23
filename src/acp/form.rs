@@ -31,12 +31,16 @@ impl FormField {
         self.base().title.as_deref()
     }
 
+    fn is_external(&self) -> bool {
+        matches!(self, FormField::External(_))
+    }
+
     fn required(&self) -> bool {
-        !matches!(self, FormField::External(_)) && self.base().required.unwrap_or(false)
+        !self.is_external() && self.base().required.unwrap_or(false)
     }
 
     fn hidden(&self) -> bool {
-        !matches!(self, FormField::External(_)) && self.base().hidden.unwrap_or(false)
+        !self.is_external() && self.base().hidden.unwrap_or(false)
     }
 
     fn custom(&self) -> bool {
@@ -104,9 +108,7 @@ pub fn requested_schema(form: &FormInfo, form_elicitation: bool) -> Option<Elici
     let mut schema = ElicitationSchema::new();
     for field in &form.fields {
         let base = field.base();
-        if matches!(field, FormField::External(_))
-            || base.when.as_ref().is_some_and(|w| !w.is_empty())
-        {
+        if field.is_external() || base.when.as_ref().is_some_and(|w| !w.is_empty()) {
             return None;
         }
         if field.hidden() {

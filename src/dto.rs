@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+macro_rules! wire_struct {
+    ($( $(#[$attr:meta])* $name:ident { $($fields:tt)* } )*) => {
+        $(
+            #[derive(Debug, Clone, Deserialize)]
+            $(#[$attr])*
+            pub struct $name { $($fields)* }
+        )*
+    };
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Location {
     pub directory: String,
@@ -170,9 +180,70 @@ impl PromptFile {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct InboxUserMessage {
-    pub id: String,
+wire_struct! {
+    InboxUserMessage { pub id: String }
+    InboxEnqueued { pub inboxID: String, pub sessionID: Option<String>, pub item: Option<InboxEventItem> }
+    InboxDelivered { pub inboxID: String, pub sessionID: String }
+    InboxEventItem { #[serde(default, rename = "type")] pub kind: Option<String>, pub payload: Option<InboxPayload> }
+    FormOption { pub value: String, pub label: String, pub description: Option<String> }
+    #[serde(rename_all = "camelCase")]
+    FormWhen { pub key: String, pub op: String, pub value: serde_json::Value }
+    #[serde(rename_all = "camelCase")]
+    FormFieldBase {
+        pub key: String,
+        pub title: Option<String>,
+        pub description: Option<String>,
+        pub required: Option<bool>,
+        pub hidden: Option<bool>,
+        pub when: Option<Vec<FormWhen>>,
+    }
+    #[serde(rename_all = "camelCase")]
+    FormStringField {
+        #[serde(flatten)] pub base: FormFieldBase,
+        pub format: Option<String>,
+        pub min_length: Option<u64>,
+        pub max_length: Option<u64>,
+        pub pattern: Option<String>,
+        pub default: Option<String>,
+        pub options: Option<Vec<FormOption>>,
+        pub custom: Option<bool>,
+    }
+    #[serde(rename_all = "camelCase")]
+    FormNumberField {
+        #[serde(flatten)] pub base: FormFieldBase,
+        pub minimum: Option<f64>,
+        pub maximum: Option<f64>,
+        pub default: Option<f64>,
+    }
+    #[serde(rename_all = "camelCase")]
+    FormIntegerField {
+        #[serde(flatten)] pub base: FormFieldBase,
+        pub minimum: Option<i64>,
+        pub maximum: Option<i64>,
+        pub default: Option<i64>,
+    }
+    #[serde(rename_all = "camelCase")]
+    FormBooleanField { #[serde(flatten)] pub base: FormFieldBase, pub default: Option<bool> }
+    #[serde(rename_all = "camelCase")]
+    FormMultiselectField {
+        #[serde(flatten)] pub base: FormFieldBase,
+        pub options: Vec<FormOption>,
+        pub min_items: Option<u64>,
+        pub max_items: Option<u64>,
+        pub custom: Option<bool>,
+        pub default: Option<Vec<String>>,
+    }
+    #[serde(rename_all = "camelCase")]
+    FormExternalField { #[serde(flatten)] pub base: FormFieldBase, pub url: String }
+    FormCreated { pub form: FormInfo }
+    FormInfo {
+        pub id: String,
+        pub sessionID: String,
+        pub title: String,
+        pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        pub fields: Vec<FormField>,
+    }
+    FormStatus { pub id: String, pub sessionID: String }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -180,41 +251,6 @@ pub struct InboxUserMessage {
 pub struct InboxPayload {
     pub text: Option<String>,
     pub files: Option<Vec<AttachmentFile>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct InboxEnqueued {
-    pub inboxID: String,
-    pub sessionID: Option<String>,
-    pub item: Option<InboxEventItem>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct InboxDelivered {
-    pub inboxID: String,
-    pub sessionID: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct InboxEventItem {
-    #[serde(default, rename = "type")]
-    pub kind: Option<String>,
-    pub payload: Option<InboxPayload>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FormOption {
-    pub value: String,
-    pub label: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormWhen {
-    pub key: String,
-    pub op: String,
-    pub value: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,99 +262,6 @@ pub enum FormField {
     Boolean(FormBooleanField),
     Multiselect(FormMultiselectField),
     External(FormExternalField),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormFieldBase {
-    pub key: String,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub required: Option<bool>,
-    pub hidden: Option<bool>,
-    pub when: Option<Vec<FormWhen>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormStringField {
-    #[serde(flatten)]
-    pub base: FormFieldBase,
-    pub format: Option<String>,
-    pub min_length: Option<u64>,
-    pub max_length: Option<u64>,
-    pub pattern: Option<String>,
-    pub default: Option<String>,
-    pub options: Option<Vec<FormOption>>,
-    pub custom: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormNumberField {
-    #[serde(flatten)]
-    pub base: FormFieldBase,
-    pub minimum: Option<f64>,
-    pub maximum: Option<f64>,
-    pub default: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormIntegerField {
-    #[serde(flatten)]
-    pub base: FormFieldBase,
-    pub minimum: Option<i64>,
-    pub maximum: Option<i64>,
-    pub default: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormBooleanField {
-    #[serde(flatten)]
-    pub base: FormFieldBase,
-    pub default: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormMultiselectField {
-    #[serde(flatten)]
-    pub base: FormFieldBase,
-    pub options: Vec<FormOption>,
-    pub min_items: Option<u64>,
-    pub max_items: Option<u64>,
-    pub custom: Option<bool>,
-    pub default: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FormExternalField {
-    #[serde(flatten)]
-    pub base: FormFieldBase,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FormCreated {
-    pub form: FormInfo,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FormInfo {
-    pub id: String,
-    pub sessionID: String,
-    pub title: String,
-    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
-    pub fields: Vec<FormField>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FormStatus {
-    pub id: String,
-    pub sessionID: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -553,59 +496,29 @@ pub struct EventEnvelope {
     pub data: Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionRef {
-    pub sessionID: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct MessageRef {
-    pub sessionID: String,
-    pub assistantMessageID: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct OrdinalRef {
-    pub sessionID: String,
-    pub assistantMessageID: String,
-    pub ordinal: Option<u32>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolRef {
-    pub sessionID: String,
-    pub assistantMessageID: String,
-    pub id: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ExecutionFailed {
-    #[serde(flatten)]
-    pub session: SessionRef,
-    pub error: StructuredError,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StepStarted {
-    #[serde(flatten)]
-    pub session: SessionRef,
-    pub agent: Option<String>,
-    pub model: Option<ModelRef>,
-    pub assistantMessageID: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StepEnded {
-    #[serde(flatten)]
-    pub session: SessionRef,
-    pub assistantMessageID: String,
-    pub finish: Option<String>,
-    pub rawFinish: Option<String>,
-    pub cost: Option<f64>,
-    pub tokens: Option<Usage>,
-    pub snapshot: Option<Value>,
-    #[serde(default, deserialize_with = "step_ended_files")]
-    pub files: Option<Vec<String>>,
+wire_struct! {
+    SessionRef { pub sessionID: String }
+    MessageRef { pub sessionID: String, pub assistantMessageID: String }
+    OrdinalRef { pub sessionID: String, pub assistantMessageID: String, pub ordinal: Option<u32> }
+    ToolRef { pub sessionID: String, pub assistantMessageID: String, pub id: String }
+    ExecutionFailed { #[serde(flatten)] pub session: SessionRef, pub error: StructuredError }
+    StepStarted {
+        #[serde(flatten)] pub session: SessionRef,
+        pub agent: Option<String>,
+        pub model: Option<ModelRef>,
+        pub assistantMessageID: String,
+    }
+    StepEnded {
+        #[serde(flatten)] pub session: SessionRef,
+        pub assistantMessageID: String,
+        pub finish: Option<String>,
+        pub rawFinish: Option<String>,
+        pub cost: Option<f64>,
+        pub tokens: Option<Usage>,
+        pub snapshot: Option<Value>,
+        #[serde(default, deserialize_with = "step_ended_files")]
+        pub files: Option<Vec<String>>,
+    }
 }
 
 fn step_ended_files<'de, D>(de: D) -> Result<Option<Vec<String>>, D::Error>
@@ -626,63 +539,66 @@ where
         .ok())
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct TextDelta {
-    #[serde(flatten)]
-    pub base: OrdinalRef,
-    pub delta: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TextEnded {
-    #[serde(flatten)]
-    pub base: OrdinalRef,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ReasoningStarted {
-    #[serde(flatten)]
-    pub base: OrdinalRef,
-    pub state: Option<Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolInputStarted {
-    #[serde(flatten)]
-    pub base: ToolRef,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolInputEnded {
-    #[serde(flatten)]
-    pub base: ToolRef,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolCalled {
-    #[serde(flatten)]
-    pub base: ToolRef,
-    pub input: Value,
-    pub executed: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolSuccess {
-    #[serde(flatten)]
-    pub base: ToolRef,
-    pub content: Option<Vec<ToolContent>>,
-    pub metadata: Option<ToolMetadata>,
-    pub executed: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolProgress {
-    #[serde(flatten)]
-    pub base: ToolRef,
-    pub metadata: Option<ToolProgressMeta>,
+wire_struct! {
+    TextDelta { #[serde(flatten)] pub base: OrdinalRef, pub delta: String }
+    TextEnded { #[serde(flatten)] pub base: OrdinalRef, pub text: String }
+    ReasoningStarted { #[serde(flatten)] pub base: OrdinalRef, pub state: Option<Value> }
+    ToolInputStarted { #[serde(flatten)] pub base: ToolRef, pub name: String }
+    ToolInputEnded { #[serde(flatten)] pub base: ToolRef, pub text: String }
+    ToolCalled { #[serde(flatten)] pub base: ToolRef, pub input: Value, pub executed: Option<bool> }
+    ToolSuccess {
+        #[serde(flatten)] pub base: ToolRef,
+        pub content: Option<Vec<ToolContent>>,
+        pub metadata: Option<ToolMetadata>,
+        pub executed: Option<bool>,
+    }
+    ToolProgress { #[serde(flatten)] pub base: ToolRef, pub metadata: Option<ToolProgressMeta> }
+    ToolRefError {
+        #[serde(flatten)] pub base: ToolRef,
+        pub error: StructuredError,
+        pub content: Option<Vec<ToolContent>>,
+        pub metadata: Option<ToolMetadata>,
+    }
+    StepFailed {
+        #[serde(flatten)] pub session: SessionRef,
+        pub assistantMessageID: String,
+        pub error: StructuredError,
+        pub finish: Option<String>,
+        pub tokens: Option<Usage>,
+    }
+    RetryScheduled {
+        pub sessionID: String,
+        pub attempt: Option<u32>,
+        pub nextRetryAt: Option<Value>,
+        pub error: Option<StructuredError>,
+    }
+    CompactionStarted {
+        pub sessionID: String,
+        pub reason: Option<String>,
+        pub recent: Option<String>,
+        pub inputID: Option<String>,
+    }
+    CompactionEnded {
+        pub sessionID: String,
+        pub reason: Option<String>,
+        pub inputID: Option<String>,
+        pub text: Option<String>,
+    }
+    CompactionDelta { pub sessionID: String, #[serde(default)] pub text: String }
+    CompactionFailed {
+        pub sessionID: String,
+        pub reason: Option<String>,
+        pub inputID: Option<String>,
+        pub error: Option<StructuredError>,
+    }
+    ModelOrProviderUpdated {}
+    CatalogUpdated { pub kind: String, pub location: Option<Location> }
+    UsageUpdated {
+        #[serde(flatten)] pub session: SessionRef,
+        pub cost: Option<f64>,
+        pub tokens: Option<Usage>,
+    }
+    SessionRenamed { #[serde(flatten)] pub session: SessionRef, pub title: String }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -693,88 +609,6 @@ pub struct ToolProgressMeta {
     pub shellID: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolRefError {
-    #[serde(flatten)]
-    pub base: ToolRef,
-    pub error: StructuredError,
-    pub content: Option<Vec<ToolContent>>,
-    pub metadata: Option<ToolMetadata>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StepFailed {
-    #[serde(flatten)]
-    pub session: SessionRef,
-    pub assistantMessageID: String,
-    pub error: StructuredError,
-    pub finish: Option<String>,
-    pub tokens: Option<Usage>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RetryScheduled {
-    pub sessionID: String,
-    pub attempt: Option<u32>,
-    pub nextRetryAt: Option<Value>,
-    pub error: Option<StructuredError>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CompactionStarted {
-    pub sessionID: String,
-    pub reason: Option<String>,
-    pub recent: Option<String>,
-    pub inputID: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CompactionEnded {
-    pub sessionID: String,
-    pub reason: Option<String>,
-    pub inputID: Option<String>,
-    pub text: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CompactionDelta {
-    pub sessionID: String,
-    #[serde(default)]
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CompactionFailed {
-    pub sessionID: String,
-    pub reason: Option<String>,
-    pub inputID: Option<String>,
-    pub error: Option<StructuredError>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ModelOrProviderUpdated {}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CatalogUpdated {
-    pub kind: String,
-    pub location: Option<Location>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct UsageUpdated {
-    #[serde(flatten)]
-    pub session: SessionRef,
-    pub cost: Option<f64>,
-    pub tokens: Option<Usage>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionRenamed {
-    #[serde(flatten)]
-    pub session: SessionRef,
-    pub title: String,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct SessionCreated {
@@ -783,53 +617,32 @@ pub struct SessionCreated {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PermissionSource {
-    #[serde(rename = "type", default)]
-    pub kind: Option<String>,
-    pub messageID: Option<String>,
-    pub id: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PermissionAsked {
-    pub id: String,
-    pub sessionID: String,
-    pub action: String,
-    pub resources: Vec<String>,
-    pub save: Option<Vec<String>>,
-    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
-    pub source: Option<PermissionSource>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PermissionReplied {
-    pub sessionID: String,
-    pub requestID: String,
-    pub reply: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AgentInfo {
-    pub id: String,
-    pub name: String,
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub hidden: bool,
-    pub description: Option<String>,
-    pub model: Option<ModelRef>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionAgentSelected {
-    pub sessionID: String,
-    pub agent: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionModelSelected {
-    pub sessionID: String,
-    pub model: ModelRef,
+wire_struct! {
+    PermissionSource {
+        #[serde(rename = "type", default)] pub kind: Option<String>,
+        pub messageID: Option<String>,
+        pub id: String,
+    }
+    PermissionAsked {
+        pub id: String,
+        pub sessionID: String,
+        pub action: String,
+        pub resources: Vec<String>,
+        pub save: Option<Vec<String>>,
+        pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        pub source: Option<PermissionSource>,
+    }
+    PermissionReplied { pub sessionID: String, pub requestID: String, pub reply: Option<String> }
+    AgentInfo {
+        pub id: String,
+        pub name: String,
+        pub mode: Option<String>,
+        #[serde(default)] pub hidden: bool,
+        pub description: Option<String>,
+        pub model: Option<ModelRef>,
+    }
+    SessionAgentSelected { pub sessionID: String, pub agent: String }
+    SessionModelSelected { pub sessionID: String, pub model: ModelRef }
 }
 
 #[derive(Debug, Clone)]
@@ -887,22 +700,15 @@ pub enum SessionEvent {
     RevertCommitted(RevertCommitted),
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct RevertCommitted {
-    pub sessionID: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobUpdated {
-    pub info: JobInfo,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct JobInfo {
-    pub id: String,
-    pub sessionID: String,
-    pub status: String,
-    pub childSessionID: Option<String>,
+wire_struct! {
+    RevertCommitted { pub sessionID: String }
+    JobUpdated { pub info: JobInfo }
+    JobInfo {
+        pub id: String,
+        pub sessionID: String,
+        pub status: String,
+        pub childSessionID: Option<String>,
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(kind: &str, x: &Value) -> Option<T> {

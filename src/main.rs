@@ -1,5 +1,4 @@
-use std::process::ExitCode;
-use std::sync::Arc;
+use std::{process::ExitCode, sync::Arc};
 
 use agent_client_protocol::Stdio;
 use opencode_acp_bridge::acp::agent::{AgentService, OpenCodeBackend};
@@ -28,7 +27,6 @@ async fn main() -> ExitCode {
 
 async fn run(opts: RunOptions) -> ExitCode {
     init_tracing();
-
     let backend: Arc<dyn OpenCodeBackend> = Arc::new(HttpBackend::for_mode(opts.mode));
     let service = Arc::new(
         AgentService::new(backend)
@@ -39,7 +37,6 @@ async fn run(opts: RunOptions) -> ExitCode {
             .with_toks(opts.toks)
             .with_cache_rate(opts.cache_rate),
     );
-
     match service.serve(Stdio::new()).await {
         Ok(()) => {
             tracing::info!("stdio connection closed, exiting");

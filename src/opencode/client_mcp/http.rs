@@ -1,11 +1,8 @@
-use std::sync::{Arc, Mutex};
-
+use super::{CONNECT_TIMEOUT, HttpServer, Socket};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::Value;
-
-use super::{CONNECT_TIMEOUT, HttpServer, Socket};
-
+use std::sync::{Arc, Mutex};
 pub(super) struct HttpRelay {
     client: reqwest::Client,
     url: String,
@@ -14,7 +11,6 @@ pub(super) struct HttpRelay {
     state: Mutex<State>,
     handshake: tokio::sync::Mutex<()>,
 }
-
 #[derive(Default)]
 struct State {
     session: Option<String>,
@@ -22,7 +18,6 @@ struct State {
     initialize: Option<String>,
     needs_handshake: bool,
 }
-
 impl HttpRelay {
     pub(super) fn new(server: &HttpServer) -> Self {
         Self {
@@ -41,7 +36,6 @@ impl HttpRelay {
             handshake: tokio::sync::Mutex::new(()),
         }
     }
-
     fn post(
         &self,
         message: &str,
@@ -65,7 +59,6 @@ impl HttpRelay {
         }
         request
     }
-
     async fn exchange(&self, message: &str) -> anyhow::Result<Vec<String>> {
         let parsed: Value = serde_json::from_str(message)?;
         let method = parsed
@@ -73,7 +66,7 @@ impl HttpRelay {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let request_id = parsed.get("method").and_then(|_| parsed.get("id")).cloned();
+        let request_id = parsed.get("method").and(parsed.get("id")).cloned();
         let mut messages = if method == "initialize" {
             self.state.lock().expect("relay state lock").initialize = Some(message.to_owned());
             Vec::new()
@@ -88,7 +81,6 @@ impl HttpRelay {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-
             if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
                 // The remote restarted or forgot the session: open a fresh one
                 // before the next request instead of failing it forever. A
@@ -118,32 +110,26 @@ impl HttpRelay {
         }
         Ok(messages)
     }
-
     fn session_state(&self) -> (Option<String>, Option<String>) {
         let state = self.state.lock().expect("relay state lock");
         (state.session.clone(), state.protocol.clone())
     }
-
     fn store_session(&self, response: &reqwest::Response) {
         if let Some(session) = response
             .headers()
             .get("Mcp-Session-Id")
-            .and_then(|session| session.to_str().ok())
+            .and_then(|s| s.to_str().ok())
         {
             self.state.lock().expect("relay state lock").session = Some(session.to_owned());
         }
     }
-
     async fn ensure_handshake(&self) -> anyhow::Result<Vec<String>> {
         let _guard = self.handshake.lock().await;
         let (needed, initialize) = {
             let state = self.state.lock().expect("relay state lock");
             (state.needs_handshake, state.initialize.clone())
         };
-        if !needed {
-            return Ok(Vec::new());
-        }
-        let Some(initialize) = initialize else {
+        let Some(initialize) = initialize.filter(|_| needed) else {
             return Ok(Vec::new());
         };
         let id = serde_json::from_str::<Value>(&initialize)
@@ -161,7 +147,6 @@ impl HttpRelay {
         tracing::info!(server = %self.name, "the remote MCP session was re-initialized");
         Ok(messages)
     }
-
     async fn answer(
         &self,
         response: reqwest::Response,
@@ -207,12 +192,13 @@ impl HttpRelay {
         }
         let body = response.text().await?;
         if body.trim().is_empty() {
-            if request_id.is_some() {
-                return Err(anyhow::anyhow!(
+            return if request_id.is_some() {
+                Err(anyhow::anyhow!(
                     "the MCP server answered with an empty body"
-                ));
-            }
-            return Ok(Vec::new());
+                ))
+            } else {
+                Ok(Vec::new())
+            };
         }
         let reply = self.json_for_answer(&body, method);
         if request_id.is_some() {
@@ -232,7 +218,6 @@ impl HttpRelay {
         }
         Ok(vec![body])
     }
-
     fn json_for_answer(&self, data: &str, method: &str) -> Option<Value> {
         let value = serde_json::from_str::<Value>(data).ok()?;
         if method == "initialize" {
@@ -240,7 +225,6 @@ impl HttpRelay {
         }
         Some(value)
     }
-
     fn remember_protocol(&self, value: &Value) {
         let Some(protocol) = value
             .pointer("/result/protocolVersion")
@@ -254,7 +238,6 @@ impl HttpRelay {
         }
     }
 }
-
 async fn checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
     let response = request.send().await?;
     if response.status().is_success() {
@@ -267,19 +250,16 @@ async fn checked(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Re
         describe_failure(status, &body)
     );
 }
-
 fn describe_failure(status: reqwest::StatusCode, body: &str) -> String {
     let body: String = body.trim().chars().take(500).collect();
     format!("{status}: {body}")
 }
-
 fn answers(value: &Value, request_id: &Option<Value>) -> bool {
     value.get("method").is_none()
         && request_id
             .as_ref()
             .is_some_and(|id| value.get("id") == Some(id))
 }
-
 pub(super) async fn relay(name: &str, relay: Arc<HttpRelay>, socket: &mut Socket) {
     let exchange = Arc::new(move |text: String| {
         let relay = Arc::clone(&relay);

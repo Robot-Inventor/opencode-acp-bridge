@@ -18,11 +18,12 @@ pub struct ConnectionConfig {
     pub base_url: String,
     pub password: String,
     pub source: String,
+    pub(crate) service_file: bool,
 }
 
 impl ConnectionConfig {
     pub fn from_service_file(&self) -> bool {
-        !self.source.starts_with("OPENCODE_URL=") && !self.source.starts_with("--attach ")
+        self.service_file
     }
 }
 
@@ -37,7 +38,6 @@ impl EnvLike for RealEnv {
     fn get(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
     }
-
     fn home_dir(&self) -> Option<PathBuf> {
         std::env::home_dir()
     }
@@ -74,9 +74,7 @@ impl EnvLike for MapEnv {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error(
-        "no connection configuration found.\n\
-         Pass one of:\n{examples}\n\
-         (run with --help for the full usage)"
+        "no connection configuration found.\nPass one of:\n{examples}\n(run with --help for the full usage)"
     )]
     NoConfig { examples: String },
     #[error("password missing for {mode}: set OPENCODE_PASSWORD or OPENCODE_SERVER_PASSWORD")]
@@ -107,8 +105,7 @@ fn resolve_from_env(env: &dyn EnvLike) -> Result<ConnectionConfig, ConfigError> 
     let url = env.get(URL_ENV_VAR).ok_or_else(|| ConfigError::NoConfig {
         examples: CONNECTION_EXAMPLES.to_string(),
     })?;
-    let source = format!("OPENCODE_URL={url}");
-    resolve_url(url, source, env)
+    resolve_url(url.clone(), format!("OPENCODE_URL={url}"), env)
 }
 
 fn resolve_url(
@@ -126,6 +123,7 @@ fn resolve_url(
         base_url,
         password,
         source,
+        service_file: false,
     })
 }
 
@@ -148,7 +146,6 @@ fn resolve_service_file(env: &dyn EnvLike) -> Result<Option<ConnectionConfig>, C
     };
     let path = SERVICE_FILE_REL.iter().fold(home, |p, part| p.join(part));
     let path_s = path.display().to_string();
-
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -164,7 +161,6 @@ fn resolve_service_file(env: &dyn EnvLike) -> Result<Option<ConnectionConfig>, C
             path: path_s.clone(),
             source,
         })?;
-
     let hostname = match file.hostname.as_deref() {
         Some("0.0.0.0") | None => "127.0.0.1",
         Some(hostname) => hostname,
@@ -179,11 +175,11 @@ fn resolve_service_file(env: &dyn EnvLike) -> Result<Option<ConnectionConfig>, C
         Ok(addr) => format!("http://[{addr}]:{port}"),
         Err(_) => format!("http://{hostname}:{port}"),
     };
-
     Ok(Some(ConnectionConfig {
         base_url,
         password: file.password,
         source: path_s,
+        service_file: true,
     }))
 }
 

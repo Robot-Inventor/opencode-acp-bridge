@@ -35,9 +35,9 @@ impl AgentService {
             Some(serde_json::Value::Object(steering)) => match steering.get("idleBehavior") {
                 None => false,
                 Some(value) if value == "promptRequired" => true,
-                _ => return Err(AcpError::invalid_params()),
+                Some(_) => return Err(AcpError::invalid_params()),
             },
-            _ => return Err(AcpError::invalid_params()),
+            Some(_) => return Err(AcpError::invalid_params()),
         };
         let (text, files) = Self::prompt_content(&req.prompt)?;
         let entry = self
@@ -49,9 +49,8 @@ impl AgentService {
         let session_id = req.session_id.clone();
         let session_id = session_id.0.as_ref();
         let backend = self.prompt_backend();
-        let no_running_turn = serde_json::json!({
-            "outcome": "promptRequired", "reason": "noRunningTurn"
-        });
+        let no_running_turn =
+            serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"});
         let failed = serde_json::json!({"outcome": "failed"});
         let result = async {
             if cancelled() || !entry.background_cancel_done.load(Ordering::Acquire) {
@@ -62,52 +61,36 @@ impl AgentService {
             } else {
                 None
             };
-            if let Some(mut stream) = stream
-                && backend.active_sessions().await?.contains(session_id)
-            {
+            if let Some(mut stream) = stream && backend.active_sessions().await?.contains(session_id) {
                 if prompt_required && backend.has_pending_permissions(session_id).await? {
                     return Ok(Some(no_running_turn));
                 }
                 if cancelled() {
                     return Ok(Some(failed.clone()));
                 }
-                let Some(id) = backend
-                    .prompt(session_id, &text, &files, &[], Some(false))
-                    .await?
-                else {
+                let Some(id) = backend.prompt(session_id, &text, &files, &[], Some(false)).await? else {
                     return Ok(Some(failed.clone()));
                 };
-                let delivery_deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-                let mut should_withdraw = cancelled()
-                    || matches!(
-                        tokio::time::timeout(
-                            std::time::Duration::from_millis(500),
-                            backend.active_sessions(),
-                        )
-                        .await,
-                        Ok(Ok(active)) if !active.contains(session_id)
-                    );
+                let delivery_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+                let mut should_withdraw = cancelled() || matches!(
+                    tokio::time::timeout(std::time::Duration::from_millis(500), backend.active_sessions()).await,
+                    Ok(Ok(active)) if !active.contains(session_id)
+                );
                 let mut reconcile_until = None;
                 loop {
-                    should_withdraw |=
-                        cancelled() || tokio::time::Instant::now() >= delivery_deadline;
+                    should_withdraw |= cancelled() || tokio::time::Instant::now() >= delivery_deadline;
                     if should_withdraw && reconcile_until.is_none() {
                         let withdrawal = tokio::time::timeout(
                             std::time::Duration::from_millis(500),
                             backend.cancel_inbox_item(session_id, &id),
-                        )
-                        .await;
+                        ).await;
                         if !matches!(withdrawal, Ok(Ok(()))) {
                             tracing::warn!(?withdrawal, "steering inbox withdrawal failed");
                         }
-                        reconcile_until =
-                            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+                        reconcile_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
                     }
                     let wait_until = reconcile_until.unwrap_or_else(|| {
-                        delivery_deadline.min(
-                            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
-                        )
+                        delivery_deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(100))
                     });
                     let event = match tokio::time::timeout_at(wait_until, stream.next()).await {
                         Ok(Some(event)) => event,
@@ -127,18 +110,14 @@ impl AgentService {
                             return Ok(Some(serde_json::json!({"outcome": "injected"})));
                         }
                         dto::SessionEvent::InboxCancelled(item) if item.inboxID == id => {
-                            if reconcile_until.is_none()
-                                || cancelled()
-                                || tokio::time::Instant::now() >= delivery_deadline
-                            {
+                            if reconcile_until.is_none() || cancelled() || tokio::time::Instant::now() >= delivery_deadline {
                                 return Ok(Some(failed.clone()));
                             }
                             break;
                         }
                         _ if reconcile_until.is_none()
                             && (updates::stop_update(event).is_some()
-                                || (prompt_required
-                                    && matches!(event, dto::SessionEvent::PermissionAsked(_)))) =>
+                                || (prompt_required && matches!(event, dto::SessionEvent::PermissionAsked(_)))) =>
                         {
                             should_withdraw = true;
                         }
@@ -146,9 +125,7 @@ impl AgentService {
                     }
                 }
             }
-            if prompt_required
-                || detect_slash_command(&text).is_some_and(|(name, _)| name != "compact")
-            {
+            if prompt_required || detect_slash_command(&text).is_some_and(|(name, _)| name != "compact") {
                 return Ok(Some(no_running_turn));
             }
             let responder = PromptResponder::Steering {
@@ -161,13 +138,10 @@ impl AgentService {
             Ok::<_, anyhow::Error>(None)
         }
         .await;
-        match result {
-            Ok(outcome) => Ok(outcome),
-            Err(error) => {
-                tracing::warn!(?error, "steering outcome could not be confirmed");
-                Ok(Some(failed))
-            }
-        }
+        result.or_else(|error| {
+            tracing::warn!(?error, "steering outcome could not be confirmed");
+            Ok(Some(failed))
+        })
     }
 
     pub(super) fn prompt_content(
@@ -179,74 +153,76 @@ impl AgentService {
             match block {
                 acp::ContentBlock::Text(t) => text.push_str(&t.text),
                 acp::ContentBlock::Image(img) => {
-                    let uri = if !img.data.is_empty() {
-                        format!("data:{};base64,{}", img.mime_type, img.data)
-                    } else if let Some(uri) = &img.uri
-                        && (uri.starts_with("data:")
-                            || uri.starts_with("http://")
-                            || uri.starts_with("https://"))
-                    {
-                        uri.clone()
-                    } else {
+                    let uri = (!img.data.is_empty())
+                        .then(|| format!("data:{};base64,{}", img.mime_type, img.data))
+                        .or_else(|| {
+                            img.uri.clone().filter(|uri| {
+                                ["data:", "http://", "https://"]
+                                    .iter()
+                                    .any(|scheme| uri.starts_with(scheme))
+                            })
+                        });
+                    let Some(uri) = uri else {
                         tracing::warn!(uri = ?img.uri, "dropping image prompt block: unsupported uri scheme");
                         continue;
                     };
-                    let name = basename_of(img.uri.as_deref()).unwrap_or_else(|| "image".into());
+                    let name = img
+                        .uri
+                        .as_deref()
+                        .and_then(basename_of)
+                        .unwrap_or_else(|| "image".into());
                     files.push(dto::PromptFile::new(uri, name, &img.mime_type));
                 }
                 acp::ContentBlock::ResourceLink(link) => {
                     let filename = if link.name.is_empty() {
-                        basename_of(Some(&link.uri)).unwrap_or_else(|| "file".to_string())
+                        basename_of(&link.uri).unwrap_or_else(|| "file".into())
                     } else {
                         link.name.clone()
                     };
-                    files.push(dto::PromptFile::new(
-                        link.uri.clone(),
-                        filename,
-                        link.mime_type
-                            .clone()
-                            .unwrap_or_else(|| "text/plain".to_string()),
-                    ));
+                    let mime = link
+                        .mime_type
+                        .clone()
+                        .unwrap_or_else(|| "text/plain".into());
+                    files.push(dto::PromptFile::new(link.uri.clone(), filename, mime));
                 }
                 acp::ContentBlock::Resource(res) => match &res.resource {
                     acp::EmbeddedResourceResource::TextResourceContents(t) => {
                         let (path, line) = path_and_line(&t.uri);
                         if let Some(mut head) = path {
                             if let Some(line) = line {
-                                head.push(':');
-                                head.push_str(&line);
+                                head.push_str(&format!(":{line}"));
                             }
                             text.push_str(&format!("[{head}] {}", t.text));
                         } else if t.uri.starts_with("data:") {
-                            files.push(dto::PromptFile::new(
-                                &t.uri,
-                                "file",
-                                t.mime_type.as_deref().unwrap_or("text/plain"),
-                            ));
+                            let mime = t.mime_type.as_deref().unwrap_or("text/plain");
+                            files.push(dto::PromptFile::new(&t.uri, "file", mime));
                         } else {
-                            tracing::warn!(uri = %t.uri, "dropping text resource prompt block: unsupported uri scheme");
+                            tracing::warn!(
+                                uri = %t.uri,
+                                "dropping text resource prompt block: unsupported uri scheme"
+                            );
                         }
                     }
                     acp::EmbeddedResourceResource::BlobResourceContents(b) => {
                         if b.uri.starts_with("file://") || b.uri.starts_with("data:") {
-                            files.push(dto::PromptFile::new(
-                                b.uri.clone(),
-                                basename_of(Some(&b.uri)).unwrap_or_else(|| "file".to_string()),
-                                b.mime_type
-                                    .clone()
-                                    .unwrap_or_else(|| "application/octet-stream".to_string()),
-                            ));
+                            let name = basename_of(&b.uri).unwrap_or_else(|| "file".into());
+                            let mime = b
+                                .mime_type
+                                .clone()
+                                .unwrap_or_else(|| "application/octet-stream".into());
+                            files.push(dto::PromptFile::new(b.uri.clone(), name, mime));
                         } else {
-                            tracing::warn!(uri = %b.uri, "dropping blob resource prompt block: unsupported uri scheme");
+                            tracing::warn!(
+                                uri = %b.uri,
+                                "dropping blob resource prompt block: unsupported uri scheme"
+                            );
                         }
                     }
                     other => {
-                        tracing::warn!(kind = ?other, "dropping unmappable resource prompt block");
+                        tracing::warn!(kind = ?other, "dropping unmappable resource prompt block")
                     }
                 },
-                other => {
-                    tracing::warn!(kind = ?other, "dropping unmappable prompt content block");
-                }
+                other => tracing::warn!(kind = ?other, "dropping unmappable prompt content block"),
             }
         }
         if text.trim().is_empty() && files.is_empty() {
@@ -289,9 +265,7 @@ impl AgentService {
         if cancelled() {
             return responder.respond(acp::PromptResponse::new(acp::StopReason::Cancelled));
         }
-
         self.stage_pending(&req.session_id, None).await;
-
         // SSE has no replay: a fast failure can arrive before the POST returns.
         let subscription = match self.subscribe_prompt(&req.session_id.0).await {
             Ok(subscription) => subscription,
@@ -337,31 +311,30 @@ impl AgentService {
                 .finish(id);
         }
         *entry.local_inbox_id.lock().expect("inbox lock") = inbox_id.clone();
-        let mut execution_observed = false;
-        let mut first_delivery = false;
-        let mut own_delivery = false;
-        let mut own_prompt_delivered = false;
-        let mut command_pending = command_submitted;
+        let (mut execution_observed, mut first_delivery, mut own_delivery) = (false, false, false);
+        let (mut own_prompt_delivered, mut command_pending) = (false, command_submitted);
         let mut own_command_inbox = None;
-        let mut synthetic_inboxes = HashSet::new();
-        let mut detached_delivered = false;
-        let mut completed_record = None;
+        let (mut synthetic_inboxes, mut detached_delivered, mut completed_record) =
+            (HashSet::new(), false, None);
         let cancelled_during_submit = cancelled();
         if cancelled_during_submit {
+            let sid = req.session_id.0.as_ref();
             let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
-            let _ = tokio::join!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    self.backend
-                        .cancel_session_inbox(&req.session_id.0, inbox_id.as_deref()),
+            tokio::join!(
+                self.cancel_step(
+                    sid,
+                    "inbox cancel failed",
+                    "inbox cancel timed out",
+                    self.backend.cancel_session_inbox(sid, inbox_id.as_deref())
                 ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    self.backend.interrupt(&req.session_id.0),
+                self.cancel_step(
+                    sid,
+                    "interrupt call failed",
+                    "interrupt timed out",
+                    self.backend.interrupt(sid)
                 ),
             );
         }
-
         let terminal_registry = Arc::new(std::sync::Mutex::new(Vec::new()));
         let _terminal_guard = TerminalStopGuard(Arc::clone(&terminal_registry));
         let mut state = self
@@ -415,19 +388,15 @@ impl AgentService {
                         relevant_sessions.insert(parent_sid.to_string());
                         tokio::select! {
                             biased;
-                            maybe_event = stream.next() => {
-                                if let Some(event) = maybe_event {
-                                    event
-                                } else {
-                                    break;
-                                }
-                            }
+                            maybe_event = stream.next() => match maybe_event {
+                                Some(event) => event,
+                                None => break,
+                            },
                             probe = self.completion_probe(parent_sid) => {
                                 let Some(probe) = probe else {
                                     tracing::warn!(session = %req.session_id, "completion probe timed out");
                                     previously_quiet = false;
-                                    job_poll_deadline =
-                                        Some(std::time::Instant::now() + self.job_poll_interval);
+                                    job_poll_deadline = Some(std::time::Instant::now() + self.job_poll_interval);
                                     continue;
                                 };
                                 if let Ok(jobs) = &probe.jobs {
@@ -442,46 +411,39 @@ impl AgentService {
                                 }
                                 if let Err(e) = &probe.inbox_empty {
                                     tracing::warn!(error = %e, "failed to inspect session inbox");
-                                 }
-                                 if cancelled() {
-                                     drain_deadline =
-                                         Some(std::time::Instant::now() + self.drain_window);
-                                     continue;
-                                 }
-                                 let quiet = probe.is_quiet(&relevant_sessions);
-                                 if !quiet || !previously_quiet {
-                                     previously_quiet = quiet;
-                                    job_poll_deadline =
-                                        Some(std::time::Instant::now() + self.job_poll_interval);
-                                     continue;
-                                 }
-                                 if let Ok(Some(event)) = tokio::time::timeout(
-                                     std::time::Duration::from_millis(10),
-                                     stream.next(),
-                                 ).await {
-                                     job_poll_deadline = Some(std::time::Instant::now());
-                                     event
-                                 } else {
-                                     if cancelled() {
-                                         drain_deadline =
-                                             Some(std::time::Instant::now() + self.drain_window);
-                                         continue;
-                                     }
-                                     if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
-                                         notify(&cx, &req.session_id, update)?;
-                                     }
-                                     if self.toks || self.cache_rate {
-                                          self.emit_footer(&turn_backend, &req.session_id, &cx).await?;
-                                      }
-                                      entry.active_jobs.lock().expect("jobs lock").clear();
-                                     tracing::info!(session = %req.session_id, "turn ended (end_turn)");
-                                     *terminal_to_view = completed_record
-                                         .take()
-                                         .map(|id| (Arc::clone(&turn_backend), id));
-                                     return responder.respond(
-                                         self.stop_response(acp::StopReason::EndTurn, &state),
-                                     );
-                                 }
+                                }
+                                if cancelled() {
+                                    drain_deadline = Some(std::time::Instant::now() + self.drain_window);
+                                    continue;
+                                }
+                                let quiet = probe.is_quiet(&relevant_sessions);
+                                if !quiet || !previously_quiet {
+                                    previously_quiet = quiet;
+                                    job_poll_deadline = Some(std::time::Instant::now() + self.job_poll_interval);
+                                    continue;
+                                }
+                                if let Ok(Some(event)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(10),
+                                    stream.next(),
+                                ).await {
+                                    job_poll_deadline = Some(std::time::Instant::now());
+                                    event
+                                } else {
+                                    if cancelled() {
+                                        drain_deadline = Some(std::time::Instant::now() + self.drain_window);
+                                        continue;
+                                    }
+                                    if let Some(update) = state.settle_compaction(acp::CompactionStatus::Failed) {
+                                        notify(&cx, &req.session_id, update)?;
+                                    }
+                                    if self.toks || self.cache_rate {
+                                        self.emit_footer(&turn_backend, &req.session_id, &cx).await?;
+                                    }
+                                    entry.active_jobs.lock().expect("jobs lock").clear();
+                                    tracing::info!(session = %req.session_id, "turn ended (end_turn)");
+                                    *terminal_to_view = completed_record.take().map(|id| (Arc::clone(&turn_backend), id));
+                                    return responder.respond(self.stop_response(acp::StopReason::EndTurn, &state));
+                                }
                             }
                         }
                     }
@@ -532,7 +494,8 @@ impl AgentService {
             };
             let event_sid = event.session_id().map(str::to_string);
             let outcome = updates::stop_update(&event);
-            if event_sid.as_deref() == Some(parent_sid) {
+            let is_parent = event_sid.as_deref() == Some(parent_sid);
+            if is_parent {
                 match &event {
                     dto::SessionEvent::InboxCancelled(item)
                         if detached && inbox_id.as_deref() == Some(item.inboxID.as_str()) =>
@@ -569,8 +532,6 @@ impl AgentService {
                         let synthetic = synthetic_inboxes.remove(&delivery.inboxID);
                         let own = inbox_id.as_deref() == Some(delivery.inboxID.as_str())
                             || own_command_inbox.as_deref() == Some(delivery.inboxID.as_str());
-                        let resumed =
-                            !own && own_prompt_delivered && execution_observed && synthetic;
                         if own {
                             own_prompt_delivered = true;
                             own_delivery = true;
@@ -578,13 +539,11 @@ impl AgentService {
                                 detached_delivered = true;
                                 responder.started()?;
                             }
-                        } else if resumed {
+                        } else if own_prompt_delivered && execution_observed && synthetic {
                             own_delivery = true;
                         } else {
                             own_prompt_delivered = false;
-                            if !own_delivery {
-                                execution_observed = false;
-                            }
+                            execution_observed &= own_delivery;
                         }
                     }
                     _ if outcome.is_some() => {
@@ -599,16 +558,15 @@ impl AgentService {
                 }
             }
             if cancelled_during_submit {
-                if completed_record.is_some() {
-                    break;
+                if completed_record.is_none() {
+                    continue;
                 }
-                continue;
+                break;
             }
             if detached && !detached_delivered && outcome.is_some() && !draining {
                 continue;
             }
-
-            if event_sid.as_deref() == Some(parent_sid) {
+            if is_parent {
                 entry
                     .remote_inbox
                     .lock()
@@ -618,15 +576,17 @@ impl AgentService {
                     Self::publish_turn_delivery(&entry, delivery, &req.session_id, &cx).await?;
                 }
             }
-
             if let dto::SessionEvent::SessionCreated(created) = &event {
-                let mut child_started = false;
-                if let (Some(child_id), Some(parent_id)) =
-                    (created.sessionID.as_deref(), created.parentID.as_deref())
-                    && (parent_id == parent_sid || descendant_sessions.contains(parent_id))
-                {
-                    child_started = descendant_sessions.insert(child_id.to_string());
-                }
+                let child_started =
+                    match (created.sessionID.as_deref(), created.parentID.as_deref()) {
+                        (Some(child_id), Some(parent_id))
+                            if parent_id == parent_sid
+                                || descendant_sessions.contains(parent_id) =>
+                        {
+                            descendant_sessions.insert(child_id.to_string())
+                        }
+                        _ => false,
+                    };
                 if child_started {
                     previously_quiet = false;
                     job_poll_deadline = Some(std::time::Instant::now());
@@ -668,17 +628,11 @@ impl AgentService {
                 );
             let is_relevant_job = matches!(
                 &event,
-                dto::SessionEvent::JobUpdated(job)
-                    if job.info.sessionID == parent_sid
-                        || descendant_sessions.contains(&job.info.sessionID)
+                dto::SessionEvent::JobUpdated(job) if job.info.sessionID == parent_sid || descendant_sessions.contains(&job.info.sessionID)
             );
-            if matches!(
-                event_sid.as_deref(),
-                Some(sid) if sid != parent_sid
-                    && !is_child_event
-                    && !is_known_descendant
-                    && !is_relevant_job
-            ) {
+            if event_sid.as_deref().is_some_and(|sid| {
+                sid != parent_sid && !is_child_event && !is_known_descendant && !is_relevant_job
+            }) {
                 continue;
             }
             if let (Some(id), Some(terminal)) = (&event_sid, terminal_record.as_ref()) {
@@ -688,15 +642,9 @@ impl AgentService {
                     .expect("local terminal lock")
                     .insert(id.clone(), terminal.clone());
             }
-
-            if event_sid.as_deref() == Some(parent_sid)
-                || is_child_event
-                || is_known_descendant
-                || is_relevant_job
-            {
+            if is_parent || is_child_event || is_known_descendant || is_relevant_job {
                 previously_quiet = false;
             }
-
             if let dto::SessionEvent::JobUpdated(j) = &event {
                 let tracker_outcome = {
                     let mut tracker = entry.subagents.lock().expect("subagents lock");
@@ -713,13 +661,10 @@ impl AgentService {
                 }
                 continue;
             }
-
             if is_known_descendant && !is_child_event && !is_nested_request {
                 continue;
             }
-
             tracing::debug!(session = %req.session_id, event = ?event, "sse event");
-
             if !draining && cancelled() {
                 drain_deadline = Some(std::time::Instant::now() + self.drain_window);
                 tracing::info!(
@@ -729,7 +674,6 @@ impl AgentService {
                 );
             }
             let draining = drain_deadline.is_some();
-
             if !draining
                 && self
                     .track_agent_model(&req.session_id, &event, &entry, &cx, false)
@@ -737,7 +681,6 @@ impl AgentService {
             {
                 continue;
             }
-
             if let dto::SessionEvent::PermissionAsked(asked) = &event {
                 if draining {
                     if let Err(e) = self
@@ -753,12 +696,12 @@ impl AgentService {
                         );
                     }
                 } else {
-                    let child = {
-                        let tracker = entry.subagents.lock().expect("subagents lock");
-                        tracker
-                            .is_child(&asked.sessionID)
-                            .then(|| asked.sessionID.clone())
-                    };
+                    let child = entry
+                        .subagents
+                        .lock()
+                        .expect("subagents lock")
+                        .is_child(&asked.sessionID)
+                        .then(|| asked.sessionID.clone());
                     if is_known_descendant && child.is_none() {
                         if let Err(e) = self
                             .backend
@@ -777,21 +720,22 @@ impl AgentService {
                             );
                         }
                     } else {
-                        let decision = if let Some(decision) = permission_decisions.get(&asked.id) {
-                            *decision
-                        } else {
-                            let decision = self
-                                .forward_permission(
-                                    asked,
-                                    child.as_deref(),
-                                    &req.session_id,
-                                    &mut state,
-                                    &entry.cwd,
-                                    &cx,
-                                )
-                                .await;
-                            permission_decisions.insert(asked.id.clone(), decision);
-                            decision
+                        let decision = match permission_decisions.get(&asked.id) {
+                            Some(decision) => *decision,
+                            None => {
+                                let decision = self
+                                    .forward_permission(
+                                        asked,
+                                        child.as_deref(),
+                                        &req.session_id,
+                                        &mut state,
+                                        &entry.cwd,
+                                        &cx,
+                                    )
+                                    .await;
+                                permission_decisions.insert(asked.id.clone(), decision);
+                                decision
+                            }
                         };
                         if let Err(error) = self
                             .backend
@@ -809,7 +753,6 @@ impl AgentService {
                 }
                 continue;
             }
-
             if let dto::SessionEvent::FormCreated(created) = &event {
                 let schema = crate::acp::form::requested_schema(
                     &created.form,
@@ -837,7 +780,6 @@ impl AgentService {
                 }
                 continue;
             }
-
             if let dto::SessionEvent::ToolProgress(p) = &event
                 && !is_child_event
                 && self.shell_terminal
@@ -858,7 +800,6 @@ impl AgentService {
                     &cx,
                 );
             }
-
             let mut tracker_outcome = {
                 let mut tracker = entry.subagents.lock().expect("subagents lock");
                 updates::track_event(&mut tracker, &event, parent_sid)
@@ -875,14 +816,12 @@ impl AgentService {
                 .await?;
             }
             self.publish_tracker_completion(&req.session_id, &entry, &tracker_outcome, &cx)?;
-
             if is_child_event {
                 let child_id = event_sid.expect("child events carry a session id");
                 self.route_child_event(&event, &child_id, &mut child_states, &entry, &req, &cx)
                     .await?;
                 continue;
             }
-
             match &event {
                 dto::SessionEvent::ExecutionStarted(s) if s.sessionID == parent_sid => {
                     parent_finished = false;
@@ -890,18 +829,14 @@ impl AgentService {
                     previously_quiet = false;
                 }
                 dto::SessionEvent::ExecutionSucceeded(s) if s.sessionID == parent_sid => {
-                    parent_finished = true;
+                    parent_finished = true
                 }
                 _ => {}
             }
-
-            if event_sid.as_deref() == Some(parent_sid)
-                && let Some(terminal) = terminal_record.as_deref()
-            {
+            if is_parent && let Some(terminal) = terminal_record.as_deref() {
                 entry.publish_cursor(&req.session_id, &cx, |timeline| timeline.end(terminal))?;
             }
-
-            if event_sid.as_deref() == Some(parent_sid)
+            if is_parent
                 && outcome.is_some()
                 && (draining || !matches!(outcome, Some(updates::TurnEnd::EndTurn)))
             {
@@ -909,7 +844,6 @@ impl AgentService {
                     .take()
                     .map(|id| (Arc::clone(&turn_backend), id));
             }
-
             if draining && outcome.is_some() {
                 return self
                     .finish_cancelled(responder, &req, &entry, &mut state, &cx)
@@ -966,11 +900,7 @@ impl AgentService {
                         self.push_config_options(&req.session_id, &entry, &cx).await;
                     }
                     if let Some(outcome) = updates::step_failed_outcome(&event) {
-                        tracing::info!(
-                            session = %req.session_id,
-                            step_outcome = ?outcome,
-                            "step failed"
-                        );
+                        tracing::info!(session = %req.session_id, step_outcome = ?outcome, "step failed");
                     }
                     if matches!(&event, dto::SessionEvent::UsageUpdated(_)) {
                         state.context_limit =
@@ -1006,7 +936,6 @@ impl AgentService {
                 job_poll_deadline = Some(std::time::Instant::now());
             }
         }
-
         if drain_deadline.is_some() {
             *terminal_to_view = completed_record.map(|id| (Arc::clone(&turn_backend), id));
             if cancelled_during_submit {
@@ -1034,43 +963,53 @@ impl AgentService {
         detached: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<(PromptStream, Option<String>, bool)>, AcpError> {
+        #[derive(Clone, Copy)]
+        enum Submission<'a> {
+            Compact,
+            Command { name: &'a str, args: &'a str },
+            Prompt { skill: Option<&'a String> },
+        }
         let slash = detect_slash_command(text);
-        let (command, skill_id) = match &slash {
-            Some((name, args)) if name != "compact" => {
+        let submission = match slash.as_ref() {
+            Some((name, _)) if name == "compact" => Submission::Compact,
+            Some((name, args)) => {
                 let commands = self.backend.list_commands(cwd).await.unwrap_or_default();
                 if commands.iter().any(|c| c["name"] == *name) {
-                    (Some((name, args)), None)
+                    Submission::Command { name, args }
                 } else {
                     let skills = self.backend.list_skills(cwd).await.unwrap_or_default();
-                    let is_skill = skills.iter().any(|s| s["id"] == *name);
-                    (None, is_skill.then_some(name))
+                    Submission::Prompt {
+                        skill: skills.iter().any(|s| s["id"] == *name).then_some(name),
+                    }
                 }
             }
-            _ => (None, None),
+            None => Submission::Prompt { skill: None },
         };
-        let submit = async |backend: &dyn OpenCodeBackend| {
-            if slash.as_ref().is_some_and(|(n, _)| n == "compact") {
-                backend.compact(session_id).await
-            } else if let Some((name, args)) = command {
+        let submit = async |backend: &dyn OpenCodeBackend| match submission {
+            Submission::Compact => backend.compact(session_id).await,
+            Submission::Command { name, args } => {
                 backend.command(session_id, name, args, files).await
-            } else {
-                let skills = skill_id.map(std::slice::from_ref).unwrap_or_default();
+            }
+            Submission::Prompt { skill } => {
+                let skills = skill.map(std::slice::from_ref).unwrap_or_default();
                 backend.prompt(session_id, text, files, skills, None).await
             }
         };
-        if detached {
-            let settled = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                while !cancelled() && stream.backend.active_sessions().await?.contains(session_id) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await;
-            if !matches!(settled, Ok(Ok(()))) {
-                return Err(
-                    AcpError::internal_error().data("steering fallback session is not idle")
-                );
-            }
+        if detached
+            && !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                    while !cancelled()
+                        && stream.backend.active_sessions().await?.contains(session_id)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await,
+                Ok(Ok(()))
+            )
+        {
+            return Err(AcpError::internal_error().data("steering fallback session is not idle"));
         }
         if cancelled() {
             return Ok(None);
@@ -1101,21 +1040,22 @@ impl AgentService {
             }
             submitted = submit(stream.backend.as_ref()).await;
         }
-        let inbox_id = match submitted {
-            Ok(id) => id,
-            Err(e) => {
+        let inbox_id = submitted
+            .map_err(|e| {
                 tracing::error!(error = %e, "backend prompt failed");
-                return Err(AcpError::internal_error().data(format!("prompt failed: {e}")));
-            }
-        };
-        let inbox_id = inbox_id.filter(|id| !id.is_empty());
+                AcpError::internal_error().data(format!("prompt failed: {e}"))
+            })?
+            .filter(|id| !id.is_empty());
         if detached && inbox_id.is_none() {
             return Err(
                 AcpError::internal_error().data("steering fallback did not return an inbox ID")
             );
         }
-        let command_submitted = command.is_some();
-        Ok(Some((stream, inbox_id, command_submitted)))
+        Ok(Some((
+            stream,
+            inbox_id,
+            matches!(submission, Submission::Command { .. }),
+        )))
     }
 
     async fn finish_cancelled(

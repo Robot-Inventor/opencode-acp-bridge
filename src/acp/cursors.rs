@@ -52,13 +52,17 @@ pub(super) fn cursor_target(cursor: &acp::CursorId) -> Option<(&str, &str)> {
     (!side.is_empty() && !message.is_empty()).then_some((side, message))
 }
 
+fn locate<'a>(records: &'a [MessageRecord], message: &str) -> Option<(usize, &'a MessageRecord)> {
+    let index = records.iter().position(|record| record.id == message)?;
+    Some((index, &records[index]))
+}
+
 pub(super) fn rewind_target(target: (&str, &str), records: &[MessageRecord]) -> Option<String> {
     let (side, message) = target;
     if side != "before" {
         return None;
     }
-    let index = records.iter().position(|record| record.id == message)?;
-    let record = &records[index];
+    let (index, record) = locate(records, message)?;
     starts_turn(record, &records[index + 1..]).then(|| record.id.clone())
 }
 
@@ -68,8 +72,7 @@ pub(super) fn fork_boundary(
     project: impl Fn(&[MessageRecord]) -> Vec<SessionUpdate>,
 ) -> Option<ForkBoundary> {
     let (side, message) = target;
-    let index = records.iter().position(|record| record.id == message)?;
-    let record = &records[index];
+    let (index, record) = locate(records, message)?;
     match side {
         "before" if starts_turn(record, &records[index + 1..]) => {
             Some(ForkBoundary::Before(record.id.clone()))

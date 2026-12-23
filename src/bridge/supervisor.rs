@@ -1,8 +1,8 @@
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::RwLock;
 use std::time::Duration;
+
+use futures_util::future::BoxFuture;
 use tokio::time::{Instant, timeout_at};
 
 use serde::Deserialize;
@@ -12,8 +12,6 @@ use super::args::ConnectMode;
 use super::config::{ConfigError, ConnectionConfig, EnvLike, RealEnv, resolve_config};
 use super::probe::{ProbeError, probe_server};
 use crate::opencode::api::{ApiError, OpencodeClient};
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const START_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const START_BUDGET: Duration = Duration::from_secs(30);
@@ -55,19 +53,15 @@ impl SupervisorIo for RealSupervisorIo {
     fn env(&self) -> &dyn EnvLike {
         &RealEnv
     }
-
     fn read_registration(&self) -> Option<Registration> {
         read_registration(self.env())
     }
-
     fn spawn_daemon(&self) -> Result<(), String> {
         spawn_daemon()
     }
-
     fn probe(&self, url: &str, password: &str) -> BoxFuture<'_, Result<(), ProbeError>> {
         Box::pin(probe_candidate(url.to_string(), password.to_string()))
     }
-
     fn start_timing(&self) -> (Duration, Duration) {
         (START_POLL_INTERVAL, START_BUDGET)
     }
@@ -90,8 +84,8 @@ struct RegistrationFile {
 
 fn read_registration(env: &dyn EnvLike) -> Option<Registration> {
     let path = registration_path(env)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let file: RegistrationFile = serde_json::from_str(&text).ok()?;
+    let file: RegistrationFile =
+        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     Some(Registration {
         path: path.display().to_string(),
         url: file.url,
@@ -103,12 +97,10 @@ fn spawn_daemon() -> Result<(), String> {
     const NOT_FOUND: &str = "the `opencode` executable was not found on PATH; install opencode \
          or start the server manually with `opencode serve --service`";
     let path = which::which("opencode").map_err(|_| NOT_FOUND.to_string())?;
-    // Windows: CreateProcess runs .exe only — .cmd/.bat shims need `cmd /c`.
-    let script = matches!(
+    let mut cmd = if matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("cmd" | "bat")
-    );
-    let mut cmd = if script {
+    ) {
         let mut cmd = tokio::process::Command::new("cmd");
         cmd.arg("/c").arg(&path);
         cmd
@@ -137,9 +129,10 @@ async fn probe_candidate(url: String, password: String) -> Result<(), ProbeError
 
 fn registration_password(reg: &Registration, cfg: Option<&ConnectionConfig>) -> String {
     reg.password
-        .clone()
-        .or_else(|| cfg.map(|cfg| cfg.password.clone()))
+        .as_deref()
+        .or_else(|| cfg.map(|c| c.password.as_str()))
         .unwrap_or_default()
+        .to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +158,7 @@ impl Supervisor {
             base_url: client.base_url().to_string(),
             password: client.password().to_string(),
             source: "pinned".to_string(),
+            service_file: true,
         };
         Self {
             mode: None,
@@ -236,8 +230,7 @@ impl Supervisor {
         }
         let Some(mode) = self.mode.as_ref() else {
             return Err(SupervisorError::unavailable(
-                "the opencode server is not reachable and this bridge has no connection \
-                 source to (re)resolve or restart",
+                "the opencode server is not reachable and this bridge has no connection source to (re)resolve or restart",
             ));
         };
         match resolve_config(mode, self.io.env()) {
@@ -246,12 +239,17 @@ impl Supervisor {
                 Err(e) if !matches!(e, ProbeError::Unreachable { .. }) => {
                     Err(SupervisorError::unavailable(e.to_string()))
                 }
-                Err(e) => self.start_if_allowed(&cfg, e, deadline).await,
+                Err(e) if !cfg.from_service_file() => Err(SupervisorError::unavailable(format!(
+                    "{e}; the connection comes from {} — the bridge only starts a server for the default service-file setup, start/restart it manually and retry",
+                    cfg.source
+                ))),
+                Err(e) => {
+                    self.run_start_attempt(Some(cfg), e.to_string(), deadline)
+                        .await
+                }
             },
             Err(ConfigError::NoConfig { .. }) => {
-                let probe = "no opencode connection is configured \
-                     (no ~/.config/opencode/service.json, no OPENCODE_URL)"
-                    .to_string();
+                let probe = "no opencode connection is configured (no ~/.config/opencode/service.json, no OPENCODE_URL)".to_string();
                 self.run_start_attempt(None, probe, deadline).await
             }
             Err(e) => Err(SupervisorError::unavailable(e.to_string())),
@@ -269,7 +267,11 @@ impl Supervisor {
                 cfg.base_url
             ))
         })?;
-        tracing::info!(base_url = %cfg.base_url, source = %cfg.source, "opencode server connection established");
+        tracing::info!(
+            base_url = %cfg.base_url,
+            source = %cfg.source,
+            "opencode server connection established"
+        );
         *self.state.write().expect("state lock") = Some(ActiveConnection {
             config: cfg,
             client,
@@ -277,21 +279,27 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn start_if_allowed(
+    async fn probe_registration(
         &self,
-        cfg: &ConnectionConfig,
-        probe: ProbeError,
+        reg: Registration,
+        cfg: Option<&ConnectionConfig>,
         deadline: Instant,
-    ) -> Result<(), SupervisorError> {
-        if !cfg.from_service_file() {
-            return Err(SupervisorError::unavailable(format!(
-                "{probe}; the connection comes from {} — the bridge only starts a server for \
-                 the default service-file setup, start/restart it manually and retry",
-                cfg.source,
-            )));
+        source_suffix: &str,
+    ) -> Result<ConnectionConfig, ProbeError> {
+        let password = registration_password(&reg, cfg);
+        match timeout_at(deadline, self.io.probe(&reg.url, &password)).await {
+            Ok(Ok(())) => Ok(ConnectionConfig {
+                base_url: reg.url,
+                password,
+                source: format!("{}{source_suffix}", reg.path),
+                service_file: true,
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(ProbeError::Unreachable {
+                url: reg.url,
+                detail: "probe timed out".to_string(),
+            }),
         }
-        self.run_start_attempt(Some(cfg.clone()), probe.to_string(), deadline)
-            .await
     }
 
     async fn run_start_attempt(
@@ -318,23 +326,14 @@ impl Supervisor {
                 Err(e) => probe = e.to_string(),
             }
         }
-
         let (poll, budget) = self.io.start_timing();
         if let Some(reg) = self.io.read_registration() {
-            let password = registration_password(&reg, cfg.as_ref());
-            if matches!(
-                timeout_at(
-                    (Instant::now() + Duration::from_secs(2)).min(deadline),
-                    self.io.probe(&reg.url, &password)
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
-                return self.adopt(ConnectionConfig {
-                    base_url: reg.url,
-                    password,
-                    source: reg.path,
-                });
+            let deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+            if let Ok(conn) = self
+                .probe_registration(reg, cfg.as_ref(), deadline, "")
+                .await
+            {
+                return self.adopt(conn);
             }
         }
         if let Err(attempt) = self.io.spawn_daemon() {
@@ -346,17 +345,13 @@ impl Supervisor {
 
         loop {
             if let Some(reg) = self.io.read_registration() {
-                let password = registration_password(&reg, cfg.as_ref());
-                match timeout_at(deadline, self.io.probe(&reg.url, &password)).await {
-                    Ok(Ok(())) => {
-                        return self.adopt(ConnectionConfig {
-                            base_url: reg.url.clone(),
-                            password,
-                            source: format!("{} (registration)", reg.path),
-                        });
-                    }
-                    Ok(Err(ProbeError::Unreachable { .. })) | Err(_) => {}
-                    Ok(Err(e)) => {
+                match self
+                    .probe_registration(reg, cfg.as_ref(), deadline, " (registration)")
+                    .await
+                {
+                    Ok(conn) => return self.adopt(conn),
+                    Err(ProbeError::Unreachable { .. }) => {}
+                    Err(e) => {
                         return Err(SupervisorError::StartFailed {
                             probe,
                             attempt: format!(

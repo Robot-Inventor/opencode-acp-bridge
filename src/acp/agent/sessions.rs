@@ -4,24 +4,25 @@ use super::*;
 fn is_not_found(error: &anyhow::Error) -> bool {
     crate::opencode::api::http_status(error) == Some(404)
 }
-
 fn is_busy(error: &anyhow::Error) -> bool {
     crate::opencode::api::http_status(error) == Some(409)
 }
-
 fn session_not_found(session_id: &acp::SessionId) -> AcpError {
     acp::Error::session_not_found(session_id.clone()).into()
 }
-
 fn invalid_cursor() -> AcpError {
-    AcpError::invalid_params().data(serde_json::json!({"message": "invalid session cursor"}))
+    invalid("invalid session cursor")
+}
+
+fn session_already_open(message: String) -> AcpError {
+    AcpError::new(agent_client_protocol::ErrorCode::INVALID_REQUEST, message)
+        .data(serde_json::json!({"reason": "session_already_open"}))
 }
 
 fn cut_staged_revert(records: &mut Vec<dto::MessageRecord>, revert: Option<&dto::SessionRevert>) {
-    let Some(boundary) = revert.and_then(|revert| revert.messageID.as_deref()) else {
-        return;
-    };
-    if let Some(index) = records.iter().position(|record| record.id == boundary) {
+    if let Some(boundary) = revert.and_then(|revert| revert.messageID.as_deref())
+        && let Some(index) = records.iter().position(|record| record.id == boundary)
+    {
         records.drain(..=index);
     }
 }
@@ -30,9 +31,8 @@ fn restored_modes(
     current: Option<&str>,
     modes: Vec<acp::SessionMode>,
 ) -> Option<acp::SessionModeState> {
-    current
-        .filter(|id| modes.iter().any(|mode| mode.id.0.as_ref() == *id))
-        .map(|id| acp::SessionModeState::new(id.to_owned(), modes))
+    let id = current.filter(|id| modes.iter().any(|mode| mode.id.0.as_ref() == *id))?;
+    Some(acp::SessionModeState::new(id.to_owned(), modes))
 }
 
 fn sorted_pairs<T>(items: &[T], pair: impl Fn(&T) -> (String, String)) -> Vec<(String, String)> {
@@ -42,7 +42,6 @@ fn sorted_pairs<T>(items: &[T], pair: impl Fn(&T) -> (String, String)) -> Vec<(S
 }
 
 const SYSTEM_PROMPT_ENTRY_KEY: &str = "acp-system-prompt";
-
 const MAX_SYSTEM_PROMPT_BYTES: usize = 256 * 1024;
 
 fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpError> {
@@ -58,10 +57,10 @@ fn validated_system_prompt(prompt: &acp::SystemPrompt) -> Result<String, AcpErro
     }
     let mut text = String::new();
     for block in &prompt.content {
-        match block {
-            acp::ContentBlock::Text(text_block) => text.push_str(&text_block.text),
-            _ => return Err(invalid("systemPrompt content blocks must be text")),
-        }
+        let acp::ContentBlock::Text(block) = block else {
+            return Err(invalid("systemPrompt content blocks must be text"));
+        };
+        text.push_str(&block.text);
     }
     if text.is_empty() {
         return Err(invalid("systemPrompt.content must not be empty"));
@@ -78,23 +77,39 @@ fn extracted_system_prompt(prompt: Option<&acp::SystemPrompt>) -> Result<Option<
 
 impl AgentService {
     async fn apply_system_prompt(&self, session_id: &str, text: &str) -> Result<(), AcpError> {
-        match self
-            .backend
+        self.backend
             .put_instruction_entry(session_id, SYSTEM_PROMPT_ENTRY_KEY, text)
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(error) if crate::opencode::api::http_status(&error) == Some(413) => {
-                Err(invalid("systemPrompt content exceeds the 256 KiB limit"))
-            }
-            Err(error) => {
-                tracing::error!(error = %error, %session_id, "applying systemPrompt failed");
-                Err(AcpError::new(
-                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
-                    format!("failed to apply systemPrompt: {error}"),
-                ))
-            }
-        }
+            .map_err(|error| {
+                if crate::opencode::api::http_status(&error) == Some(413) {
+                    invalid("systemPrompt content exceeds the 256 KiB limit")
+                } else {
+                    tracing::error!(error = %error, %session_id, "applying systemPrompt failed");
+                    AcpError::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        format!("failed to apply systemPrompt: {error}"),
+                    )
+                }
+            })
+    }
+
+    async fn fork_source_session(
+        &self,
+        session_id: &acp::SessionId,
+        log: &str,
+        message: &str,
+    ) -> Result<dto::SessionInfo, AcpError> {
+        self.backend
+            .get_session(&session_id.0)
+            .await
+            .map_err(|error| {
+                if is_not_found(&error) {
+                    session_not_found(session_id)
+                } else {
+                    tracing::warn!(%error, session = %session_id, "{log}");
+                    AcpError::internal_error().data(message.to_string())
+                }
+            })
     }
 
     fn sync_client_mcp(
@@ -108,30 +123,30 @@ impl AgentService {
         let mut declared: Vec<ClientServer> = Vec::new();
         for server in servers {
             let (raw_name, converted) = match server {
-                acp::McpServer::Stdio(stdio) => (
-                    stdio.name.as_str(),
+                acp::McpServer::Stdio(s) => (
+                    s.name.as_str(),
                     ClientServer::Stdio(StdioServer {
-                        name: client_mcp::sanitized_server_name(&stdio.name),
-                        command: stdio.command.clone(),
-                        args: stdio.args.clone(),
-                        env: sorted_pairs(&stdio.env, |env| (env.name.clone(), env.value.clone())),
+                        name: client_mcp::sanitized_server_name(&s.name),
+                        command: s.command.clone(),
+                        args: s.args.clone(),
+                        env: sorted_pairs(&s.env, |env| (env.name.clone(), env.value.clone())),
                     }),
                 ),
-                acp::McpServer::Http(server) => (
-                    server.name.as_str(),
+                acp::McpServer::Http(s) => (
+                    s.name.as_str(),
                     ClientServer::Http(HttpServer {
-                        name: client_mcp::sanitized_server_name(&server.name),
-                        url: server.url.clone(),
-                        headers: sorted_pairs(&server.headers, |header| {
+                        name: client_mcp::sanitized_server_name(&s.name),
+                        url: s.url.clone(),
+                        headers: sorted_pairs(&s.headers, |header| {
                             (header.name.clone(), header.value.clone())
                         }),
                     }),
                 ),
-                acp::McpServer::Acp(server) => (
-                    server.name.as_str(),
+                acp::McpServer::Acp(s) => (
+                    s.name.as_str(),
                     ClientServer::Acp(AcpServer {
-                        name: client_mcp::sanitized_server_name(&server.name),
-                        server_id: server.server_id.0.to_string(),
+                        name: client_mcp::sanitized_server_name(&s.name),
+                        server_id: s.server_id.0.to_string(),
                     }),
                 ),
                 acp::McpServer::Sse(server) => {
@@ -147,28 +162,18 @@ impl AgentService {
             if let Some(previous) = sanitized.insert(name.clone(), raw_name.to_string())
                 && previous != raw_name
             {
-                tracing::warn!(
-                    %name,
-                    previous = %previous,
-                    declared = %raw_name,
-                    "two declared MCP servers sanitize to the same opencode name; the later one wins"
-                );
+                tracing::warn!(%name, previous = %previous, declared = %raw_name,
+                    "two declared MCP servers sanitize to the same opencode name; the later one wins");
             }
             declared.push(converted);
         }
+        let Some(entry) = self.session_entry(session_id) else {
+            return;
+        };
         let sender: Arc<dyn client_mcp::McpMessageSender> = Arc::new(ConnectionSender {
             connection: cx.clone(),
             service: Arc::downgrade(self),
         });
-        let Some(entry) = self
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .get(session_id)
-            .map(Arc::clone)
-        else {
-            return;
-        };
         *entry
             .client_mcp
             .lock()
@@ -176,7 +181,6 @@ impl AgentService {
             servers: declared,
             sender,
         });
-
         let directory = cwd.to_string();
         let service = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -212,7 +216,6 @@ impl AgentService {
             })
             .collect();
         declarations.sort_by(|left, right| left.0.cmp(&right.0));
-
         if declarations.is_empty() {
             self.client_mcp.detach_directory(directory).await;
             return;
@@ -221,7 +224,6 @@ impl AgentService {
             tracing::debug!("client MCP reconcile skipped: no opencode connection coordinates");
             return;
         };
-
         let mut union: HashMap<String, (ClientServer, Arc<dyn client_mcp::McpMessageSender>)> =
             HashMap::new();
         for (_, declaration) in declarations {
@@ -294,7 +296,12 @@ impl AgentService {
             &cx,
         )
         .await;
-        tracing::info!(%session_id, modes = %modes.len(), current_mode = ?current, "ACP newSession -> opencode session");
+        tracing::info!(
+            %session_id,
+            modes = %modes.len(),
+            current_mode = ?current,
+            "ACP newSession -> opencode session"
+        );
         let response = acp::NewSessionResponse::new(session_id.clone())
             .modes(current.map(|id| acp::SessionModeState::new(id, modes)))
             .config_options(options);
@@ -337,7 +344,6 @@ impl AgentService {
         if req.title.is_empty() {
             return responder.respond_with_error(invalid("Title must not be empty"));
         }
-
         match self
             .backend
             .set_session_title(&req.session_id.0, &req.title)
@@ -368,7 +374,11 @@ impl AgentService {
         let records = match self.backend.messages(&req.session_id.0).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(error = %e, session = %req.session_id, "resume: messages fetch failed (mode falls back to the default)");
+                tracing::warn!(
+                    error = %e,
+                    session = %req.session_id,
+                    "resume: messages fetch failed (mode falls back to the default)"
+                );
                 Vec::new()
             }
         };
@@ -380,7 +390,11 @@ impl AgentService {
                 return responder.respond_with_error(session_not_found(&req.session_id));
             }
             Err(e) => {
-                tracing::warn!(error = %e, session = %req.session_id, "resume: get_session failed (agent/model fall back to messages/catalog)");
+                tracing::warn!(
+                    error = %e,
+                    session = %req.session_id,
+                    "resume: get_session failed (agent/model fall back to messages/catalog)"
+                );
                 None
             }
         };
@@ -410,14 +424,17 @@ impl AgentService {
         log_message: &str,
         invalid_message: &str,
     ) -> Result<Vec<dto::MessageRecord>, AcpError> {
-        match self.backend.cursor_messages(&session_id.0, true).await {
-            Ok(records) => Ok(records),
-            Err(error) if is_not_found(&error) => Err(session_not_found(session_id)),
-            Err(error) => {
-                tracing::warn!(%error, session = %session_id, "{log_message}");
-                Err(invalid(invalid_message))
-            }
-        }
+        self.backend
+            .cursor_messages(&session_id.0, true)
+            .await
+            .map_err(|error| {
+                if is_not_found(&error) {
+                    session_not_found(session_id)
+                } else {
+                    tracing::warn!(%error, session = %session_id, "{log_message}");
+                    invalid(invalid_message)
+                }
+            })
     }
 
     fn replay_updates(
@@ -439,7 +456,7 @@ impl AgentService {
     }
 
     async fn prepare_replay(
-        self: &Arc<Self>,
+        &self,
         session_id: &acp::SessionId,
         mut records: Vec<dto::MessageRecord>,
         info: Option<&dto::SessionInfo>,
@@ -534,18 +551,21 @@ impl AgentService {
         req: acp::CloseSessionRequest,
         responder: Responder<acp::CloseSessionResponse>,
     ) -> Result<(), AcpError> {
-        let Some(entry) = self
+        let removed = self
             .sessions
             .lock()
             .expect("sessions lock")
-            .remove(&req.session_id)
-        else {
+            .remove(&req.session_id);
+        let Some(entry) = removed else {
             tracing::info!(session = %req.session_id, "ACP session/close (unknown session — no-op)");
             return responder.respond(acp::CloseSessionResponse::new());
         };
         self.cancel_session(&req.session_id, &entry).await;
         self.reconcile_client_mcp_directory(&entry.cwd).await;
-        tracing::info!(session = %req.session_id, "ACP session/close -> unregistered (opencode session kept)");
+        tracing::info!(
+            session = %req.session_id,
+            "ACP session/close -> unregistered (opencode session kept)"
+        );
         responder.respond(acp::CloseSessionResponse::new())
     }
 
@@ -562,6 +582,7 @@ impl AgentService {
             Ok(text) => text,
             Err(error) => return responder.respond_with_error(error),
         };
+        let entry = self.session_entry(&req.session_id);
         let boundary = if let Some(cursor) = &req.cursor_id {
             let Some(target) = cursors::cursor_target(cursor) else {
                 return responder.respond_with_error(invalid_cursor());
@@ -577,24 +598,22 @@ impl AgentService {
                 Ok(records) => records,
                 Err(error) => return responder.respond_with_error(error),
             };
-            let known_root = match self.session_entry(&req.session_id) {
+            let known_root = match &entry {
                 Some(entry) => entry.kind == SessionKind::Root,
-                None => match self.backend.get_session(&req.session_id.0).await {
-                    Ok(info) => info.parentID.is_none(),
-                    Err(error) if is_not_found(&error) => {
-                        return responder.respond_with_error(session_not_found(&req.session_id));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            session = %req.session_id,
-                            "could not verify session for cursor validation"
-                        );
-                        return responder.respond_with_internal_error(
-                            "could not verify the session for cursor validation".to_string(),
-                        );
-                    }
-                },
+                None => {
+                    let info = match self
+                        .fork_source_session(
+                            &req.session_id,
+                            "could not verify session for cursor validation",
+                            "could not verify the session for cursor validation",
+                        )
+                        .await
+                    {
+                        Ok(info) => info,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    info.parentID.is_none()
+                }
             };
             let compaction_supported =
                 self.compaction_supported.load(Ordering::SeqCst) && known_root;
@@ -607,19 +626,18 @@ impl AgentService {
         } else {
             None
         };
-        let source_mode = match self.session_entry(&req.session_id) {
+        let source_mode = match &entry {
             Some(entry) => entry.mode.lock().expect("mode lock").clone(),
-            None => match self.backend.get_session(&req.session_id.0).await {
+            None => match self
+                .fork_source_session(
+                    &req.session_id,
+                    "could not read the fork source agent",
+                    "could not read the fork source session agent",
+                )
+                .await
+            {
                 Ok(info) => info.agent,
-                Err(error) if is_not_found(&error) => {
-                    return responder.respond_with_error(session_not_found(&req.session_id));
-                }
-                Err(error) => {
-                    tracing::warn!(%error, session = %req.session_id, "could not read the fork source agent");
-                    return responder.respond_with_internal_error(
-                        "could not read the fork source session agent".to_string(),
-                    );
-                }
+                Err(error) => return responder.respond_with_error(error),
             },
         };
         let info = match self.backend.fork_session(&req.session_id.0, boundary).await {
@@ -746,8 +764,7 @@ impl AgentService {
             },
         };
         let session_info = self.backend.get_session(&req.session_id.0).await
-            .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed"))
-            .ok();
+            .inspect_err(|e| tracing::warn!(error = %e, session = %req.session_id, "load: get_session failed")).ok();
         if let Some(text) = &system_prompt
             && let Err(error) = self.apply_system_prompt(&req.session_id.0, text).await
         {
@@ -859,7 +876,7 @@ impl AgentService {
     }
 
     fn stream_stored_history(
-        self: &Arc<Self>,
+        &self,
         session_id: &acp::SessionId,
         updates: Vec<acp::SessionUpdate>,
         children: &[DiscoveredChild],
@@ -916,30 +933,22 @@ impl AgentService {
             }
         };
         if let Some(SessionReadOrigin::Cursor { cursor_id }) = &req.replay_from {
-            return responder.respond_with_error(AcpError::invalid_params().data(
-                serde_json::json!({
-                    "reason": "invalid_cursor",
-                    "message": format!(
-                        "the bridge never issues read cursors, so {cursor_id} cannot continue this read; read without replayFrom instead"
-                    ),
-                }),
-            ));
+            return responder.respond_with_error(AcpError::invalid_params().data(serde_json::json!({
+                "reason": "invalid_cursor",
+                "message": format!("the bridge never issues read cursors, so {cursor_id} cannot continue this read; read without replayFrom instead"),
+            })));
         }
-        let open = self.session_open(&req.session_id);
-        if open
+        if self.session_open(&req.session_id)
             || !self
                 .reads
                 .lock()
                 .expect("read guard lock")
                 .insert(req.session_id.clone())
         {
-            return responder.respond_with_error(
-                AcpError::new(
-                    agent_client_protocol::ErrorCode::INVALID_REQUEST,
-                    format!("session {} is open on this connection", req.session_id),
-                )
-                .data(serde_json::json!({"reason": "session_already_open"})),
-            );
+            return responder.respond_with_error(session_already_open(format!(
+                "session {} is open on this connection",
+                req.session_id
+            )));
         }
         let streamed: Result<(), AcpError> = async {
             let info = match self.backend.get_session(&req.session_id.0).await {
@@ -987,14 +996,10 @@ impl AgentService {
         }
         .await;
         let streamed = match streamed {
-            Ok(()) if self.session_open(&req.session_id) => Err(AcpError::new(
-                agent_client_protocol::ErrorCode::INVALID_REQUEST,
-                format!(
-                    "session {} was opened concurrently during the read",
-                    req.session_id
-                ),
-            )
-            .data(serde_json::json!({"reason": "session_already_open"}))),
+            Ok(()) if self.session_open(&req.session_id) => Err(session_already_open(format!(
+                "session {} was opened concurrently during the read",
+                req.session_id
+            ))),
             outcome => outcome,
         };
         self.reads
@@ -1014,12 +1019,15 @@ impl AgentService {
     }
 
     async fn discover_children(
-        self: &Arc<Self>,
+        &self,
         parent_id: &str,
         records: &[dto::MessageRecord],
     ) -> Vec<DiscoveredChild> {
         let Ok(mut children) = self.backend.list_children(parent_id).await else {
-            tracing::debug!(parent = %parent_id, "replay: children discovery unavailable/failed — parent-only replay");
+            tracing::debug!(
+                parent = %parent_id,
+                "replay: children discovery unavailable/failed — parent-only replay"
+            );
             return Vec::new();
         };
         children.retain(|child| {
@@ -1036,23 +1044,27 @@ impl AgentService {
             .rev()
             .filter(|r| r.kind == "assistant")
             .flat_map(|r| r.content.iter().flatten())
-            .filter_map(|p| match p {
-                dto::Part::Tool {
+            .filter_map(|p| {
+                let dto::Part::Tool {
                     id, name, state, ..
-                } if updates::is_spawner_name(name)
-                    && matches!(
+                } = p
+                else {
+                    return None;
+                };
+                if !updates::is_spawner_name(name)
+                    || !matches!(
                         state.as_ref(),
                         dto::ToolState::Running { .. } | dto::ToolState::Completed { .. }
-                    ) =>
+                    )
                 {
-                    let continuation = state
-                        .input()
-                        .and_then(|input| input.get("sessionID"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
-                    Some((id.clone(), continuation))
+                    return None;
                 }
-                _ => None,
+                let continuation = state
+                    .input()
+                    .and_then(|input| input.get("sessionID"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                Some((id.clone(), continuation))
             })
             .collect();
         if calls.is_empty() {
@@ -1062,23 +1074,20 @@ impl AgentService {
             c.time
                 .as_ref()
                 .and_then(|t| t.get("created"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         });
         let mut calls_by_child = vec![Vec::new(); children.len()];
         let mut fresh_calls = Vec::new();
         for (call_id, continuation) in calls {
-            match continuation {
-                Some(id) => match children.iter().position(|child| child.id == id) {
+            if let Some(id) = continuation {
+                match children.iter().position(|child| child.id == id) {
                     Some(index) => calls_by_child[index].push(call_id),
-                    None => tracing::warn!(
-                        parent = %parent_id,
-                        call = %call_id,
-                        child = %id,
-                        "replay: continuation child not in the child list — call skipped"
-                    ),
-                },
-                None => fresh_calls.push(call_id),
+                    None => tracing::warn!(parent = %parent_id, call = %call_id, child = %id,
+                        "replay: continuation child not in the child list — call skipped"),
+                }
+            } else {
+                fresh_calls.push(call_id);
             }
         }
         let dropped = children.len().saturating_sub(fresh_calls.len());
@@ -1090,12 +1099,8 @@ impl AgentService {
                 calls.push(call);
             }
         } else {
-            tracing::warn!(
-                parent = %parent_id,
-                fresh_calls = fresh_calls.len(),
-                children = children.len(),
-                "replay: ambiguous child pairing for non-continuation calls — no meta attached to them"
-            );
+            tracing::warn!(parent = %parent_id, fresh_calls = fresh_calls.len(), children = children.len(),
+                "replay: ambiguous child pairing for non-continuation calls — no meta attached to them");
         }
         let mut discovered = Vec::new();
         for (child, calls) in children.into_iter().zip(calls_by_child) {

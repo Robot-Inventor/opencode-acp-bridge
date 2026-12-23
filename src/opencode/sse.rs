@@ -1,5 +1,4 @@
 mod recovery;
-
 use crate::dto::{self, EventEnvelope, SessionEvent, decode_event};
 use crate::opencode::api::{ApiError, OpencodeClient};
 use eventsource_stream::{Event, EventStreamError, Eventsource};
@@ -10,10 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
-
 const BACKOFF_CAP_SECS: u64 = 5;
 const EVENT_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-
 fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
     match envelope.kind.as_str() {
         "skill.updated" | "command.updated" => {
@@ -43,7 +40,7 @@ fn decode_envelope(envelope: EventEnvelope) -> Option<SessionEvent> {
         _ => decode_event(&envelope.kind, &envelope.data),
     }
 }
-
+#[cfg(test)]
 pub fn decode_frame(payload: &str) -> Option<SessionEvent> {
     decode_frame_traced(payload).and_then(decode_envelope)
 }
@@ -59,10 +56,9 @@ fn decode_frame_traced(payload: &str) -> Option<EventEnvelope> {
 }
 
 type StreamError = EventStreamError<reqwest::Error>;
+type RawEventStream = Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>;
 
-async fn open_event_stream(
-    client: &OpencodeClient,
-) -> Result<Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>, ApiError> {
+async fn open_event_stream(client: &OpencodeClient) -> Result<RawEventStream, ApiError> {
     let request = crate::opencode::api::send_request(client.event_request(), "GET", "/api/event");
     let resp = timeout(EVENT_STREAM_OPEN_TIMEOUT, request)
         .await
@@ -83,12 +79,8 @@ pub(crate) fn backoff_with_base(attempt: u32, base: Duration) -> Duration {
 }
 
 enum State {
-    Connect {
-        attempt: u32,
-    },
-    Streaming {
-        inner: Pin<Box<dyn Stream<Item = Result<Event, StreamError>> + Send>>,
-    },
+    Connect { attempt: u32 },
+    Streaming { inner: RawEventStream },
 }
 
 /// Connect before returning so a prompt posted before the first poll cannot lose events.
@@ -189,15 +181,13 @@ pub(crate) async fn event_stream_with(
                                 };
                                 (State::Streaming { inner }, item)
                             }
-                            Some(Err(e)) => {
-                                warn!(error = %e, "event stream error, reconnecting");
-                                (
-                                    State::Connect { attempt: 1 },
-                                    Some(SessionEvent::StreamDisconnected),
-                                )
-                            }
-                            None => {
-                                warn!("event stream closed, reconnecting");
+                            other => {
+                                match other {
+                                    Some(Err(e)) => {
+                                        warn!(error = %e, "event stream error, reconnecting")
+                                    }
+                                    _ => warn!("event stream closed, reconnecting"),
+                                }
                                 (
                                     State::Connect { attempt: 1 },
                                     Some(SessionEvent::StreamDisconnected),

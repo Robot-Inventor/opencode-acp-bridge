@@ -1,15 +1,17 @@
-use std::collections::HashMap;
-use std::io::Read;
-use std::net::IpAddr;
-use std::path::Path;
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    net::IpAddr,
+    path::Path,
+    sync::Arc,
+};
 
 use crate::acp::agent::{
     AttachedSessions, BackendFuture, BoxFuture, EventStream, OpenCodeBackend, SessionList,
 };
 use crate::bridge::args::ConnectMode;
 use crate::bridge::supervisor::Supervisor;
-use crate::dto::{self, Location, SessionCreateRequest};
+use crate::dto::{self, ForkBoundary, Location, SessionCreateRequest};
 use crate::opencode::api::{ApiError, OpencodeClient};
 
 pub struct HttpBackend {
@@ -37,14 +39,11 @@ impl HttpBackend {
         &self,
         op: impl AsyncFnOnce(OpencodeClient) -> Result<T, anyhow::Error>,
     ) -> Result<T, anyhow::Error> {
-        let client = match self.client() {
-            Some(client) => client,
-            None => {
-                self.conn.ensure_ready().await?;
-                self.client().expect("OpenCode connection is ready")
-            }
-        };
-        op(client).await
+        if let Some(client) = self.client() {
+            return op(client).await;
+        }
+        self.conn.ensure_ready().await?;
+        op(self.client().expect("OpenCode connection is ready")).await
     }
 
     async fn call<T>(
@@ -53,12 +52,9 @@ impl HttpBackend {
     ) -> Result<T, anyhow::Error> {
         match self.call_once(&op).await {
             Err(e) if is_connect_failure(&e) => {
-                if let Err(supervisor_err) = self.conn.ensure_ready().await {
-                    return Err(anyhow::anyhow!(
-                        "opencode server unreachable ({e}); {}",
-                        supervisor_err
-                    ));
-                }
+                self.conn.ensure_ready().await.map_err(|supervisor_err| {
+                    anyhow::anyhow!("opencode server unreachable ({e}); {supervisor_err}")
+                })?;
                 self.call_once(&op).await
             }
             other => other,
@@ -69,8 +65,7 @@ impl HttpBackend {
         &self,
         op: impl AsyncFnOnce(OpencodeClient) -> Result<T, ApiError>,
     ) -> Option<T> {
-        let client = self.client()?;
-        op(client).await.ok()
+        op(self.client()?).await.ok()
     }
 }
 
@@ -122,10 +117,7 @@ fn configured_argument_commands(
                     commands.insert(name.clone(), takes);
                 }
             }
-            Some("directory") => {
-                if !scan_local_directories {
-                    continue;
-                }
+            Some("directory") if scan_local_directories => {
                 let Some(root) = entry.get("path").and_then(serde_json::Value::as_str) else {
                     continue;
                 };
@@ -161,14 +153,12 @@ fn collect_markdown(
             return;
         }
         budget.entries_left -= 1;
-
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_symlink() {
             continue;
         }
-
         let path = entry.path();
         if file_type.is_dir() {
             if depth < MAX_SCAN_DEPTH {
@@ -193,16 +183,15 @@ fn collect_markdown(
 }
 
 fn read_markdown_limited(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::fs::File::open(path)
+        .ok()?
         .take(MAX_MARKDOWN_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > MAX_MARKDOWN_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    (bytes.len() as u64 <= MAX_MARKDOWN_BYTES)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
 }
 
 fn is_local_base_url(base_url: &str) -> bool {
@@ -243,22 +232,18 @@ fn takes_arguments(template: &str) -> bool {
 }
 
 macro_rules! backend_methods {
-    ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = |$client:ident| $expr:expr; )*) => {
-        $(
-            fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
-                $(let $arg = $arg.to_owned();)*
-                Box::pin(self.$call(async move |$client| Ok($expr.await?)))
-            }
-        )*
-    };
-    ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty |$client:ident| $body:block )*) => {
-        $(
-            fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
-                $(let $arg = $arg.to_owned();)*
-                Box::pin(self.$call(async move |$client| $body))
-            }
-        )*
-    };
+    ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = |$client:ident| $expr:expr; )*) => {$(
+        fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
+            $(let $arg = $arg.to_owned();)*
+            Box::pin(self.$call(async move |$client| Ok($expr.await?)))
+        }
+    )*};
+    ($( $call:ident fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty |$client:ident| $body:block )*) => {$(
+        fn $name(&self, $($arg: $ty),*) -> BackendFuture<'_, $ret> {
+            $(let $arg = $arg.to_owned();)*
+            Box::pin(self.$call(async move |$client| $body))
+        }
+    )*};
 }
 
 impl OpenCodeBackend for HttpBackend {
@@ -269,7 +254,7 @@ impl OpenCodeBackend for HttpBackend {
     fn connection_info(&self) -> Option<(String, String)> {
         self.conn
             .client()
-            .map(|client| (client.base_url().to_owned(), client.password().to_owned()))
+            .map(|c| (c.base_url().to_owned(), c.password().to_owned()))
     }
 
     fn recover_turn(&self, error: &anyhow::Error) -> BackendFuture<'_, bool> {
@@ -316,7 +301,7 @@ impl OpenCodeBackend for HttpBackend {
             }
             loop {
                 if let Ok(items) = client.session_inbox(&session_id).await {
-                    let ids: std::collections::HashSet<_> = items
+                    let ids: HashSet<_> = items
                         .iter()
                         .filter_map(|item| item.get("id")?.as_str())
                         .collect();
@@ -335,21 +320,19 @@ impl OpenCodeBackend for HttpBackend {
     fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>> {
         let directory = directory.to_string();
         Box::pin(async move {
-            let fetched = self
+            let Some((entries, scan_local)) = self
                 .best_effort(async move |c| {
-                    let scan_local_directories = is_local_base_url(c.base_url());
+                    let scan_local = is_local_base_url(c.base_url());
                     let entries = c.config_in(&directory).await?;
-                    Ok((entries, scan_local_directories))
+                    Ok((entries, scan_local))
                 })
-                .await;
-            let Some((entries, scan_local_directories)) = fetched else {
+                .await
+            else {
                 return HashMap::new();
             };
-            tokio::task::spawn_blocking(move || {
-                configured_argument_commands(&entries, scan_local_directories)
-            })
-            .await
-            .unwrap_or_default()
+            tokio::task::spawn_blocking(move || configured_argument_commands(&entries, scan_local))
+                .await
+                .unwrap_or_default()
         })
     }
 
@@ -376,47 +359,28 @@ impl OpenCodeBackend for HttpBackend {
 
     backend_methods! {
         call fn create_session(cwd: &str) -> String |client| {
-            let req = SessionCreateRequest {
-                location: Location { directory: cwd.clone() },
-            };
+            let req = SessionCreateRequest { location: Location { directory: cwd.clone() } };
             Ok(client.create_session(&req).await?.id)
         }
 
-        call_once fn prompt(
-            session_id: &str,
-            text: &str,
-            files: &[dto::PromptFile],
-            skills: &[String],
-            resume: Option<bool>,
-        ) -> Option<String> |client| {
+        call_once fn prompt(session_id: &str, text: &str, files: &[dto::PromptFile], skills: &[String], resume: Option<bool>) -> Option<String> |client| {
             let req = dto::PromptRequest {
                 text,
                 files: (!files.is_empty()).then_some(files),
-                skills: (!skills.is_empty()).then(|| {
-                    skills
-                        .iter()
-                        .map(|id| serde_json::json!({ "id": id }))
-                        .collect::<Vec<_>>()
-                }),
+                skills: (!skills.is_empty()).then(|| skills.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>()),
                 resume,
                 ..Default::default()
             };
             Ok(inbox_id(client.prompt(&session_id, &req).await?))
         }
 
-        call_once fn command(
-            session_id: &str,
-            name: &str,
-            text: &str,
-            files: &[dto::PromptFile],
-        ) -> Option<String> |client| {
+        call_once fn command(session_id: &str, name: &str, text: &str, files: &[dto::PromptFile]) -> Option<String> |client| {
             let req = crate::opencode::api::CommandRequest {
                 name,
                 text,
                 files: (!files.is_empty()).then_some(files),
-                agents: None,
-                skills: None,
                 delivery: Some("steer".to_string()),
+                ..Default::default()
             };
             client.command(&session_id, &req).await?;
             Ok(None)
@@ -468,11 +432,7 @@ impl OpenCodeBackend for HttpBackend {
             Ok(crate::opencode::sse::event_stream(client, session_id).await?)
         }
 
-        call fn permission_reply(
-            session_id: &str,
-            request_id: &str,
-            decision: dto::PermissionReply,
-        ) -> () |client| {
+        call fn permission_reply(session_id: &str, request_id: &str, decision: dto::PermissionReply) -> () |client| {
             let req = dto::PermissionReplyRequest { decision, message: None };
             client.permission_reply(&session_id, &request_id, &req).await?;
             Ok(())
@@ -486,25 +446,17 @@ impl OpenCodeBackend for HttpBackend {
             Ok(client.session_inbox(&session_id).await?.is_empty())
         }
 
-        call fn fork_session(
-            session_id: &str,
-            boundary: Option<dto::ForkBoundary>,
-        ) -> dto::SessionInfo |client| {
-            use dto::ForkBoundary;
+        call fn fork_session(session_id: &str, boundary: Option<dto::ForkBoundary>) -> dto::SessionInfo |client| {
             let before = match &boundary {
                 Some(ForkBoundary::Before(id)) => Some(id.as_str()),
                 _ => None,
             };
             let fork = match client.fork(&session_id, before).await {
-                Err(ApiError::Http { status: 404, .. }) if boundary.is_some() => {
-                    return Err(dto::ForkBoundaryChanged.into());
-                }
+                Err(ApiError::Http { status: 404, .. }) if boundary.is_some() => return Err(dto::ForkBoundaryChanged.into()),
                 result => result?,
             };
             if let Some(boundary) = &boundary
-                && !fork.fork.as_ref().is_some_and(|lineage| {
-                    lineage.sessionID == session_id && &lineage.boundary == boundary
-                })
+                && !fork.fork.as_ref().is_some_and(|lineage| lineage.sessionID == session_id && &lineage.boundary == boundary)
             {
                 if fork.id != session_id
                     && let Err(error) = client.delete_session(&fork.id).await
@@ -535,11 +487,7 @@ impl OpenCodeBackend for HttpBackend {
             Ok(agents)
         }
 
-        call fn put_instruction_entry(
-            session_id: &str,
-            key: &str,
-            value: &str,
-        ) -> () |client| {
+        call fn put_instruction_entry(session_id: &str, key: &str, value: &str) -> () |client| {
             Ok(client.put_instruction_entry(&session_id, &key, &value).await?)
         }
     }
@@ -550,7 +498,7 @@ impl OpenCodeBackend for HttpBackend {
         call fn cursor_messages(session_id: &str, full_history: bool) -> Vec<dto::MessageRecord> = |client| client.cursor_messages(&session_id, full_history);
         call fn form_reply(session_id: &str, form_id: &str, req: &dto::FormReplyRequest) -> () = |client| client.form_reply(&session_id, &form_id, &req);
         call fn pending_jobs(session_id: &str) -> Vec<dto::JobInfo> = |client| client.pending_jobs(&session_id);
-        call fn active_sessions() -> std::collections::HashSet<String> = |client| client.active_sessions();
+        call fn active_sessions() -> HashSet<String> = |client| client.active_sessions();
         call fn cancel_inbox_item(session_id: &str, inbox_id: &str) -> () = |client| client.cancel_inbox(&session_id, &inbox_id);
         call fn cancel_job(job_id: &str) -> () = |client| client.cancel_job(&job_id);
         call fn shell_output(shell_id: &str, cwd: &str, cursor: Option<u64>, limit: Option<u64>) -> crate::opencode::api::ShellOutput = |client| client.shell_output(&shell_id, &cwd, cursor, limit);
@@ -593,8 +541,7 @@ impl OpenCodeBackend for HttpBackend {
             let env = client
                 .list_sessions(directory.as_deref(), cursor.as_ref())
                 .await?;
-            let next = env.cursor.and_then(|c| c.next);
-            Ok((env.data, next))
+            Ok((env.data, env.cursor.and_then(|c| c.next)))
         }))
     }
 }

@@ -5,7 +5,7 @@ use crate::opencode::api::{ApiError, OpencodeClient};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::future::Future;
 use std::time::Duration;
 
@@ -65,9 +65,10 @@ impl Recovery {
             .as_str()
             .is_some_and(|id| self.includes(attached, id));
         let created = envelope.created;
-        let start_id = (envelope.kind == "session.execution.started")
-            .then(|| envelope.id.clone())
-            .flatten();
+        let start_id = envelope
+            .id
+            .clone()
+            .filter(|_| envelope.kind == "session.execution.started");
         let event = decode_envelope(envelope)?;
         if let SessionEvent::SessionCreated(created) = &event
             && let (Some(child), Some(parent)) = (&created.sessionID, &created.parentID)
@@ -79,49 +80,35 @@ impl Recovery {
         {
             return None;
         }
-        if in_scope {
-            if let SessionEvent::ExecutionStarted(session) = &event {
-                if self.recovered_running.contains(&session.sessionID)
-                    || self
-                        .recovered_execution
-                        .get(&session.sessionID)
-                        .is_some_and(|(at, terminal)| {
-                            created.is_some_and(|created| {
-                                created < *at
-                                    || (created == *at
-                                        && start_id
-                                            .as_deref()
-                                            .and_then(|id| id.strip_prefix("evt_"))
-                                            .zip(terminal.strip_prefix("msg_"))
-                                            .is_some_and(|(start, end)| start < end))
-                            })
-                        })
-                {
-                    return None;
-                }
-                self.executing.insert(session.sessionID.clone());
-                return Some(event);
-            }
-            self.project(event)
-        } else {
-            Some(event)
+        if !in_scope {
+            return Some(event);
         }
+        if let SessionEvent::ExecutionStarted(session) = &event {
+            let stale = self.recovered_running.contains(&session.sessionID)
+                || self
+                    .recovered_execution
+                    .get(&session.sessionID)
+                    .is_some_and(|(at, terminal)| {
+                        created.is_some_and(|created| {
+                            created < *at
+                                || (created == *at
+                                    && start_id
+                                        .as_deref()
+                                        .and_then(|id| id.strip_prefix("evt_"))
+                                        .zip(terminal.strip_prefix("msg_"))
+                                        .is_some_and(|(start, end)| start < end))
+                        })
+                    });
+            if stale {
+                return None;
+            }
+            self.executing.insert(session.sessionID.clone());
+            return Some(event);
+        }
+        self.project(event)
     }
 
     fn precedes_local_terminal(envelope: &EventEnvelope, attached: &[AttachedSession]) -> bool {
-        let kind = envelope.kind.as_str();
-        if ![
-            "session.text.",
-            "session.reasoning.",
-            "session.tool.",
-            "session.execution.",
-            "session.step.",
-        ]
-        .iter()
-        .any(|prefix| kind.starts_with(prefix))
-        {
-            return false;
-        }
         let Some(session) = envelope.data["sessionID"].as_str() else {
             return false;
         };
@@ -132,11 +119,20 @@ impl Recovery {
         else {
             return false;
         };
-        attached.iter().any(|(id, floor)| {
-            id == session
-                && matches!(floor, Some(RecoveryFloor::Terminal(terminal))
-                if terminal.strip_prefix("msg_").is_some_and(|terminal| event <= terminal))
-        })
+        [
+            "session.text.",
+            "session.reasoning.",
+            "session.tool.",
+            "session.execution.",
+            "session.step.",
+        ]
+        .iter()
+        .any(|prefix| envelope.kind.starts_with(prefix))
+            && attached.iter().any(|(id, floor)| {
+                id == session
+                    && matches!(floor, Some(RecoveryFloor::Terminal(t))
+                    if t.strip_prefix("msg_").is_some_and(|t| event <= t))
+            })
     }
 
     pub(super) async fn verify_permission(
@@ -151,7 +147,7 @@ impl Recovery {
             return match pending_permissions(client, &asked.sessionID, self.backoff_base).await {
                 Some(pending) => pending
                     .iter()
-                    .any(|request| request["id"].as_str() == Some(&asked.id))
+                    .any(|r| r["id"].as_str() == Some(&asked.id))
                     .then_some(event),
                 None => Some(SessionEvent::StreamReconnected { complete: false }),
             };
@@ -159,7 +155,8 @@ impl Recovery {
         Some(event)
     }
 
-    fn includes<'a>(&'a self, attached: &[AttachedSession], mut id: &'a str) -> bool {
+    fn includes(&self, attached: &[AttachedSession], id: &str) -> bool {
+        let mut id = id;
         for _ in 0..=self.children.len() {
             if attached.iter().any(|(session, _)| session == id) {
                 return true;
@@ -184,11 +181,7 @@ impl Recovery {
                     } else {
                         &mut text_ordinal
                     };
-                    let base = dto::OrdinalRef {
-                        sessionID: session.to_owned(),
-                        assistantMessageID: record.id.clone(),
-                        ordinal: Some(*ordinal),
-                    };
+                    let base = ordinal_ref(session, &record.id, *ordinal);
                     *ordinal += 1;
                     let tracked = self.text(&base, reasoning);
                     if !tracked.ended && !tracked.sent.starts_with(text) {
@@ -196,14 +189,12 @@ impl Recovery {
                     }
                 }
                 dto::Part::Tool { id, state, .. } => {
-                    self.tool(
-                        id,
-                        match state.as_ref() {
-                            dto::ToolState::Streaming { .. } => 1,
-                            dto::ToolState::Running { .. } => 3,
-                            _ => 4,
-                        },
-                    );
+                    let stage = match state.as_ref() {
+                        dto::ToolState::Streaming { .. } => 1,
+                        dto::ToolState::Running { .. } => 3,
+                        _ => 4,
+                    };
+                    self.tool(id, stage);
                 }
                 dto::Part::Unknown => {}
             }
@@ -222,25 +213,18 @@ impl Recovery {
 
     fn project(&mut self, event: SessionEvent) -> Option<SessionEvent> {
         match &event {
-            SessionEvent::ExecutionStarted(session)
-                if !self.executing.insert(session.sessionID.clone()) =>
-            {
+            SessionEvent::ExecutionStarted(s) if !self.executing.insert(s.sessionID.clone()) => {
                 return None;
             }
             SessionEvent::TextStarted(base) => self.text(base, false).streaming = true,
-            SessionEvent::ReasoningStarted(started) => {
-                self.text(&started.base, true).streaming = true
-            }
-            SessionEvent::TextDelta(delta) | SessionEvent::ReasoningDelta(delta) => {
+            SessionEvent::ReasoningStarted(s) => self.text(&s.base, true).streaming = true,
+            SessionEvent::TextDelta(d) | SessionEvent::ReasoningDelta(d) => {
                 let require_start = self.reconnected;
-                let text = self.text(
-                    &delta.base,
-                    matches!(event, SessionEvent::ReasoningDelta(_)),
-                );
+                let text = self.text(&d.base, matches!(event, SessionEvent::ReasoningDelta(_)));
                 if text.ended || (require_start && !text.streaming) {
                     return None;
                 }
-                text.sent.push_str(&delta.delta);
+                text.sent.push_str(&d.delta);
             }
             SessionEvent::TextEnded(end) | SessionEvent::ReasoningEnded(end) => {
                 let reconnected = self.reconnected;
@@ -254,33 +238,27 @@ impl Recovery {
                 if !reconnected {
                     return Some(event);
                 }
-                let delta = end
-                    .text
-                    .strip_prefix(&sent)
-                    .filter(|suffix| !suffix.is_empty())?;
+                let delta = end.text.strip_prefix(&sent).filter(|s| !s.is_empty())?;
                 let delta = dto::TextDelta {
                     base: end.base.clone(),
                     delta: delta.to_owned(),
                 };
-                return Some(if reasoning {
+                let event = if reasoning {
                     SessionEvent::ReasoningDelta(delta)
                 } else {
                     SessionEvent::TextDelta(delta)
-                });
+                };
+                return Some(event);
             }
-            SessionEvent::ToolInputStarted(tool) => {
-                return self.tool(&tool.base.id, 1).then_some(event);
-            }
-            SessionEvent::ToolInputEnded(tool) => {
-                return self.tool(&tool.base.id, 2).then_some(event);
-            }
-            SessionEvent::ToolCalled(tool) => return self.tool(&tool.base.id, 3).then_some(event),
-            SessionEvent::ToolSuccess(tool) => return self.tool(&tool.base.id, 4).then_some(event),
-            SessionEvent::ToolFailed(tool) => return self.tool(&tool.base.id, 4).then_some(event),
-            SessionEvent::InboxEnqueued(item) if !self.enqueued.insert(item.inboxID.clone()) => {
+            SessionEvent::ToolInputStarted(t) => return self.tool(&t.base.id, 1).then_some(event),
+            SessionEvent::ToolInputEnded(t) => return self.tool(&t.base.id, 2).then_some(event),
+            SessionEvent::ToolCalled(t) => return self.tool(&t.base.id, 3).then_some(event),
+            SessionEvent::ToolSuccess(t) => return self.tool(&t.base.id, 4).then_some(event),
+            SessionEvent::ToolFailed(t) => return self.tool(&t.base.id, 4).then_some(event),
+            SessionEvent::InboxEnqueued(i) if !self.enqueued.insert(i.inboxID.clone()) => {
                 return None;
             }
-            SessionEvent::InboxDelivered(item) if !self.delivered.insert(item.inboxID.clone()) => {
+            SessionEvent::InboxDelivered(i) if !self.delivered.insert(i.inboxID.clone()) => {
                 return None;
             }
             SessionEvent::TerminalRecord { message_id, event } => {
@@ -291,20 +269,15 @@ impl Recovery {
                     self.clear_executing(id);
                 }
             }
-            SessionEvent::ExecutionSucceeded(session)
-            | SessionEvent::ExecutionInterrupted(session) => {
-                self.clear_executing(&session.sessionID);
+            SessionEvent::ExecutionSucceeded(s) | SessionEvent::ExecutionInterrupted(s) => {
+                self.clear_executing(&s.sessionID)
             }
-            SessionEvent::ExecutionFailed(failure) => {
-                self.clear_executing(&failure.session.sessionID);
-            }
-            SessionEvent::PermissionAsked(permission)
-                if !self.permissions.insert(permission.id.clone()) =>
-            {
+            SessionEvent::ExecutionFailed(f) => self.clear_executing(&f.session.sessionID),
+            SessionEvent::PermissionAsked(p) if !self.permissions.insert(p.id.clone()) => {
                 return None;
             }
-            SessionEvent::PermissionReplied(reply) => {
-                self.permissions.insert(reply.requestID.clone());
+            SessionEvent::PermissionReplied(r) => {
+                self.permissions.insert(r.requestID.clone());
             }
             _ => {}
         }
@@ -345,13 +318,13 @@ impl Recovery {
         let mut targets = HashMap::new();
         for (id, floor) in &attached {
             let target = targets.entry(id.clone()).or_insert(None);
-            match floor {
-                Some(RecoveryFloor::Loaded(message)) if target.is_none() => {
-                    self.seed_replayed_message(id, message);
-                    *target = floor.clone();
-                }
-                Some(RecoveryFloor::Terminal(_)) => *target = floor.clone(),
-                _ => {}
+            if target.is_none()
+                && let Some(RecoveryFloor::Loaded(message)) = floor
+            {
+                self.seed_replayed_message(id, message);
+                *target = floor.clone();
+            } else if matches!(floor, Some(RecoveryFloor::Terminal(_))) {
+                *target = floor.clone();
             }
         }
         for id in self
@@ -365,8 +338,7 @@ impl Recovery {
         self.discover_children(client, since, &mut targets, &mut events)
             .await;
 
-        let recover_permissions = self.recover_permissions;
-        let backoff_base = self.backoff_base;
+        let (recover_permissions, backoff_base) = (self.recover_permissions, self.backoff_base);
         let results = stream::iter(targets.into_iter().map(|(session, floor)| async move {
             let records =
                 Self::records(client, &session, since, floor.as_ref(), backoff_base).await;
@@ -380,7 +352,7 @@ impl Recovery {
         .buffered(4)
         .collect::<Vec<_>>()
         .await;
-        let mut pending_permissions = Vec::new();
+        let mut pending_requests = Vec::new();
         for (session, records, permissions) in results {
             if records.is_none() || permissions.is_none() {
                 self.failed_since = Some(since);
@@ -388,14 +360,14 @@ impl Recovery {
             for (record, outcome) in records.unwrap_or_default() {
                 self.restore(&session, record, outcome.as_deref(), &mut events);
             }
-            pending_permissions.extend(permissions.unwrap_or_default());
+            pending_requests.extend(permissions.unwrap_or_default());
         }
         let mut recovered = Vec::new();
         for (time, event) in self.order(events) {
             if let Some(event) = self.project(event) {
                 match &event {
-                    SessionEvent::ExecutionStarted(session) => {
-                        self.recovered_running.insert(session.sessionID.clone());
+                    SessionEvent::ExecutionStarted(s) => {
+                        self.recovered_running.insert(s.sessionID.clone());
                     }
                     SessionEvent::TerminalRecord { event, message_id } => {
                         if let Some(id) = event.session_id() {
@@ -409,7 +381,7 @@ impl Recovery {
             }
         }
         if self.is_complete() {
-            for request in pending_permissions {
+            for request in pending_requests {
                 if let Some(SessionEvent::PermissionAsked(asked)) =
                     dto::decode_event("permission.asked", &request)
                 {
@@ -426,44 +398,43 @@ impl Recovery {
     }
 
     fn depth(&self, id: Option<&str>) -> usize {
-        let mut parent = id.and_then(|id| self.children.get(id));
-        let mut depth = 0;
-        while let Some(id) = parent {
-            depth += 1;
-            if depth > self.children.len() {
-                break;
-            }
-            parent = self.children.get(id);
-        }
-        depth
+        std::iter::successors(
+            id.and_then(|id| self.children.get(id)).map(String::as_str),
+            |id| self.children.get(*id).map(String::as_str),
+        )
+        .take(self.children.len() + 1)
+        .count()
     }
 
     fn order(&self, mut events: Vec<(u64, SessionEvent)>) -> Vec<(u64, SessionEvent)> {
         events.sort_by_key(|(time, _)| *time);
         let mut events = events.into_iter().peekable();
         let mut ordered = Vec::with_capacity(events.len());
-        while let Some((time, event)) = events.next() {
-            let mut simultaneous = VecDeque::from([event]);
-            while events.peek().is_some_and(|(next, _)| *next == time) {
-                simultaneous.push_back(events.next().expect("peeked event").1);
+        let rank = |event: &SessionEvent| {
+            let depth = self.depth(session_id(event));
+            match event {
+                SessionEvent::TerminalRecord { .. }
+                | SessionEvent::ToolSuccess(_)
+                | SessionEvent::ToolFailed(_) => usize::MAX - depth,
+                _ => depth,
             }
+        };
+        while let Some((time, event)) = events.next() {
+            let mut simultaneous: Vec<_> = std::iter::once(event)
+                .chain(
+                    std::iter::from_fn(|| events.next_if(|(next, _)| *next == time))
+                        .map(|(_, event)| event),
+                )
+                .collect();
             while !simultaneous.is_empty() {
                 let mut sessions = HashSet::new();
                 let (index, _) = simultaneous
                     .iter()
                     .enumerate()
                     .filter(|(_, event)| sessions.insert(session_id(event)))
-                    .min_by_key(|(_, event)| {
-                        let depth = self.depth(session_id(event));
-                        match event {
-                            SessionEvent::TerminalRecord { .. }
-                            | SessionEvent::ToolSuccess(_)
-                            | SessionEvent::ToolFailed(_) => usize::MAX - depth,
-                            _ => depth,
-                        }
-                    })
+                    .min_by_key(|(_, event)| rank(event))
                     .expect("nonempty time slot");
-                ordered.push((time, simultaneous.remove(index).expect("selected event")));
+                ordered.push((time, simultaneous.remove(index)));
             }
         }
         ordered
@@ -482,11 +453,7 @@ impl Recovery {
         let changed = |value: &Value| {
             ["created", "streamed", "ran", "completed"]
                 .iter()
-                .any(|field| {
-                    value["time"][*field]
-                        .as_u64()
-                        .is_some_and(|time| time >= since)
-                })
+                .any(|f| value["time"][*f].as_u64().is_some_and(|t| t >= since))
         };
         'pages: loop {
             let page = retry("messages", session, backoff_base, || async {
@@ -496,20 +463,17 @@ impl Recovery {
             let mut older = false;
             for raw in page.data {
                 let id = raw["id"].as_str();
-                if let Some(RecoveryFloor::Loaded(floor)) = floor
-                    && id == Some(&floor.id)
-                {
-                    if raw["type"] == "assistant"
-                        && let Ok(record) = dto::MessageRecord::deserialize(&raw)
-                    {
-                        records.push((record, None));
+                match floor {
+                    Some(RecoveryFloor::Loaded(f)) if id == Some(&f.id) => {
+                        if raw["type"] == "assistant"
+                            && let Ok(record) = dto::MessageRecord::deserialize(&raw)
+                        {
+                            records.push((record, None));
+                        }
+                        break 'pages;
                     }
-                    break 'pages;
-                }
-                if let Some(RecoveryFloor::Terminal(terminal)) = floor
-                    && id == Some(terminal)
-                {
-                    break 'pages;
+                    Some(RecoveryFloor::Terminal(t)) if id == Some(t) => break 'pages,
+                    _ => {}
                 }
                 if !changed(&raw)
                     && !raw["content"]
@@ -558,17 +522,17 @@ impl Recovery {
             };
             for child in children
                 .into_iter()
-                .filter(|child| child.parentID.as_deref() == Some(&parent))
+                .filter(|c| c.parentID.as_deref() == Some(&parent))
             {
                 let created = timestamp(child.time.as_ref(), "created");
                 let updated = timestamp(child.time.as_ref(), "updated");
                 let known = self.children.contains_key(&child.id);
-                if !known && !targets.contains_key(&child.id) && updated.max(created) < since {
-                    continue;
-                }
-                if !targets.contains_key(&child.id) {
+                if let Entry::Vacant(entry) = targets.entry(child.id.clone()) {
+                    if !known && updated.max(created) < since {
+                        continue;
+                    }
                     parents.push(child.id.clone());
-                    targets.insert(child.id.clone(), None);
+                    entry.insert(None);
                 }
                 if self
                     .children
@@ -606,18 +570,19 @@ impl Recovery {
         };
         match record.kind.as_str() {
             "user" | "synthetic" => {
+                let item = dto::InboxEventItem {
+                    kind: Some(record.kind),
+                    payload: Some(dto::InboxPayload {
+                        text: record.text,
+                        files: record.files,
+                    }),
+                };
                 emit(
                     created,
                     SessionEvent::InboxEnqueued(dto::InboxEnqueued {
                         inboxID: record.id.clone(),
                         sessionID: Some(session.to_owned()),
-                        item: Some(dto::InboxEventItem {
-                            kind: Some(record.kind),
-                            payload: Some(dto::InboxPayload {
-                                text: record.text,
-                                files: record.files,
-                            }),
-                        }),
+                        item: Some(item),
                     }),
                 );
                 if !self.delivered.contains(&record.id) {
@@ -637,10 +602,7 @@ impl Recovery {
                     Some("interrupted") => SessionEvent::ExecutionInterrupted(session_ref),
                     Some("failed") => SessionEvent::ExecutionFailed(dto::ExecutionFailed {
                         session: session_ref,
-                        error: record.error.unwrap_or(dto::StructuredError {
-                            kind: None,
-                            message: None,
-                        }),
+                        error: record.error.unwrap_or_default(),
                     }),
                     _ => return,
                 };
@@ -654,10 +616,9 @@ impl Recovery {
             }
             "assistant" => {
                 let time = record.time.as_ref();
-                let streamed = time.and_then(|time| time.streamed).unwrap_or_default();
-                let completed = time.and_then(|time| time.completed).unwrap_or_default();
-                let mut text_ordinal = 0;
-                let mut reasoning_ordinal = 0;
+                let streamed = time.and_then(|t| t.streamed).unwrap_or_default();
+                let completed = time.and_then(|t| t.completed).unwrap_or_default();
+                let (mut text_ordinal, mut reasoning_ordinal) = (0, 0);
                 let mut previous_part = created;
                 let mut parts = record.content.into_iter().flatten().peekable();
                 while let Some(part) = parts.next() {
@@ -680,14 +641,8 @@ impl Recovery {
                             {
                                 continue;
                             }
-                            let end = dto::TextEnded {
-                                base: dto::OrdinalRef {
-                                    sessionID: session.to_owned(),
-                                    assistantMessageID: record.id.clone(),
-                                    ordinal: Some(part_ordinal),
-                                },
-                                text,
-                            };
+                            let base = ordinal_ref(session, &record.id, part_ordinal);
+                            let end = dto::TextEnded { base, text };
                             let at = if closed_at != 0 {
                                 closed_at
                             } else if streamed != 0 && parts.peek().is_none() {
@@ -696,14 +651,12 @@ impl Recovery {
                                 previous_part
                             };
                             previous_part = at;
-                            emit(
-                                at,
-                                if reasoning {
-                                    SessionEvent::ReasoningEnded(end)
-                                } else {
-                                    SessionEvent::TextEnded(end)
-                                },
-                            );
+                            let event = if reasoning {
+                                SessionEvent::ReasoningEnded(end)
+                            } else {
+                                SessionEvent::TextEnded(end)
+                            };
+                            emit(at, event);
                         }
                         dto::Part::Tool {
                             id,
@@ -741,34 +694,29 @@ impl Recovery {
                                     }),
                                 );
                             }
-                            match *state {
+                            let event = match *state {
                                 dto::ToolState::Completed {
                                     content, metadata, ..
-                                } => emit(
-                                    finished,
-                                    SessionEvent::ToolSuccess(dto::ToolSuccess {
-                                        base,
-                                        content,
-                                        metadata,
-                                        executed,
-                                    }),
-                                ),
+                                } => SessionEvent::ToolSuccess(dto::ToolSuccess {
+                                    base,
+                                    content,
+                                    metadata,
+                                    executed,
+                                }),
                                 dto::ToolState::Error {
                                     error,
                                     content,
                                     metadata,
                                     ..
-                                } => emit(
-                                    finished,
-                                    SessionEvent::ToolFailed(dto::ToolRefError {
-                                        base,
-                                        error,
-                                        content,
-                                        metadata,
-                                    }),
-                                ),
-                                _ => {}
-                            }
+                                } => SessionEvent::ToolFailed(dto::ToolRefError {
+                                    base,
+                                    error,
+                                    content,
+                                    metadata,
+                                }),
+                                _ => continue,
+                            };
+                            emit(finished, event);
                         }
                         dto::Part::Unknown => {}
                     }
@@ -776,6 +724,14 @@ impl Recovery {
             }
             _ => {}
         }
+    }
+}
+
+fn ordinal_ref(session: &str, message: &str, ordinal: u32) -> dto::OrdinalRef {
+    dto::OrdinalRef {
+        sessionID: session.to_owned(),
+        assistantMessageID: message.to_owned(),
+        ordinal: Some(ordinal),
     }
 }
 
@@ -818,11 +774,15 @@ where
             Ok(Ok(value)) => return Some(value),
             Ok(Err(error)) => {
                 tracing::warn!(%operation, %session, %error, "session recovery request failed");
-                match error.downcast_ref::<ApiError>() {
-                    Some(ApiError::Transport { .. }) => {}
-                    Some(ApiError::Http { status, .. })
-                        if *status >= 500 || matches!(*status, 408 | 429) => {}
-                    _ => return None,
+                let retryable = match error.downcast_ref::<ApiError>() {
+                    Some(ApiError::Transport { .. }) => true,
+                    Some(ApiError::Http { status, .. }) => {
+                        *status >= 500 || matches!(*status, 408 | 429)
+                    }
+                    _ => false,
+                };
+                if !retryable {
+                    return None;
                 }
             }
             Err(_) => tracing::warn!(%operation, %session, "session recovery request timed out"),

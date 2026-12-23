@@ -13,23 +13,18 @@ impl GitAddState {
     pub fn add(&mut self, rel: impl Into<String>) {
         self.pending.insert(rel.into());
     }
-
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
-
     pub fn pending(&self) -> &HashSet<String> {
         &self.pending
     }
-
     pub fn take(&mut self) -> HashSet<String> {
         std::mem::take(&mut self.pending)
     }
-
     pub fn clear(&mut self) {
         self.pending.clear();
     }
-
     pub fn restore(&mut self, paths: &HashSet<String>) {
         self.pending.extend(paths.iter().cloned());
     }
@@ -54,8 +49,7 @@ pub fn resolve_worktree(top: &Path, p: &str) -> Option<PathBuf> {
 
 fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
+    path.components().fold(PathBuf::new(), |mut out, comp| {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -63,8 +57,8 @@ fn normalize(path: &Path) -> PathBuf {
             }
             other => out.push(other.as_os_str()),
         }
-    }
-    out
+        out
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,18 +68,22 @@ pub enum StagingOutcome {
     Failed,
 }
 
+fn git(cwd: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(cwd);
+    cmd
+}
+
 fn worktree_top(cwd: &Path) -> Option<PathBuf> {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let out = git(cwd)
         .args(["rev-parse", "--show-toplevel"])
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| {
-            let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!top.is_empty()).then(|| PathBuf::from(top))
-        })
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!top.is_empty()).then(|| PathBuf::from(top))
 }
 
 pub async fn stage_paths(cwd: &Path, files: &HashSet<String>) -> StagingOutcome {
@@ -98,38 +96,35 @@ async fn stage_paths_with_retry_delay(
     retry_delay: std::time::Duration,
 ) -> StagingOutcome {
     let Some(top) = worktree_top(cwd) else {
-        tracing::warn!(cwd = %cwd.display(), "zed-git-add: pre-check failed — cwd is not inside a git work tree");
+        tracing::warn!(
+            cwd = %cwd.display(),
+            "zed-git-add: pre-check failed — cwd is not inside a git work tree"
+        );
         return StagingOutcome::PrecheckFailed;
     };
-    let mut resolved: Vec<PathBuf> = Vec::with_capacity(files.len());
-    let mut missing = HashSet::new();
-    let mut skipped: Vec<String> = Vec::new();
+    let (mut resolved, mut missing, mut skipped) =
+        (Vec::with_capacity(files.len()), HashSet::new(), Vec::new());
     for f in files {
         match resolve_worktree(&top, f) {
-            Some(abs) if is_inside(cwd, &abs) => {
-                match std::fs::symlink_metadata(&abs) {
-                    Ok(meta) if meta.is_dir() => {
-                        skipped.push(format!("{} (is a directory)", abs.display()));
-                    }
-                    Ok(_) => resolved.push(abs),
-                    Err(_) => {
-                        missing.insert(abs.clone());
-                        resolved.push(abs);
-                    }
+            Some(abs) if is_inside(cwd, &abs) => match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.is_dir() => {
+                    skipped.push(format!("{} (is a directory)", abs.display()))
                 }
-            }
+                Ok(_) => resolved.push(abs),
+                Err(_) => {
+                    missing.insert(abs.clone());
+                    resolved.push(abs);
+                }
+            },
             Some(abs) => skipped.push(format!("{} (outside the session directory)", abs.display())),
             None => skipped.push(format!("{f:?} (unresolvable / outside the worktree top)")),
         }
     }
     if !missing.is_empty() {
-        let tracked = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&top)
+        if let Ok(out) = git(&top)
             .args(["--literal-pathspecs", "ls-files", "-z", "--"])
             .args(&missing)
-            .output();
-        if let Ok(out) = tracked
+            .output()
             && out.status.success()
         {
             for path in out.stdout.split(|&byte| byte == 0) {
@@ -154,26 +149,18 @@ async fn stage_paths_with_retry_delay(
         return StagingOutcome::PrecheckFailed;
     }
     for attempt in 1..=STAGING_ATTEMPTS {
-        let run = std::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        match git(cwd)
             .arg("--literal-pathspecs")
             .arg("add")
             .arg("--")
             .args(&resolved)
-            .output();
-        match run {
+            .output()
+        {
             Ok(out) if out.status.success() => return StagingOutcome::Staged,
-            Ok(out) => {
-                tracing::warn!(
-                    cwd = %cwd.display(),
-                    attempt,
-                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                    "zed-git-add: git add failed, retrying"
-                );
-            }
+            Ok(out) => tracing::warn!(cwd = %cwd.display(), attempt,
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(), "zed-git-add: git add failed, retrying"),
             Err(e) => {
-                tracing::warn!(cwd = %cwd.display(), attempt, error = %e, "zed-git-add: git add could not be spawned, retrying");
+                tracing::warn!(cwd = %cwd.display(), attempt, error = %e, "zed-git-add: git add could not be spawned, retrying")
             }
         }
         if attempt < STAGING_ATTEMPTS {

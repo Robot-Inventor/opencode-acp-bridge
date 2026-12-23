@@ -1,30 +1,24 @@
 mod acp;
 mod http;
 mod stdio;
-
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
-
+use self::http::HttpRelay;
+use self::stdio::McpChild;
+use crate::opencode::api::AUTH_USER;
 use agent_client_protocol::Error as AcpError;
 use agent_client_protocol::v1::schema as acp_schema;
 use base64::Engine as _;
 use futures_util::future::BoxFuture;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-use crate::opencode::api::AUTH_USER;
-
-use self::http::HttpRelay;
-use self::stdio::McpChild;
-
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
 /// How long the pump keeps reopening a socket opencode dropped, so tools
 /// survive a server restart or location reload inside one window. Every
 /// attempt spends one unit of the budget, so a server that refuses
@@ -32,14 +26,11 @@ pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// failure; a successful reconnection restores the budget.
 const RECONNECT_ATTEMPTS: u32 = 10;
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
-
 /// How long a reopened socket must stay up before it restores the reconnect
 /// budget, so an endpoint that accepts and immediately closes cannot respawn
 /// forever.
 const HEALTHY_SOCKET: Duration = Duration::from_secs(10);
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct StdioServer {
     pub name: String,
@@ -47,27 +38,23 @@ pub struct StdioServer {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
 }
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpServer {
     pub name: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
 }
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct AcpServer {
     pub name: String,
     pub server_id: String,
 }
-
 #[derive(Clone, PartialEq, Eq)]
 pub enum ClientServer {
     Stdio(StdioServer),
     Http(HttpServer),
     Acp(AcpServer),
 }
-
 impl ClientServer {
     pub fn name(&self) -> &str {
         match self {
@@ -77,22 +64,19 @@ impl ClientServer {
         }
     }
 }
-
 pub trait McpMessageSender: Send + Sync {
     fn send(
         &self,
         request: acp_schema::MessageMcpRequest,
     ) -> BoxFuture<'static, Result<acp_schema::MessageMcpResponse, AcpError>>;
-
     fn knows_session(&self, session: &str) -> bool;
 }
-
 /// opencode accepts `^[a-zA-Z0-9_-]+$` as a client MCP server name.
 pub fn sanitized_server_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
                 c
             } else {
                 '-'
@@ -105,7 +89,6 @@ pub fn sanitized_server_name(raw: &str) -> String {
         cleaned
     }
 }
-
 #[derive(Clone)]
 struct Target {
     name: String,
@@ -113,7 +96,6 @@ struct Target {
     base_url: String,
     password: String,
 }
-
 #[derive(Default)]
 pub(super) struct NotificationRoutes {
     routes: StdMutex<
@@ -123,7 +105,6 @@ pub(super) struct NotificationRoutes {
         >,
     >,
 }
-
 impl NotificationRoutes {
     pub(super) fn register(
         &self,
@@ -139,14 +120,12 @@ impl NotificationRoutes {
                 sender.clone(),
             );
     }
-
     pub(super) fn unregister(&self, server_id: &str, request_id: &str) {
         self.routes
             .lock()
             .expect("notification routes lock")
             .remove(&(server_id.to_owned(), request_id.to_owned()));
     }
-
     fn deliver(&self, notification: &acp_schema::MessageMcpNotification) {
         let key = (
             notification.server_id.0.to_string(),
@@ -163,7 +142,6 @@ impl NotificationRoutes {
         }
     }
 }
-
 #[derive(Clone)]
 pub(super) struct AcpTransport {
     pub(super) sender: Arc<dyn McpMessageSender>,
@@ -171,20 +149,17 @@ pub(super) struct AcpTransport {
     pub(super) notifications:
         tokio::sync::mpsc::UnboundedSender<acp_schema::MessageMcpNotification>,
 }
-
 #[derive(Default)]
 pub struct ClientMcpRegistry {
     attached: Mutex<HashMap<(String, String), Attached>>,
     routes: Arc<NotificationRoutes>,
 }
-
 struct Attached {
     server: ClientServer,
     target: Target,
     sender: Arc<dyn McpMessageSender>,
     task: JoinHandle<()>,
 }
-
 impl ClientMcpRegistry {
     pub async fn sync(
         &self,
@@ -201,7 +176,6 @@ impl ClientMcpRegistry {
         self.sync_with_senders(directory, servers, base_url, password)
             .await;
     }
-
     pub async fn sync_with_senders(
         &self,
         directory: &str,
@@ -211,7 +185,7 @@ impl ClientMcpRegistry {
     ) {
         let mut attached = self.attached.lock().await;
         let declared: HashSet<&str> = servers.iter().map(|(server, _)| server.name()).collect();
-        let stale: Vec<(String, String)> = attached
+        let stale: Vec<_> = attached
             .keys()
             .filter(|key| key.0 == directory && !declared.contains(key.1.as_str()))
             .cloned()
@@ -257,21 +231,18 @@ impl ClientMcpRegistry {
                         },
                     );
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        server = %server.name(),
-                        %directory,
-                        %error,
-                        "client MCP server attach failed; its tools stay unavailable"
-                    );
-                }
+                Err(error) => tracing::warn!(
+                    server = %server.name(),
+                    %directory,
+                    %error,
+                    "client MCP server attach failed; its tools stay unavailable"
+                ),
             }
         }
     }
-
     pub async fn detach_directory(&self, directory: &str) {
         let mut attached = self.attached.lock().await;
-        let keys: Vec<(String, String)> = attached
+        let keys: Vec<_> = attached
             .keys()
             .filter(|key| key.0 == directory)
             .cloned()
@@ -283,7 +254,6 @@ impl ClientMcpRegistry {
         )
         .await;
     }
-
     async fn detach_entries(
         &self,
         attached: &mut HashMap<(String, String), Attached>,
@@ -297,11 +267,9 @@ impl ClientMcpRegistry {
             }
         }
     }
-
     pub fn notify(&self, notification: acp_schema::MessageMcpNotification) {
         self.routes.deliver(&notification);
     }
-
     /// Aborts a pump and waits for it to drop its socket and child. This orders
     /// the local teardown before the replacement connects, but the server sees
     /// the old socket's close asynchronously (abort sends no Close handshake),
@@ -311,15 +279,14 @@ impl ClientMcpRegistry {
         entry.task.abort();
         let _ = entry.task.await;
     }
-
     async fn spawn_pump(
         &self,
         target: &Target,
         server: &ClientServer,
         sender: Arc<dyn McpMessageSender>,
     ) -> anyhow::Result<JoinHandle<()>> {
-        ws_endpoint(&target.base_url, &target.name, &target.directory)?;
-        let socket = match connect_socket(target).await {
+        let url = ws_endpoint(&target.base_url, &target.name, &target.directory)?;
+        let socket = match connect_socket_url(&url, &target.password).await {
             Ok(socket) => Some(socket),
             Err(error) => {
                 tracing::warn!(
@@ -365,15 +332,17 @@ impl ClientMcpRegistry {
         })
     }
 }
-
 async fn connect_socket(target: &Target) -> anyhow::Result<Socket> {
     let url = ws_endpoint(&target.base_url, &target.name, &target.directory)?;
+    connect_socket_url(&url, &target.password).await
+}
+async fn connect_socket_url(url: &reqwest::Url, password: &str) -> anyhow::Result<Socket> {
     let mut request = url
         .as_str()
         .into_client_request()
         .map_err(|error| anyhow::anyhow!("invalid client MCP request for {url}: {error}"))?;
-    let credentials = base64::engine::general_purpose::STANDARD
-        .encode(format!("{AUTH_USER}:{}", target.password));
+    let credentials =
+        base64::engine::general_purpose::STANDARD.encode(format!("{AUTH_USER}:{password}"));
     let authorization = HeaderValue::from_str(&format!("Basic {credentials}"))
         .expect("Basic credentials are always a valid header value");
     request.headers_mut().insert("Authorization", authorization);
@@ -385,7 +354,6 @@ async fn connect_socket(target: &Target) -> anyhow::Result<Socket> {
         .map(|(socket, _response)| socket)
         .map_err(|error| anyhow::anyhow!("client MCP websocket to {url}: {error}"))
 }
-
 fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(base_url).map_err(|error| anyhow::anyhow!("{error}"))?;
     match url.scheme() {
@@ -394,9 +362,7 @@ fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<re
                 .map_err(|()| anyhow::anyhow!("could not rewrite {url} to ws"))?;
         }
         "https" => {
-            anyhow::bail!(
-                "https opencode servers are not supported for client MCP (no TLS client)"
-            );
+            anyhow::bail!("https opencode servers are not supported for client MCP (no TLS client)")
         }
         scheme => anyhow::bail!("unsupported opencode URL scheme `{scheme}`"),
     }
@@ -407,9 +373,7 @@ fn ws_endpoint(base_url: &str, name: &str, directory: &str) -> anyhow::Result<re
         .append_pair("location[directory]", directory);
     Ok(url)
 }
-
 struct ReconnectBudget(u32);
-
 impl ReconnectBudget {
     async fn next(&mut self, target: &Target, initial: &mut Option<Socket>) -> Option<Socket> {
         if let Some(socket) = initial.take() {
@@ -434,14 +398,12 @@ impl ReconnectBudget {
         );
         None
     }
-
     fn reset_if_healthy(&mut self, opened: tokio::time::Instant) {
         if opened.elapsed() >= HEALTHY_SOCKET {
             self.0 = RECONNECT_ATTEMPTS;
         }
     }
 }
-
 async fn pump_stdio(
     target: Target,
     server: StdioServer,
@@ -475,7 +437,6 @@ async fn pump_stdio(
         }
     }
 }
-
 async fn pump_http(target: Target, server: HttpServer, mut socket: Option<Socket>) {
     let mut budget = ReconnectBudget(RECONNECT_ATTEMPTS);
     loop {
@@ -483,12 +444,15 @@ async fn pump_http(target: Target, server: HttpServer, mut socket: Option<Socket
             break;
         };
         let opened = tokio::time::Instant::now();
-        let relay = Arc::new(HttpRelay::new(&server));
-        http::relay(&target.name, relay, &mut current).await;
+        http::relay(
+            &target.name,
+            Arc::new(HttpRelay::new(&server)),
+            &mut current,
+        )
+        .await;
         budget.reset_if_healthy(opened);
     }
 }
-
 async fn pump_acp(
     target: Target,
     server: AcpServer,
@@ -511,28 +475,19 @@ async fn pump_acp(
         budget.reset_if_healthy(opened);
     }
 }
-
-pub(crate) enum PipeEnd {
+pub(super) enum PipeEnd {
     Child,
     Socket,
 }
-
 type Exchange =
     Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<String>, serde_json::Value>> + Send + Sync>;
-
 type SocketFrame = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
-
-async fn handle_socket_frame<S>(
-    name: &str,
-    frame: SocketFrame,
-    sink: &mut S,
-) -> Option<PipeEnd>
+async fn handle_socket_frame<S>(name: &str, frame: SocketFrame, sink: &mut S) -> Option<PipeEnd>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-
     match frame {
         Some(Ok(Message::Ping(payload))) => sink
             .send(Message::Pong(payload))
@@ -556,7 +511,6 @@ where
         None => Some(PipeEnd::Socket),
     }
 }
-
 async fn relay_socket(
     name: &str,
     request_label: &'static str,
@@ -567,51 +521,38 @@ async fn relay_socket(
     >,
 ) -> PipeEnd {
     use futures_util::{SinkExt, StreamExt};
-
     let (mut sink, mut stream) = socket.split();
     let (outbound, mut replies) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut in_flight = tokio::task::JoinSet::new();
     let end = loop {
         tokio::select! {
-            frame = stream.next() => {
-                match frame {
-                    Some(Ok(Message::Text(text))) => {
-                        let exchange = Arc::clone(&exchange);
-                        let outbound = outbound.clone();
-                        let name = name.to_owned();
-                        in_flight.spawn(async move {
-                            let id = serde_json::from_str::<serde_json::Value>(text.as_str())
-                                .ok()
-                                .and_then(|value| value.get("id").cloned());
-                            match exchange(text.to_string()).await {
-                                Ok(messages) => {
-                                    for message in messages {
-                                        if outbound.send(message).is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(server = %name, %error, "{request_label}");
-                                    if let Some(id) = id {
-                                        let failure = serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "error": error,
-                                        });
-                                        let _ = outbound.send(failure.to_string());
+            frame = stream.next() => match frame {
+                Some(Ok(Message::Text(text))) => {
+                    let (exchange, outbound, name) = (Arc::clone(&exchange), outbound.clone(), name.to_owned());
+                    in_flight.spawn(async move {
+                        let id = serde_json::from_str::<serde_json::Value>(text.as_str()).ok().and_then(|v| v.get("id").cloned());
+                        match exchange(text.to_string()).await {
+                            Ok(messages) => {
+                                for message in messages {
+                                    if outbound.send(message).is_err() {
+                                        return;
                                     }
                                 }
                             }
-                        });
-                    }
-                    frame => {
-                        if let Some(end) = handle_socket_frame(name, frame, &mut sink).await {
-                            break end;
+                            Err(error) => {
+                                tracing::warn!(server = %name, %error, "{request_label}");
+                                if let Some(id) = id {
+                                    let failure = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": error});
+                                    let _ = outbound.send(failure.to_string());
+                                }
+                            }
                         }
-                    }
+                    });
                 }
-            }
+                frame => if let Some(end) = handle_socket_frame(name, frame, &mut sink).await {
+                    break end;
+                },
+            },
             Some(reply) = replies.recv() => {
                 if sink.send(Message::text(reply)).await.is_err() {
                     break PipeEnd::Socket;
@@ -623,13 +564,11 @@ async fn relay_socket(
                     None => std::future::pending().await,
                 }
             } => {
-                let mut message = serde_json::Map::new();
-                message.insert("jsonrpc".to_owned(), serde_json::Value::String("2.0".to_owned()));
-                message.insert("method".to_owned(), serde_json::Value::String(notification.method));
+                let mut message = serde_json::json!({"jsonrpc": "2.0", "method": notification.method});
                 if let Some(params) = notification.params {
-                    message.insert("params".to_owned(), serde_json::Value::Object(params));
+                    message["params"] = serde_json::Value::Object(params);
                 }
-                if sink.send(Message::text(serde_json::Value::Object(message).to_string())).await.is_err() {
+                if sink.send(Message::text(message.to_string())).await.is_err() {
                     break PipeEnd::Socket;
                 }
             }
@@ -639,7 +578,6 @@ async fn relay_socket(
     in_flight.abort_all();
     end
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

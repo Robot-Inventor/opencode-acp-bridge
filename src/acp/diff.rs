@@ -114,8 +114,7 @@ fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<Diff> {
         )
     };
 
-    let is_separator =
-        |line: &str| line.starts_with("Index: ") || line.starts_with("diff --git ");
+    let is_separator = |line: &str| line.starts_with("Index: ") || line.starts_with("diff --git ");
     let Some(start) = lines.iter().position(|line| is_separator(line)) else {
         let path = fallback_path.or_else(|| derive_path_from_headers(&lines));
         return parse(path, &lines).into_iter().collect();

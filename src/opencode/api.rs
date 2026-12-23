@@ -11,12 +11,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 use thiserror::Error;
-
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 pub(crate) const AUTH_USER: &str = "opencode";
-
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("invalid base URL `{given}`: {detail}")]
@@ -54,7 +51,6 @@ pub enum ApiError {
         source: serde_json::Error,
     },
 }
-
 impl ApiError {
     pub fn http_status(&self) -> Option<u16> {
         match self {
@@ -62,22 +58,18 @@ impl ApiError {
             _ => None,
         }
     }
-
     pub fn is_connect_transport(&self) -> bool {
         matches!(self, Self::Transport { source, .. } if source.is_connect())
     }
 }
-
 pub fn http_status(error: &anyhow::Error) -> Option<u16> {
     error
         .downcast_ref::<ApiError>()
         .and_then(ApiError::http_status)
 }
-
 fn truncate_body(s: String) -> String {
     s.chars().take(500).collect()
 }
-
 pub(crate) async fn send_request(
     request: RequestBuilder,
     method: &str,
@@ -88,39 +80,38 @@ pub(crate) async fn send_request(
         path: path.to_string(),
         source,
     })?;
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = truncate_body(resp.text().await.unwrap_or_default());
-        return Err(ApiError::Http {
-            status,
-            method: method.to_string(),
-            path: path.to_string(),
-            body,
-        });
+    if resp.status().is_success() {
+        return Ok(resp);
     }
-    Ok(resp)
+    let status = resp.status().as_u16();
+    let body = truncate_body(resp.text().await.unwrap_or_default());
+    Err(ApiError::Http {
+        status,
+        method: method.to_string(),
+        path: path.to_string(),
+        body,
+    })
 }
-
 fn value_ident<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("?")
 }
-
 fn decode_records(values: Vec<Value>) -> Vec<MessageRecord> {
-    let mut records = Vec::with_capacity(values.len());
-    for value in values {
-        match MessageRecord::deserialize(&value) {
-            Ok(record) => records.push(record),
-            Err(e) => tracing::warn!(
-                record = %value_ident(&value, "id"),
-                kind = %value_ident(&value, "type"),
-                error = %e,
-                "malformed persisted message record — skipping it (the rest of the session still loads)"
-            ),
-        }
-    }
-    records
+    values
+        .into_iter()
+        .filter_map(|value| match MessageRecord::deserialize(&value) {
+            Ok(record) => Some(record),
+            Err(e) => {
+                tracing::warn!(
+                    record = %value_ident(&value, "id"),
+                    kind = %value_ident(&value, "type"),
+                    error = %e,
+                    "malformed persisted message record — skipping it (the rest of the session still loads)"
+                );
+                None
+            }
+        })
+        .collect()
 }
-
 #[derive(Debug, Clone)]
 pub struct OpencodeClient {
     http: Client,
@@ -128,7 +119,6 @@ pub struct OpencodeClient {
     api_base: String,
     password: String,
 }
-
 impl OpencodeClient {
     pub fn new(base_url: impl Into<String>, password: impl Into<String>) -> Result<Self, ApiError> {
         let base = base_url.into();
@@ -136,36 +126,30 @@ impl OpencodeClient {
             given: base.clone(),
             detail: e.to_string(),
         })?;
-        let api_base = format!("{}/api", base.trim_end_matches('/'));
         Ok(Self {
             http: Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest ClientBuilder::build only fails on malformed TLS config"),
+            api_base: format!("{}/api", base.trim_end_matches('/')),
             base_url: base,
-            api_base,
             password: password.into(),
         })
     }
-
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
-
     pub fn password(&self) -> &str {
         &self.password
     }
-
     fn endpoint_url(&self, path: &str) -> Url {
         Url::parse(&format!("{}{}", self.api_base, path))
             .expect("api_base is a valid URL root; literal path appends stay valid")
     }
-
     fn session_root_url(&self, session_id: &str) -> Url {
         self.endpoint_url(&format!("/session/{}", encode_segment(session_id)))
     }
-
     fn session_url(&self, session_id: &str, action: &str) -> Url {
         self.endpoint_url(&format!(
             "/session/{}/{}",
@@ -173,37 +157,32 @@ impl OpencodeClient {
             action
         ))
     }
-
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
         self.http
             .request(method, url)
             .basic_auth(AUTH_USER, Some(&self.password))
             .timeout(REQUEST_TIMEOUT)
     }
-
     pub(crate) fn event_request(&self) -> RequestBuilder {
         self.http
             .request(Method::GET, self.endpoint_url("/event"))
             .basic_auth(AUTH_USER, Some(&self.password))
     }
-
     async fn execute(
         &self,
         method: Method,
         url: Url,
         body: Option<String>,
     ) -> Result<Response, ApiError> {
-        let method_name = method.to_string();
         let path = url.path().to_string();
-        let mut rb = self.request(method, url);
+        let mut rb = self.request(method.clone(), url);
         if let Some(json) = body {
             rb = rb
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                 .body(json);
         }
-        send_request(rb, &method_name, &path).await
+        send_request(rb, method.as_ref(), &path).await
     }
-
     async fn send_json<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -212,18 +191,18 @@ impl OpencodeClient {
     ) -> Result<T, ApiError> {
         let resp = self.execute(method.clone(), url, body).await?;
         let path = resp.url().path().to_string();
+        let method = method.to_string();
         let bytes = resp.bytes().await.map_err(|source| ApiError::Transport {
-            method: method.to_string(),
+            method: method.clone(),
             path: path.clone(),
             source,
         })?;
         serde_json::from_slice(&bytes).map_err(|source| ApiError::Decode {
-            method: method.to_string(),
+            method,
             path,
             source,
         })
     }
-
     async fn send_data<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -234,14 +213,12 @@ impl OpencodeClient {
             .await
             .map(|envelope| envelope.data)
     }
-
     fn directory_url(&self, path: &str, directory: &str) -> Url {
         let mut url = self.endpoint_url(path);
         url.query_pairs_mut()
             .append_pair("location[directory]", directory);
         url
     }
-
     async fn directory_catalog<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -250,17 +227,14 @@ impl OpencodeClient {
         self.send_data(Method::GET, self.directory_url(path, directory), None)
             .await
     }
-
     async fn send_unit(
         &self,
         method: Method,
         url: Url,
         body: Option<String>,
     ) -> Result<(), ApiError> {
-        self.execute(method, url, body).await?;
-        Ok(())
+        self.execute(method, url, body).await.map(|_| ())
     }
-
     async fn send_json_unit(
         &self,
         method: Method,
@@ -270,7 +244,6 @@ impl OpencodeClient {
         let body = self.encode(&method, &url, value)?;
         self.send_unit(method, url, Some(body)).await
     }
-
     async fn post_data<T: DeserializeOwned>(
         &self,
         url: Url,
@@ -279,7 +252,6 @@ impl OpencodeClient {
         let body = self.encode(&Method::POST, &url, value)?;
         self.send_data(Method::POST, url, Some(body)).await
     }
-
     fn encode<T: Serialize + ?Sized>(
         &self,
         method: &Method,
@@ -292,15 +264,12 @@ impl OpencodeClient {
             source,
         })
     }
-
     pub async fn create_session(
         &self,
         req: &SessionCreateRequest,
     ) -> Result<SessionInfo, ApiError> {
-        let url = self.endpoint_url("/session");
-        self.post_data(url, req).await
+        self.post_data(self.endpoint_url("/session"), req).await
     }
-
     pub async fn list_sessions(
         &self,
         directory: Option<&str>,
@@ -318,23 +287,17 @@ impl OpencodeClient {
         }
         self.send_json(Method::GET, url, None).await
     }
-
     pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, ApiError> {
         self.send_data(Method::GET, self.session_root_url(session_id), None)
             .await
     }
-
     pub async fn list_children(&self, parent_id: &str) -> Result<Vec<SessionInfo>, ApiError> {
         let mut base = self.endpoint_url("/session");
         base.query_pairs_mut().append_pair("parentID", parent_id);
-
-        let mut children = Vec::new();
-        let mut seen = HashSet::new();
-        let mut url = base.clone();
+        let (mut children, mut seen, mut url) = (Vec::new(), HashSet::new(), base.clone());
         loop {
             let page: Envelope<Vec<SessionInfo>> = self.send_json(Method::GET, url, None).await?;
             children.extend(page.data);
-
             let Some(next) = page.cursor.and_then(|cursor| cursor.next) else {
                 return Ok(children);
             };
@@ -345,39 +308,34 @@ impl OpencodeClient {
             }
         }
     }
-
     fn pending_jobs_url(&self, session_id: &str) -> Url {
         let mut url = self.endpoint_url("/experimental/job");
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("sessionID", session_id);
-            q.append_pair("descendants", "true");
-            q.append_pair("status", "running");
-        }
+        url.query_pairs_mut()
+            .append_pair("sessionID", session_id)
+            .append_pair("descendants", "true")
+            .append_pair("status", "running");
         url
     }
-
     pub async fn pending_jobs(&self, session_id: &str) -> Result<Vec<JobInfo>, ApiError> {
         self.send_data(Method::GET, self.pending_jobs_url(session_id), None)
             .await
     }
-
     pub async fn active_sessions(&self) -> Result<HashSet<String>, ApiError> {
-        let url = self.endpoint_url("/session/active");
-        self.send_data::<serde_json::Map<String, Value>>(Method::GET, url, None)
-            .await
-            .map(|sessions| sessions.into_iter().map(|(id, _)| id).collect())
+        self.send_data::<serde_json::Map<String, Value>>(
+            Method::GET,
+            self.endpoint_url("/session/active"),
+            None,
+        )
+        .await
+        .map(|sessions| sessions.into_iter().map(|(id, _)| id).collect())
     }
-
     pub async fn session_inbox(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.session_url(session_id, "inbox");
-        self.send_data(Method::GET, url, None).await
+        self.send_data(Method::GET, self.session_url(session_id, "inbox"), None)
+            .await
     }
-
     fn cancel_inbox_url(&self, session_id: &str, inbox_id: &str) -> Url {
         self.session_url(session_id, &format!("inbox/{}", encode_segment(inbox_id)))
     }
-
     pub async fn cancel_inbox(&self, session_id: &str, inbox_id: &str) -> Result<(), ApiError> {
         self.send_unit(
             Method::DELETE,
@@ -386,7 +344,6 @@ impl OpencodeClient {
         )
         .await
     }
-
     pub async fn cancel_job(&self, job_id: &str) -> Result<(), ApiError> {
         let url = self.endpoint_url(&format!(
             "/experimental/job/{}/cancel",
@@ -394,27 +351,21 @@ impl OpencodeClient {
         ));
         self.send_unit(Method::POST, url, None).await
     }
-
     pub async fn patch_session(
         &self,
         session_id: &str,
         title: Option<&str>,
     ) -> Result<(), ApiError> {
-        self.send_json_unit(
-            Method::PATCH,
-            self.session_root_url(session_id),
-            &SessionPatchRequest {
-                title: title.map(str::to_string),
-            },
-        )
-        .await
+        let req = SessionPatchRequest {
+            title: title.map(str::to_string),
+        };
+        self.send_json_unit(Method::PATCH, self.session_root_url(session_id), &req)
+            .await
     }
-
     pub async fn delete_session(&self, session_id: &str) -> Result<(), ApiError> {
         self.send_unit(Method::DELETE, self.session_root_url(session_id), None)
             .await
     }
-
     pub async fn put_instruction_entry(
         &self,
         session_id: &str,
@@ -429,27 +380,26 @@ impl OpencodeClient {
         self.send_json_unit(Method::PUT, url, &serde_json::json!({ "value": value }))
             .await
     }
-
     pub async fn prompt(
         &self,
         session_id: &str,
         req: &PromptRequest,
     ) -> Result<InboxUserMessage, ApiError> {
-        let url = self.session_url(session_id, "prompt");
-        self.post_data(url, req).await
-    }
-
-    pub async fn command(&self, session_id: &str, req: &CommandRequest) -> Result<(), ApiError> {
-        let url = self.session_url(session_id, "command");
-        self.send_json_unit(Method::POST, url, req).await
-    }
-
-    pub async fn compact(&self, session_id: &str) -> Result<InboxUserMessage, ApiError> {
-        let url = self.session_url(session_id, "compact");
-        self.send_data(Method::POST, url, Some("{}".to_string()))
+        self.post_data(self.session_url(session_id, "prompt"), req)
             .await
     }
-
+    pub async fn command(&self, session_id: &str, req: &CommandRequest) -> Result<(), ApiError> {
+        self.send_json_unit(Method::POST, self.session_url(session_id, "command"), req)
+            .await
+    }
+    pub async fn compact(&self, session_id: &str) -> Result<InboxUserMessage, ApiError> {
+        self.send_data(
+            Method::POST,
+            self.session_url(session_id, "compact"),
+            Some("{}".to_string()),
+        )
+        .await
+    }
     pub async fn shell_output(
         &self,
         shell_id: &str,
@@ -470,61 +420,51 @@ impl OpencodeClient {
         }
         self.send_data(Method::GET, url, None).await
     }
-
     pub async fn interrupt(&self, session_id: &str) -> Result<(), ApiError> {
-        self.send_json::<Value>(
+        self.send_unit(
             Method::POST,
             self.session_url(session_id, "interrupt"),
             None,
         )
         .await
-        .map(|_| ())
     }
-
     pub async fn fork(
         &self,
         session_id: &str,
         before: Option<&str>,
     ) -> Result<SessionInfo, ApiError> {
-        let url = self.session_url(session_id, "fork");
-        self.post_data(
-            url,
-            &ForkRequest {
-                before: before.map(str::to_string),
-            },
-        )
-        .await
+        let req = ForkRequest {
+            before: before.map(str::to_string),
+        };
+        self.post_data(self.session_url(session_id, "fork"), &req)
+            .await
     }
-
     pub async fn revert_stage(
         &self,
         session_id: &str,
         message_id: &str,
     ) -> Result<crate::dto::SessionRevert, ApiError> {
-        let url = self.session_url(session_id, "revert/stage");
-        self.post_data(
-            url,
-            &serde_json::json!({ "messageID": message_id, "files": false }),
+        let req = serde_json::json!({ "messageID": message_id, "files": false });
+        self.post_data(self.session_url(session_id, "revert/stage"), &req)
+            .await
+    }
+    pub async fn revert_commit(&self, session_id: &str) -> Result<(), ApiError> {
+        self.send_unit(
+            Method::POST,
+            self.session_url(session_id, "revert/commit"),
+            None,
         )
         .await
     }
-
-    pub async fn revert_commit(&self, session_id: &str) -> Result<(), ApiError> {
-        let url = self.session_url(session_id, "revert/commit");
-        self.send_unit(Method::POST, url, None).await
-    }
-
     pub async fn revert_clear(&self, session_id: &str) -> Result<(), ApiError> {
-        let url = self.session_url(session_id, "revert");
-        self.send_unit(Method::DELETE, url, None).await
-    }
-
-    pub async fn set_model(&self, session_id: &str, model: &ModelRef) -> Result<(), ApiError> {
-        let url = self.session_url(session_id, "model");
-        self.send_json_unit(Method::POST, url, &serde_json::json!({ "model": model }))
+        self.send_unit(Method::DELETE, self.session_url(session_id, "revert"), None)
             .await
     }
-
+    pub async fn set_model(&self, session_id: &str, model: &ModelRef) -> Result<(), ApiError> {
+        let req = serde_json::json!({ "model": model });
+        self.send_json_unit(Method::POST, self.session_url(session_id, "model"), &req)
+            .await
+    }
     pub async fn messages(
         &self,
         session_id: &str,
@@ -539,14 +479,12 @@ impl OpencodeClient {
             cursor: envelope.cursor,
         })
     }
-
     pub(crate) async fn all_messages(
         &self,
         session_id: &str,
     ) -> anyhow::Result<Vec<MessageRecord>> {
         self.collect_messages(session_id, None).await
     }
-
     pub async fn cursor_messages(
         &self,
         session_id: &str,
@@ -554,15 +492,12 @@ impl OpencodeClient {
     ) -> anyhow::Result<Vec<MessageRecord>> {
         self.collect_messages(session_id, Some(full_history)).await
     }
-
     async fn collect_messages(
         &self,
         session_id: &str,
         cursor_history: Option<bool>,
     ) -> anyhow::Result<Vec<MessageRecord>> {
-        let mut records = Vec::new();
-        let mut cursor = None;
-        let mut seen = HashSet::new();
+        let (mut records, mut cursor, mut seen) = (Vec::new(), None, HashSet::new());
         loop {
             let page = self.message_page(session_id, cursor.as_deref()).await?;
             match cursor_history {
@@ -583,7 +518,6 @@ impl OpencodeClient {
             cursor = Some(next);
         }
     }
-
     pub(super) async fn message_page(
         &self,
         session_id: &str,
@@ -595,7 +529,6 @@ impl OpencodeClient {
         }
         self.send_json(Method::GET, url, None).await
     }
-
     pub async fn view_terminal(&self, session_id: &str, message_id: &str) -> Result<(), ApiError> {
         let session = self.get_session(session_id).await?;
         let Some(idle) = session
@@ -606,7 +539,6 @@ impl OpencodeClient {
         else {
             return Ok(());
         };
-
         let mut url = self.session_url(session_id, "message");
         url.query_pairs_mut()
             .extend_pairs([("type", "idle"), ("limit", "1"), ("order", "desc")]);
@@ -620,7 +552,6 @@ impl OpencodeClient {
         }) {
             return Ok(());
         }
-
         let body = serde_json::json!({ "idle": idle }).to_string();
         self.send_unit(
             Method::POST,
@@ -629,38 +560,34 @@ impl OpencodeClient {
         )
         .await
     }
-
     pub async fn list_permissions(&self, session_id: &str) -> Result<Vec<Value>, ApiError> {
-        let url = self.session_url(session_id, "permission");
-        self.send_data(Method::GET, url, None).await
+        self.send_data(
+            Method::GET,
+            self.session_url(session_id, "permission"),
+            None,
+        )
+        .await
     }
-
     pub async fn permission_reply(
         &self,
         session_id: &str,
         request_id: &str,
         req: &PermissionReplyRequest,
     ) -> Result<(), ApiError> {
-        let url = self.session_url(
-            session_id,
-            &format!("permission/{}/reply", encode_segment(request_id)),
-        );
-        self.send_json_unit(Method::POST, url, req).await
+        let action = format!("permission/{}/reply", encode_segment(request_id));
+        self.send_json_unit(Method::POST, self.session_url(session_id, &action), req)
+            .await
     }
-
     pub async fn form_reply(
         &self,
         session_id: &str,
         form_id: &str,
         req: &FormReplyRequest,
     ) -> Result<(), ApiError> {
-        let url = self.session_url(
-            session_id,
-            &format!("form/{}/reply", encode_segment(form_id)),
-        );
-        self.send_json_unit(Method::POST, url, req).await
+        let action = format!("form/{}/reply", encode_segment(form_id));
+        self.send_json_unit(Method::POST, self.session_url(session_id, &action), req)
+            .await
     }
-
     pub async fn form_cancel(
         &self,
         session_id: &str,
@@ -673,11 +600,9 @@ impl OpencodeClient {
         }
         self.send_unit(Method::DELETE, url, None).await
     }
-
     pub async fn agents(&self, directory: &str) -> Result<Vec<AgentInfo>, ApiError> {
         self.directory_catalog("/agent", directory).await
     }
-
     pub async fn resolve_location(&self, directory: &str) -> Result<(), ApiError> {
         self.send_unit(
             Method::GET,
@@ -686,50 +611,37 @@ impl OpencodeClient {
         )
         .await
     }
-
     pub async fn set_session_agent(&self, session_id: &str, agent: &str) -> Result<(), ApiError> {
-        let url = self.session_url(session_id, "agent");
-        self.send_json_unit(
-            Method::POST,
-            url,
-            &SessionAgentRequest {
-                agent: agent.to_string(),
-            },
-        )
-        .await
+        let req = SessionAgentRequest {
+            agent: agent.to_string(),
+        };
+        self.send_json_unit(Method::POST, self.session_url(session_id, "agent"), &req)
+            .await
     }
-
     pub async fn commands(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         self.directory_catalog("/command", directory).await
     }
-
     pub async fn skills(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         self.directory_catalog("/skill", directory).await
     }
-
     pub async fn models(&self, directory: &str) -> Result<Vec<ModelInfo>, ApiError> {
         self.directory_catalog("/model", directory).await
     }
-
     pub async fn default_model(&self, directory: &str) -> Result<Option<ModelInfo>, ApiError> {
         self.directory_catalog("/model/default", directory).await
     }
-
     pub async fn info(&self) -> Result<(), ApiError> {
-        let url = self.endpoint_url("/info");
-        self.send_unit(Method::GET, url, None).await
+        self.send_unit(Method::GET, self.endpoint_url("/info"), None)
+            .await
     }
-
     pub async fn config_in(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
         self.send_json(Method::GET, self.directory_url("/config", directory), None)
             .await
     }
 }
-
 fn cursor_token(cursor: Option<&Cursor>) -> Option<String> {
     cursor.and_then(|c| c.next.clone().or_else(|| c.previous.clone()))
 }
-
 fn encode_segment(s: &str) -> String {
     use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
     const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -739,8 +651,7 @@ fn encode_segment(s: &str) -> String {
         .remove(b'~');
     utf8_percent_encode(s, SEGMENT).to_string()
 }
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CommandRequest {
     pub name: String,
     pub text: String,
@@ -753,19 +664,16 @@ pub struct CommandRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
 }
-
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SessionPatchRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
-
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ForkRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
 }
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShellOutput {
     pub output: String,
@@ -773,12 +681,10 @@ pub struct ShellOutput {
     pub size: u64,
     pub truncated: bool,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionAgentRequest {
     pub agent: String,
 }
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

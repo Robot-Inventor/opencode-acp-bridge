@@ -7,11 +7,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
     Agent, Client, ConnectTo, Error as AcpError, on_receive_notification, on_receive_request,
+    schema::ProtocolVersion,
+    v1::{ConnectionTo, Responder, schema as acp},
 };
 use futures_util::StreamExt;
 
@@ -147,26 +146,26 @@ impl PromptResponder {
     }
 
     fn finish(self, result: serde_json::Value) -> Result<(), AcpError> {
-        if let Self::Steering {
+        let Self::Steering {
             started,
             session_id,
             cx,
             ..
         } = self
-        {
-            if let Some((responder, _serial)) = started {
-                responder.respond(serde_json::json!({"outcome": "failed"}))?;
-            } else {
-                notify(
-                    &cx,
-                    &session_id,
-                    acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().meta(
-                        serde_json::Map::from_iter([("opencode/steering".into(), result)]),
-                    )),
-                )?;
-            }
+        else {
+            return Ok(());
+        };
+        if let Some((responder, _serial)) = started {
+            responder.respond(serde_json::json!({"outcome": "failed"}))
+        } else {
+            notify(
+                &cx,
+                &session_id,
+                acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().meta(
+                    serde_json::Map::from_iter([("opencode/steering".into(), result)]),
+                )),
+            )
         }
-        Ok(())
     }
 }
 
@@ -174,7 +173,6 @@ pub type SessionList = (Vec<dto::SessionInfo>, Option<String>);
 
 pub trait OpenCodeBackend: Send + Sync + 'static {
     fn create_session(&self, cwd: &str) -> BackendFuture<'_, String>;
-
     fn prompt(
         &self,
         session_id: &str,
@@ -183,9 +181,7 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         skills: &[String],
         resume: Option<bool>,
     ) -> BackendFuture<'_, Option<String>>;
-
     fn interrupt(&self, session_id: &str) -> BackendFuture<'_, ()>;
-
     fn command(
         &self,
         session_id: &str,
@@ -193,46 +189,35 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         text: &str,
         files: &[dto::PromptFile],
     ) -> BackendFuture<'_, Option<String>>;
-
     fn compact(&self, session_id: &str) -> BackendFuture<'_, Option<String>>;
-
     fn messages(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::MessageRecord>>;
-
     fn event_stream(&self, session_id: &str) -> BackendFuture<'_, EventStream>;
-
     fn event_stream_global(&self, _attached: AttachedSessions) -> BackendFuture<'_, EventStream>;
-
     fn ensure_ready(&self) -> BackendFuture<'_, ()>;
-
     fn recover_turn(&self, _error: &anyhow::Error) -> BackendFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
-
     fn turn_backend(&self) -> Option<Arc<dyn OpenCodeBackend>> {
         None
     }
-
     fn permission_reply(
         &self,
         session_id: &str,
         request_id: &str,
         decision: dto::PermissionReply,
     ) -> BackendFuture<'_, ()>;
-
     fn form_reply(
         &self,
         session_id: &str,
         form_id: &str,
         req: &dto::FormReplyRequest,
     ) -> BackendFuture<'_, ()>;
-
     fn form_cancel(
         &self,
         session_id: &str,
         form_id: &str,
         message: Option<&str>,
     ) -> BackendFuture<'_, ()>;
-
     fn shell_output(
         &self,
         shell_id: &str,
@@ -240,51 +225,35 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         cursor: Option<u64>,
         limit: Option<u64>,
     ) -> BackendFuture<'_, crate::opencode::api::ShellOutput>;
-
     fn pending_jobs(&self, session_id: &str) -> BackendFuture<'_, Vec<dto::JobInfo>>;
-
     fn active_sessions(&self) -> BackendFuture<'_, HashSet<String>>;
-
     fn has_pending_permissions(&self, _session_id: &str) -> BackendFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
-
     fn inbox_empty(&self, session_id: &str) -> BackendFuture<'_, bool>;
-
     fn cancel_session_inbox(
         &self,
         session_id: &str,
         local_inbox_id: Option<&str>,
     ) -> BackendFuture<'_, ()>;
-
     fn cancel_inbox_item(&self, session_id: &str, inbox_id: &str) -> BackendFuture<'_, ()>;
-
     fn cancel_job(&self, job_id: &str) -> BackendFuture<'_, ()>;
-
     fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>>;
-
     fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>>;
-
     fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
-
     fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>>;
-
     fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
-
     fn list_sessions(
         &self,
         _directory: Option<&str>,
         _cursor: Option<&str>,
     ) -> BackendFuture<'_, SessionList>;
-
     fn delete_session(&self, _session_id: &str) -> BackendFuture<'_, ()>;
-
     fn fork_session(
         &self,
         _session_id: &str,
         _boundary: Option<dto::ForkBoundary>,
     ) -> BackendFuture<'_, dto::SessionInfo>;
-
     fn cursor_messages(
         &self,
         session_id: &str,
@@ -292,7 +261,6 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     ) -> BackendFuture<'_, Vec<dto::MessageRecord>> {
         self.messages(session_id)
     }
-
     fn rewind_session(&self, _session_id: &str, _message_id: &str) -> BackendFuture<'_, ()> {
         Box::pin(async {
             Err(anyhow::anyhow!(
@@ -300,22 +268,16 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
             ))
         })
     }
-
     fn agents(&self, _directory: &str) -> BackendFuture<'_, Vec<dto::AgentInfo>>;
-
     fn set_agent(&self, _session_id: &str, _agent: &str) -> BackendFuture<'_, ()>;
-
     fn put_instruction_entry(
         &self,
         _session_id: &str,
         _key: &str,
         _value: &str,
     ) -> BackendFuture<'_, ()>;
-
     fn view_terminal(&self, _session_id: &str, _message_id: &str) -> BackendFuture<'_, ()>;
-
     fn get_session(&self, _session_id: &str) -> BackendFuture<'_, dto::SessionInfo>;
-
     fn set_session_title(&self, _session_id: &str, _title: &str) -> BackendFuture<'_, ()> {
         Box::pin(async {
             Err(anyhow::anyhow!(
@@ -323,11 +285,8 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
             ))
         })
     }
-
     fn list_children(&self, _parent_id: &str) -> BackendFuture<'_, Vec<dto::SessionInfo>>;
-
     fn set_model(&self, _session_id: &str, _model: &dto::ModelRef) -> BackendFuture<'_, ()>;
-
     fn connection_info(&self) -> Option<(String, String)> {
         None
     }
@@ -376,11 +335,13 @@ enum SessionKind {
 
 impl SessionKind {
     fn from_info(info: Option<&dto::SessionInfo>) -> Self {
-        match info {
-            None => Self::Unknown,
-            Some(info) if info.parentID.is_some() => Self::Child,
-            Some(_) => Self::Root,
-        }
+        info.map_or(Self::Unknown, |info| {
+            if info.parentID.is_some() {
+                Self::Child
+            } else {
+                Self::Root
+            }
+        })
     }
 }
 
@@ -500,12 +461,11 @@ impl SessionEntry {
         update: acp::SessionUpdate,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
-        let mut timeline = self
-            .cursors
-            .as_ref()
-            .map(|timeline| timeline.lock().expect("cursor timeline lock"));
-        if let Some(timeline) = timeline.as_mut() {
-            timeline.observe(&update);
+        if let Some(timeline) = &self.cursors {
+            timeline
+                .lock()
+                .expect("cursor timeline lock")
+                .observe(&update);
         }
         notify(cx, session, update)
     }
@@ -516,29 +476,31 @@ impl SessionEntry {
         cx: &ConnectionTo<Client>,
         cursor: impl FnOnce(&mut cursors::Timeline) -> Option<acp::SessionUpdate>,
     ) -> Result<(), AcpError> {
-        if let Some(timeline) = &self.cursors
-            && let Some(update) = cursor(&mut timeline.lock().expect("cursor timeline lock"))
-        {
+        let update = self
+            .cursors
+            .as_ref()
+            .and_then(|timeline| cursor(&mut timeline.lock().expect("cursor timeline lock")));
+        if let Some(update) = update {
             notify(cx, session, update)?;
         }
         Ok(())
     }
-}
 
-fn observed_jobs(active_jobs: &Mutex<HashSet<String>>) -> Vec<String> {
-    active_jobs
-        .lock()
-        .expect("jobs lock")
-        .iter()
-        .cloned()
-        .collect()
-}
+    fn observed_jobs(&self) -> Vec<String> {
+        self.active_jobs
+            .lock()
+            .expect("jobs lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
 
-fn retain_uncancelled(active_jobs: &Mutex<HashSet<String>>, cancelled: &HashSet<String>) {
-    active_jobs
-        .lock()
-        .expect("jobs lock")
-        .retain(|id| !cancelled.contains(id));
+    fn retain_uncancelled(&self, cancelled: &HashSet<String>) {
+        self.active_jobs
+            .lock()
+            .expect("jobs lock")
+            .retain(|id| !cancelled.contains(id));
+    }
 }
 
 struct CompletionProbe {
@@ -549,11 +511,8 @@ struct CompletionProbe {
 
 impl CompletionProbe {
     fn is_quiet(&self, relevant_sessions: &HashSet<String>) -> bool {
-        matches!(
-            (&self.active, &self.jobs, &self.inbox_empty),
-            (Ok(active), Ok(jobs), Ok(true))
-                if jobs.is_empty() && active.is_disjoint(relevant_sessions)
-        )
+        matches!((&self.active, &self.jobs, &self.inbox_empty), (Ok(active), Ok(jobs), Ok(true))
+            if jobs.is_empty() && active.is_disjoint(relevant_sessions))
     }
 }
 
@@ -639,21 +598,20 @@ impl RemoteInbox {
         match event {
             dto::SessionEvent::ExecutionStarted(_) => {
                 self.background_execution_has_delivery = Some(false);
+                false
             }
             dto::SessionEvent::ExecutionSucceeded(_)
             | dto::SessionEvent::ExecutionFailed(_)
             | dto::SessionEvent::ExecutionInterrupted(_) => {
                 self.background_execution_has_delivery = None;
+                false
             }
-            dto::SessionEvent::InboxDelivered(_) => {
-                return match &mut self.background_execution_has_delivery {
-                    Some(has_delivery) => !std::mem::replace(has_delivery, true),
-                    None => false,
-                };
-            }
-            _ => {}
+            dto::SessionEvent::InboxDelivered(_) => self
+                .background_execution_has_delivery
+                .as_mut()
+                .is_some_and(|has| !std::mem::replace(has, true)),
+            _ => false,
         }
-        false
     }
 
     fn publish_ready(
@@ -729,13 +687,12 @@ impl<'a> InTurnGuard<'a> {
 
 impl Drop for InTurnGuard<'_> {
     fn drop(&mut self) {
-        {
-            let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
-            *self.entry.last_local_turn.lock().expect("local turn lock") =
-                Some(std::time::Instant::now());
-            self.entry.in_turn.store(false, Ordering::Release);
-            let _ = inbox.publish_ready(&self.entry, self.session_id, self.cx);
-        }
+        let mut inbox = self.entry.remote_inbox.lock().expect("remote inbox lock");
+        *self.entry.last_local_turn.lock().expect("local turn lock") =
+            Some(std::time::Instant::now());
+        self.entry.in_turn.store(false, Ordering::Release);
+        let _ = inbox.publish_ready(&self.entry, self.session_id, self.cx);
+        drop(inbox);
         self.entry.settle_deferred_rewind_reset();
     }
 }
@@ -824,11 +781,10 @@ impl AgentService {
         message: &str,
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
-        let can_start = entry
+        if entry
             .cursors
             .as_ref()
-            .is_some_and(|timeline| timeline.lock().expect("cursor timeline lock").can_start());
-        if can_start
+            .is_some_and(|t| t.lock().expect("cursor timeline lock").can_start())
             && let Ok(Ok(records)) = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
                 self.backend.cursor_messages(&session.0, false),
@@ -875,22 +831,18 @@ impl AgentService {
         self.zed_git_add = zed_git_add;
         self
     }
-
     pub fn with_show_synthetic(mut self, show_synthetic: bool) -> Self {
         self.show_synthetic = show_synthetic;
         self
     }
-
     pub fn with_shell_terminal(mut self, shell_terminal: bool) -> Self {
         self.shell_terminal = shell_terminal;
         self
     }
-
     pub fn with_toks(mut self, toks: bool) -> Self {
         self.toks = toks;
         self
     }
-
     pub fn with_cache_rate(mut self, cache_rate: bool) -> Self {
         self.cache_rate = cache_rate;
         self
@@ -943,32 +895,25 @@ impl AgentService {
             pending.take()
         };
         let cwd = std::path::PathBuf::from(&entry.cwd);
-        match crate::git_add::stage_paths(&cwd, &paths).await {
-            crate::git_add::StagingOutcome::Staged => {
-                tracing::info!(
-                    session = %root_sid,
-                    count = paths.len(),
-                    first = %paths.iter().next().expect("non-empty staging set"),
-                    "zed-git-add: staged"
-                );
-            }
-            crate::git_add::StagingOutcome::PrecheckFailed => {
-                entry.git_add.lock().expect("git_add lock").restore(&paths);
-                tracing::warn!(
-                    session = %root_sid,
-                    count = paths.len(),
-                    "zed-git-add: pre-check failed — retaining for the next prompt"
-                );
-            }
-            crate::git_add::StagingOutcome::Failed => {
-                entry.git_add.lock().expect("git_add lock").restore(&paths);
-                tracing::warn!(
-                    session = %root_sid,
-                    count = paths.len(),
-                    "zed-git-add: git add failed after retries — retaining for the next prompt"
-                );
-            }
+        let outcome = crate::git_add::stage_paths(&cwd, &paths).await;
+        if outcome == crate::git_add::StagingOutcome::Staged {
+            tracing::info!(
+                session = %root_sid, count = paths.len(), first = %paths.iter().next().expect("non-empty staging set"),
+                "zed-git-add: staged"
+            );
+            return;
         }
+        entry.git_add.lock().expect("git_add lock").restore(&paths);
+        let reason = if outcome == crate::git_add::StagingOutcome::PrecheckFailed {
+            "pre-check failed"
+        } else {
+            "git add failed after retries"
+        };
+        tracing::warn!(
+            session = %root_sid,
+            count = paths.len(),
+            "zed-git-add: {reason} — retaining for the next prompt"
+        );
     }
 
     pub fn with_no_aft(mut self, no_aft: bool) -> Self {
@@ -981,13 +926,11 @@ impl AgentService {
         self.drain_window = drain_window;
         self
     }
-
     #[cfg(test)]
     pub fn with_job_poll_interval(mut self, interval: std::time::Duration) -> Self {
         self.job_poll_interval = interval;
         self
     }
-
     #[cfg(test)]
     pub fn with_shell_poll_interval(mut self, interval: std::time::Duration) -> Self {
         self.shell_poll_interval = interval;
@@ -1000,49 +943,28 @@ impl AgentService {
     ) -> Result<(), AcpError> {
         macro_rules! register_requests {
             ($($request:ty => |$cx:ident| $method:ident($($context:ident)?)),+ $(,)?) => {
-                Agent.v1().name("opencode")
-                    $(.on_receive_request(
-                        {
-                            let svc = Arc::clone(&self);
-                            async move |req: $request, responder, $cx| {
-                                svc.$method(req, responder $(, $context)?).await
-                            }
-                        },
-                        on_receive_request!(),
-                    ))+
+                Agent.v1().name("opencode") $(.on_receive_request({
+                    let svc = Arc::clone(&self);
+                    async move |req: $request, responder, $cx| svc.$method(req, responder $(, $context)?).await
+                }, on_receive_request!()))+
             };
         }
 
         register_requests!(
-            acp::InitializeRequest => |_cx| initialize(),
-            acp::NewSessionRequest => |cx| new_session(cx),
-            acp::ListSessionsRequest => |_cx| list_sessions(),
-            acp::SetSessionTitleRequest => |_cx| set_session_title(),
-            acp::ResumeSessionRequest => |cx| resume_session(cx),
-            acp::DeleteSessionRequest => |_cx| delete_session(),
-            acp::CloseSessionRequest => |_cx| close_session(),
-            acp::ForkSessionRequest => |cx| fork_session(cx),
-            acp::SetSessionModeRequest => |cx| set_mode(cx),
-            acp::SetSessionConfigOptionRequest => |cx| set_config_option(cx),
-            acp::LoadSessionRequest => |cx| load_session(cx),
-            SessionReadRequest => |cx| session_read(cx),
+            acp::InitializeRequest => |_cx| initialize(), acp::NewSessionRequest => |cx| new_session(cx),
+            acp::ListSessionsRequest => |_cx| list_sessions(), acp::SetSessionTitleRequest => |_cx| set_session_title(),
+            acp::ResumeSessionRequest => |cx| resume_session(cx), acp::DeleteSessionRequest => |_cx| delete_session(),
+            acp::CloseSessionRequest => |_cx| close_session(), acp::ForkSessionRequest => |cx| fork_session(cx),
+            acp::SetSessionModeRequest => |cx| set_mode(cx), acp::SetSessionConfigOptionRequest => |cx| set_config_option(cx),
+            acp::LoadSessionRequest => |cx| load_session(cx), SessionReadRequest => |cx| session_read(cx),
             RewindRequest => |_cx| rewind_session(),
         )
         .on_receive_request(
             {
                 let svc = Arc::clone(&self);
                 async move |req: acp::PromptRequest, responder, cx| {
-                    let cancel_epoch = svc
-                        .session_entry(&req.session_id)
-                        .map_or(0, |entry| entry.cancel_epoch.load(Ordering::Acquire));
-                    svc.spawn_turn(
-                        req,
-                        PromptResponder::Client {
-                            responder,
-                            cancel_epoch,
-                        },
-                        cx,
-                    )
+                    let cancel_epoch = svc.session_entry(&req.session_id).map_or(0, |entry| entry.cancel_epoch.load(Ordering::Acquire));
+                    svc.spawn_turn(req, PromptResponder::Client { responder, cancel_epoch }, cx)
                 }
             },
             on_receive_request!(),
@@ -1050,9 +972,7 @@ impl AgentService {
         .on_receive_request(
             {
                 let svc = Arc::clone(&self);
-                async move |req: SteeringRequest,
-                            responder: Responder<serde_json::Value>,
-                            cx: ConnectionTo<Client>| {
+                async move |req: SteeringRequest, responder: Responder<serde_json::Value>, cx: ConnectionTo<Client>| {
                     let svc = Arc::clone(&svc);
                     let task_cx = cx.clone();
                     cx.spawn(async move {
@@ -1072,9 +992,7 @@ impl AgentService {
         .on_receive_notification(
             {
                 let svc = Arc::clone(&self);
-                async move |notif: acp::CancelNotification, cx| {
-                    svc.cancel(notif.session_id, cx).await
-                }
+                async move |notif: acp::CancelNotification, cx| svc.cancel(notif.session_id, cx).await
             },
             on_receive_notification!(),
         )
@@ -1289,23 +1207,20 @@ impl AgentService {
                 updates::subagent_idle(&settle.child_id, settle.end),
             )?;
         }
-        let meta = {
-            let tracker = entry.subagents.lock().expect("subagents lock");
-            let track = tracker
-                .child(&settle.child_id)
-                .expect("a settle only originates from a tracked child");
-            track.meta_closed()
-        };
+        let meta = entry
+            .subagents
+            .lock()
+            .expect("subagents lock")
+            .child(&settle.child_id)
+            .expect("a settle only originates from a tracked child")
+            .meta_closed();
         notify(
             cx,
             parent_sid,
             updates::subagent_card_settle(&settle.call_id, &meta, settle.end),
         )?;
         tracing::info!(
-            session = %parent_sid,
-            child = %settle.child_id,
-            call = %settle.call_id,
-            end = ?settle.end,
+            session = %parent_sid, child = %settle.child_id, call = %settle.call_id, end = ?settle.end,
             "subagent card settled from the child's own end"
         );
         Ok(())
@@ -1357,7 +1272,7 @@ impl AgentService {
         cx: &ConnectionTo<Client>,
     ) -> Result<(), AcpError> {
         let id = &delivery.inboxID;
-        if let Ok(result) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
             loop {
                 let changed = entry.inbox_changed.notified();
                 {
@@ -1373,9 +1288,8 @@ impl AgentService {
             }
         })
         .await
-        {
-            result?;
-        }
+        .ok()
+        .transpose()?;
         Ok(())
     }
 
@@ -1420,10 +1334,10 @@ impl AgentService {
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(|| asked.id.clone());
-        let title = match asked.resources.first() {
-            Some(resource) => format!("{}: {}", asked.action, resource),
-            None => asked.action.clone(),
-        };
+        let title = asked.resources.first().map_or_else(
+            || asked.action.clone(),
+            |resource| format!("{}: {}", asked.action, resource),
+        );
         let mut input = asked.metadata.clone().unwrap_or_default();
         if let Some(serde_json::Value::Object(cached_obj)) = state.tool_input(&tool_call_id) {
             input.extend(cached_obj.clone());
@@ -1439,7 +1353,7 @@ impl AgentService {
             .unwrap_or_default();
         let tool_name = state.tool_name(&tool_call_id);
         let name = tool_name.unwrap_or(&asked.action);
-        let input_value = serde_json::Value::Object(input.clone());
+        let input_value = serde_json::Value::Object(input);
         let mut seen = HashSet::new();
         let mut locations: Vec<acp::ToolCallLocation> = previews
             .iter()
@@ -1474,12 +1388,11 @@ impl AgentService {
         if !previews.is_empty() {
             fields = fields.content(Some(previews));
         }
-        let update = acp::ToolCallUpdate::new(tool_call_id, fields);
         let request = acp::RequestPermissionRequest::new(
             child
                 .map(|c| acp::SessionId::from(c.to_string()))
                 .unwrap_or_else(|| parent_session_id.clone()),
-            update,
+            acp::ToolCallUpdate::new(tool_call_id, fields),
             [
                 ("once", "Allow once", acp::PermissionOptionKind::AllowOnce),
                 (
@@ -1489,8 +1402,8 @@ impl AgentService {
                 ),
                 ("reject", "Reject", acp::PermissionOptionKind::RejectOnce),
             ]
-            .iter()
-            .map(|(id, name, kind)| acp::PermissionOption::new(*id, *name, *kind))
+            .into_iter()
+            .map(|(id, name, kind)| acp::PermissionOption::new(id, name, kind))
             .collect(),
         );
 
@@ -1508,7 +1421,6 @@ impl AgentService {
                         dto::PermissionReply::Reject
                     }
                 },
-                acp::RequestPermissionOutcome::Cancelled => dto::PermissionReply::Reject,
                 _ => dto::PermissionReply::Reject,
             },
             Err(e) => {
@@ -1567,42 +1479,37 @@ impl AgentService {
             },
             Err(e) => {
                 tracing::warn!(
-                    error = %e,
-                    session = %session_id,
-                    form = %created.form.id,
+                    error = %e, session = %session_id, form = %created.form.id,
                     "elicitation request to ACP client failed — cancelling form"
                 );
                 None
             }
         };
-        match answer {
-            Some(answer) => {
-                let req = dto::FormReplyRequest { answer };
-                tracing::info!(
-                    session = %created.form.sessionID,
-                    form = %created.form.id,
-                    "form answered via ACP elicitation"
-                );
-                if let Err(e) = self
-                    .backend
-                    .form_reply(&created.form.sessionID, &created.form.id, &req)
-                    .await
-                    && !form_already_settled_or_gone(&e)
-                {
-                    tracing::warn!(
-                        error = %e,
-                        session = %created.form.sessionID,
-                        form = %created.form.id,
-                        "form reply failed — cancelling"
-                    );
-                    self.cancel_form(&created.form.sessionID, &created.form.id)
-                        .await;
-                }
-            }
-            None => {
-                self.cancel_form(&created.form.sessionID, &created.form.id)
-                    .await
-            }
+        let Some(answer) = answer else {
+            self.cancel_form(&created.form.sessionID, &created.form.id)
+                .await;
+            return;
+        };
+        let req = dto::FormReplyRequest { answer };
+        tracing::info!(
+            session = %created.form.sessionID,
+            form = %created.form.id,
+            "form answered via ACP elicitation"
+        );
+        if let Err(e) = self
+            .backend
+            .form_reply(&created.form.sessionID, &created.form.id, &req)
+            .await
+            && !form_already_settled_or_gone(&e)
+        {
+            tracing::warn!(
+                error = %e,
+                session = %created.form.sessionID,
+                form = %created.form.id,
+                "form reply failed — cancelling"
+            );
+            self.cancel_form(&created.form.sessionID, &created.form.id)
+                .await;
         }
     }
 
@@ -1649,7 +1556,6 @@ impl AgentService {
         let task_cx = cx.clone();
         if let Err(e) = cx.clone().spawn(async move {
             let mut cursor: Option<u64> = None;
-            let mut api_failed = false;
             let send = |data: String| {
                 stream.streamed.store(true, Ordering::SeqCst);
                 let update = updates::terminal_output_update(&call_id, &terminal_id, data);
@@ -1661,29 +1567,22 @@ impl AgentService {
                 }
                 match backend.shell_output(&shell_id, &cwd, cursor, None).await {
                     Ok(page) => {
-                        if !page.output.is_empty() {
-                            let stopped = send(page.output);
-                            if stopped {
-                                break;
-                            }
+                        if !page.output.is_empty() && send(page.output) {
+                            break;
                         }
                         cursor = Some(page.cursor);
                     }
                     Err(e) => {
                         tracing::warn!(
-                            error = %e,
-                            session = %session_id,
-                            shell = %shell_id,
-                            "shell output poll failed — stopping"
+                            error = %e, session = %session_id, shell = %shell_id, "shell output poll failed — stopping"
                         );
-                        api_failed = true;
-                        break;
+                        let _ = drained_tx.send(());
+                        return Ok(());
                     }
                 }
                 tokio::time::sleep(poll_interval).await;
             }
-            if !api_failed
-                && let Ok(page) = backend.shell_output(&shell_id, &cwd, cursor, None).await
+            if let Ok(page) = backend.shell_output(&shell_id, &cwd, cursor, None).await
                 && !page.output.is_empty()
             {
                 let _ = send(page.output);
@@ -1694,8 +1593,9 @@ impl AgentService {
             tracing::warn!(error = %e, "shell poller spawn failed");
         }
     }
+
     fn abandon_open_tools(
-        self: &Arc<Self>,
+        &self,
         req: &acp::PromptRequest,
         state: &mut updates::MappingState,
         cx: &ConnectionTo<Client>,
@@ -1804,22 +1704,22 @@ impl AgentService {
             return;
         }
         let mut pushed = entry.pushed_commands.lock().expect("pushed lock");
-        if available.is_empty() && pushed.is_none() {
+        if pushed.as_ref() == Some(&available) || (available.is_empty() && pushed.is_none()) {
             return;
         }
-        if pushed.as_ref() == Some(&available) {
-            return;
-        }
-        let update = acp::SessionUpdate::AvailableCommandsUpdate(
-            acp::AvailableCommandsUpdate::new(available.clone()),
-        );
         tracing::info!(
             session = %session_id,
             commands = commands.len(),
             skills = skills.len(),
             "available_commands_update push"
         );
-        let _ = notify(cx, session_id, update);
+        let _ = notify(
+            cx,
+            session_id,
+            acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
+                available.clone(),
+            )),
+        );
         *pushed = Some(available);
     }
 
@@ -1860,19 +1760,10 @@ impl AgentService {
                     cancelled.insert(job_id);
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(
-                        error = %e,
-                        session = %session_id,
-                        job = %job_id,
-                        "background job cancel failed"
-                    );
+                    tracing::warn!(error = %e, session = %session_id, job = %job_id, "background job cancel failed")
                 }
                 Err(_) => {
-                    tracing::warn!(
-                        session = %session_id,
-                        job = %job_id,
-                        "background job cancel timed out"
-                    );
+                    tracing::warn!(session = %session_id, job = %job_id, "background job cancel timed out");
                     return true;
                 }
             }
@@ -1880,7 +1771,7 @@ impl AgentService {
         false
     }
 
-    async fn cancel_descendant_jobs(&self, session_id: &str, active_jobs: &Mutex<HashSet<String>>) {
+    async fn cancel_descendant_jobs(&self, session_id: &str, entry: &SessionEntry) {
         let deadline = std::time::Instant::now() + self.drain_window;
         let empty_grace_deadline = std::time::Instant::now()
             + self
@@ -1893,27 +1784,33 @@ impl AgentService {
             if remaining.is_zero() {
                 break;
             }
-            let result =
-                tokio::time::timeout(remaining, self.backend.pending_jobs(session_id)).await;
-            let timed_out = result.is_err();
-            let ids = match result {
+            let (timed_out, ids) = match tokio::time::timeout(
+                remaining,
+                self.backend.pending_jobs(session_id),
+            )
+            .await
+            {
                 Ok(Ok(jobs)) => {
                     if jobs.is_empty()
                         && (saw_job || std::time::Instant::now() >= empty_grace_deadline)
                     {
-                        retain_uncancelled(active_jobs, &cancelled);
+                        entry.retain_uncancelled(&cancelled);
                         break;
                     }
                     saw_job |= !jobs.is_empty();
-                    jobs.into_iter().map(|job| job.id).collect()
+                    (false, jobs.into_iter().map(|job| job.id).collect())
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(error = %e, session = %session_id, "background job lookup during cancel failed");
-                    observed_jobs(active_jobs)
+                    tracing::warn!(
+                        error = %e,
+                        session = %session_id,
+                        "background job lookup during cancel failed"
+                    );
+                    (false, entry.observed_jobs())
                 }
                 Err(_) => {
                     tracing::warn!(session = %session_id, "background job lookup timed out during cancel");
-                    observed_jobs(active_jobs)
+                    (true, entry.observed_jobs())
                 }
             };
             if self
@@ -1923,7 +1820,7 @@ impl AgentService {
             {
                 break;
             }
-            retain_uncancelled(active_jobs, &cancelled);
+            entry.retain_uncancelled(&cancelled);
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -1946,40 +1843,30 @@ impl AgentService {
     ) {
         match tokio::time::timeout(std::time::Duration::from_millis(500), call).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, session = %session_id, "{failed}");
-            }
-            Err(_) => {
-                tracing::warn!(session = %session_id, "{timed_out}");
-            }
+            Ok(Err(e)) => tracing::warn!(error = %e, session = %session_id, "{failed}"),
+            Err(_) => tracing::warn!(session = %session_id, "{timed_out}"),
         }
-    }
-
-    async fn cancel_session_work(&self, session_id: &str, entry: &SessionEntry) {
-        let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
-        let inbox = self.cancel_step(
-            session_id,
-            "inbox cancel failed",
-            "inbox cancel timed out",
-            self.backend
-                .cancel_session_inbox(session_id, inbox_id.as_deref()),
-        );
-        let interrupt = self.cancel_step(
-            session_id,
-            "interrupt call failed",
-            "interrupt timed out",
-            self.backend.interrupt(session_id),
-        );
-        tokio::join!(
-            inbox,
-            interrupt,
-            self.cancel_descendant_jobs(session_id, &entry.active_jobs)
-        );
     }
 
     async fn cancel_session(&self, session_id: &acp::SessionId, entry: &SessionEntry) {
         entry.begin_cancel();
-        self.cancel_session_work(&session_id.0, entry).await;
+        let sid: &str = &session_id.0;
+        let inbox_id = entry.local_inbox_id.lock().expect("inbox lock").clone();
+        tokio::join!(
+            self.cancel_step(
+                sid,
+                "inbox cancel failed",
+                "inbox cancel timed out",
+                self.backend.cancel_session_inbox(sid, inbox_id.as_deref())
+            ),
+            self.cancel_step(
+                sid,
+                "interrupt call failed",
+                "interrupt timed out",
+                self.backend.interrupt(sid)
+            ),
+            self.cancel_descendant_jobs(sid, entry),
+        );
         entry.end_cancel();
     }
 
@@ -2001,11 +1888,12 @@ struct TerminalStopGuard(Arc<std::sync::Mutex<Vec<Arc<updates::TerminalStream>>>
 
 impl Drop for TerminalStopGuard {
     fn drop(&mut self) {
-        let streams = self
+        for stream in self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for stream in streams.iter() {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
             stream.stop.store(true, Ordering::SeqCst);
         }
     }
@@ -2112,13 +2000,13 @@ fn to_acp_session_info(session: &dto::SessionInfo, fallback_cwd: Option<&str>) -
                 .or_else(|| u.as_u64().map(|v| v as i64))
                 .or_else(|| u.as_f64().map(|v| v as i64))
         })
-        .and_then(epoch_ms_to_iso);
+        .map(epoch_ms_to_iso);
     acp::SessionInfo::new(session.id.clone(), cwd)
         .title(session.title.clone())
         .updated_at(updated_at)
 }
 
-pub fn epoch_ms_to_iso(epoch_ms: i64) -> Option<String> {
+pub fn epoch_ms_to_iso(epoch_ms: i64) -> String {
     let secs = epoch_ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
     let secs_of_day = secs.rem_euclid(86_400);
@@ -2138,15 +2026,14 @@ pub fn epoch_ms_to_iso(epoch_ms: i64) -> Option<String> {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z"))
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
 }
 
 fn uri_path(uri: &str) -> &str {
     uri.split(['#', '?']).next().unwrap_or(uri)
 }
 
-pub(crate) fn basename_of(uri: Option<&str>) -> Option<String> {
-    let uri = uri?;
+pub(crate) fn basename_of(uri: &str) -> Option<String> {
     if uri.starts_with("data:") {
         return None;
     }
@@ -2161,23 +2048,19 @@ fn path_and_line(uri: &str) -> (Option<String>, Option<String>) {
     let Some(uri) = uri.strip_prefix("file://") else {
         return (None, None);
     };
-    let fragment = uri.split_once('#').map(|(_, f)| f);
-    let line = fragment.and_then(|f| {
+    let line = uri.split_once('#').map(|(_, f)| f).and_then(|f| {
         let digits = f.strip_prefix('L').unwrap_or(f);
         let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
         (!digits.is_empty()).then_some(digits)
     });
-
     let mut path = percent_encoding::percent_decode_str(uri_path(uri))
         .decode_utf8_lossy()
         .into_owned();
     if matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
         path.remove(0);
     }
-
     (Some(path), line)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8461,24 +8344,15 @@ mod tests {
 
     #[test]
     fn epoch_ms_to_iso_formats_utc_timestamp() {
-        assert_eq!(epoch_ms_to_iso(0), Some("1970-01-01T00:00:00Z".into()));
-        assert_eq!(
-            epoch_ms_to_iso(86_400_000),
-            Some("1970-01-02T00:00:00Z".into())
-        );
-        assert_eq!(
-            epoch_ms_to_iso(1_791_023_018_226),
-            Some("2026-10-03T10:23:38Z".into())
-        );
+        assert_eq!(epoch_ms_to_iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(epoch_ms_to_iso(86_400_000), "1970-01-02T00:00:00Z");
+        assert_eq!(epoch_ms_to_iso(1_791_023_018_226), "2026-10-03T10:23:38Z");
         assert_eq!(
             epoch_ms_to_iso(1_791_023_018_226 + 999),
-            Some("2026-10-03T10:23:39Z".into())
+            "2026-10-03T10:23:39Z"
         );
-        assert_eq!(
-            epoch_ms_to_iso(951_782_400_000),
-            Some("2000-02-29T00:00:00Z".into())
-        );
-        assert_eq!(epoch_ms_to_iso(-1), Some("1969-12-31T23:59:59Z".into()));
+        assert_eq!(epoch_ms_to_iso(951_782_400_000), "2000-02-29T00:00:00Z");
+        assert_eq!(epoch_ms_to_iso(-1), "1969-12-31T23:59:59Z");
     }
 
     fn wire_agent(id: &str, mode: &str, hidden: bool, description: Option<&str>) -> dto::AgentInfo {
