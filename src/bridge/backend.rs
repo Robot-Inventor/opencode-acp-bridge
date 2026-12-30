@@ -357,6 +357,21 @@ impl OpenCodeBackend for HttpBackend {
         Box::pin(self.best_effort(async move |c| c.models(&directory).await))
     }
 
+    fn prepare_model_catalog(
+        &self,
+        directory: &str,
+        expected: Option<&dto::ModelRef>,
+    ) -> BackendFuture<'_, ()> {
+        let directory = directory.to_string();
+        let expected = expected.cloned();
+        Box::pin(self.call(async move |client| {
+            client
+                .wait_for_model_catalog(&directory, expected.as_ref())
+                .await;
+            Ok(())
+        }))
+    }
+
     backend_methods! {
         call fn create_session(cwd: &str) -> String |client| {
             let req = SessionCreateRequest { location: Location { directory: cwd.clone() } };

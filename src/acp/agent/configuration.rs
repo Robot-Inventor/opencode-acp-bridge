@@ -56,121 +56,12 @@ impl AgentService {
         };
         let value = req.value.as_value_id().map(|v| v.0.as_ref()).unwrap_or("");
         let switched_mode = match req.config_id.0.as_ref() {
-            "model" if value == "__default__" => {
-                tracing::info!(session = %req.session_id, "set_config_option(model=__default__) no-op");
-                None
-            }
             "model" | "reasoning_effort" => {
-                let target = if req.config_id.0.as_ref() == "model" {
-                    let Some(ids) = value.split_once('/') else {
-                        return reject(
-                            responder,
-                            format!(
-                                "invalid model value {value:?}: expected \"<provider>/<model>\""
-                            ),
-                        )
-                        .await;
-                    };
-                    Some(ids)
-                } else {
-                    None
-                };
-
-                let mut models = self
-                    .backend
-                    .list_models(&entry.cwd)
+                if let Err(message) = self
+                    .apply_model_option(&req.session_id, &entry, req.config_id.0.as_ref(), value)
                     .await
-                    .unwrap_or_default();
-                let switch_guard = entry.switch_lock.lock().await;
-                let current = {
-                    let mode = entry.mode.lock().expect("mode lock");
-                    let model = entry.model.lock().expect("model lock").clone();
-                    entry
-                        .model_defaults
-                        .apply(&mut models, mode.as_deref(), model)
-                }
-                .0;
-                let model = if let Some((provider, id)) = target {
-                    let Some(model) = find_model(&models, provider, id) else {
-                        drop(switch_guard);
-                        return reject(
-                            responder,
-                            format!("unknown model {value:?}: not in the model catalog"),
-                        )
-                        .await;
-                    };
-                    let variant = current
-                        .as_ref()
-                        .and_then(dto::ModelRef::effort)
-                        .filter(|effort| model.variants.iter().any(|v| v.id == *effort))
-                        .map(str::to_owned);
-                    dto::ModelRef {
-                        id: model.id.clone(),
-                        providerID: model.providerID.clone(),
-                        variant,
-                    }
-                } else {
-                    let Some(mut model) = current else {
-                        return reject(
-                            responder,
-                            "cannot set reasoning effort before the session model is known".into(),
-                        )
-                        .await;
-                    };
-                    let variant =
-                        (value != "__default__" && value != dto::DEFAULT_VARIANT).then_some(value);
-                    if let Some(effort) = variant
-                        && model.effort() != variant
-                        && !find_model(&models, &model.providerID, &model.id)
-                            .is_some_and(|m| m.variants.iter().any(|v| v.id == effort))
-                    {
-                        return reject(
-                            responder,
-                            format!(
-                                "unknown reasoning effort {effort:?} for {}/{}",
-                                model.providerID, model.id
-                            ),
-                        )
-                        .await;
-                    }
-                    model.variant = variant.map(str::to_owned);
-                    model
-                };
-
-                if let Err(e) = self.backend.set_model(&req.session_id.0, &model).await {
-                    let message = if target.is_some() {
-                        tracing::error!(
-                            error = %e,
-                            session = %req.session_id,
-                            model = %value,
-                            "set_model failed"
-                        );
-                        format!("model switch failed: {e}")
-                    } else {
-                        tracing::error!(
-                            error = %e,
-                            session = %req.session_id,
-                            effort = value,
-                            "set_model(effort) failed"
-                        );
-                        format!("reasoning effort switch failed: {e}")
-                    };
+                {
                     return reject(responder, message).await;
-                }
-                *entry.model.lock().expect("model lock") = Some(model);
-                drop(switch_guard);
-                if target.is_some() {
-                    tracing::info!(
-                        session = %req.session_id,
-                        model = %value,
-                        "set_config_option(model) -> opencode"
-                    );
-                } else {
-                    tracing::info!(
-                        session = %req.session_id,
-                        effort = value,
-                        "set_config_option(reasoning_effort) -> opencode"
-                    );
                 }
                 None
             }
@@ -211,7 +102,166 @@ impl AgentService {
         Ok(())
     }
 
-    async fn current_config_options(
+    async fn apply_model_option(
+        &self,
+        session_id: &acp::SessionId,
+        entry: &SessionEntry,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        if config_id == "model" && value == "__default__" {
+            tracing::info!(session = %session_id, "set_config_option(model=__default__) no-op");
+            return Ok(());
+        }
+        let target = if config_id == "model" {
+            let Some(ids) = value.split_once('/') else {
+                return Err(format!(
+                    "invalid model value {value:?}: expected \"<provider>/<model>\""
+                ));
+            };
+            Some(ids)
+        } else {
+            None
+        };
+
+        let mut models = self
+            .backend
+            .list_models(&entry.cwd)
+            .await
+            .unwrap_or_default();
+        let switch_guard = entry.switch_lock.lock().await;
+        let current = {
+            let mode = entry.mode.lock().expect("mode lock");
+            let model = entry.model.lock().expect("model lock").clone();
+            entry
+                .model_defaults
+                .apply(&mut models, mode.as_deref(), model)
+        }
+        .0;
+        let model = if let Some((provider, id)) = target {
+            let Some(model) = find_model(&models, provider, id) else {
+                return Err(format!("unknown model {value:?}: not in the model catalog"));
+            };
+            let variant = current
+                .as_ref()
+                .and_then(dto::ModelRef::effort)
+                .filter(|effort| model.variants.iter().any(|v| v.id == *effort))
+                .map(str::to_owned);
+            dto::ModelRef {
+                id: model.id.clone(),
+                providerID: model.providerID.clone(),
+                variant,
+            }
+        } else {
+            let Some(mut model) = current else {
+                return Err("cannot set reasoning effort before the session model is known".into());
+            };
+            let variant =
+                (value != "__default__" && value != dto::DEFAULT_VARIANT).then_some(value);
+            if let Some(effort) = variant
+                && model.effort() != variant
+                && !find_model(&models, &model.providerID, &model.id)
+                    .is_some_and(|m| m.variants.iter().any(|v| v.id == effort))
+            {
+                return Err(format!(
+                    "unknown reasoning effort {effort:?} for {}/{}",
+                    model.providerID, model.id
+                ));
+            }
+            model.variant = variant.map(str::to_owned);
+            model
+        };
+
+        if let Err(e) = self.backend.set_model(&session_id.0, &model).await {
+            let message = if target.is_some() {
+                tracing::error!(
+                    error = %e,
+                    session = %session_id,
+                    model = %value,
+                    "set_model failed"
+                );
+                format!("model switch failed: {e}")
+            } else {
+                tracing::error!(
+                    error = %e,
+                    session = %session_id,
+                    effort = value,
+                    "set_model(effort) failed"
+                );
+                format!("reasoning effort switch failed: {e}")
+            };
+            return Err(message);
+        }
+        *entry.model.lock().expect("model lock") = Some(model);
+        drop(switch_guard);
+        if target.is_some() {
+            tracing::info!(
+                session = %session_id,
+                model = %value,
+                "set_config_option(model) -> opencode"
+            );
+        } else {
+            tracing::info!(
+                session = %session_id,
+                effort = value,
+                "set_config_option(reasoning_effort) -> opencode"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn apply_initial_config_options(
+        &self,
+        session_id: &acp::SessionId,
+        entry: &SessionEntry,
+        options: &[acp::InitialSessionConfigOption],
+    ) {
+        let value = |config_id: &str| {
+            options
+                .iter()
+                .find(|option| option.config_id.0.as_ref() == config_id)
+                .and_then(|option| option.value.as_value_id())
+                .map(|value| value.0.as_ref())
+        };
+        if let Some(agent) = value("agent") {
+            if agent.is_empty() {
+                tracing::warn!(session = %session_id, "ignoring empty initial config option(agent)");
+            } else {
+                match self.switch_agent_logged(entry, &session_id.0, agent).await {
+                    Ok(()) => tracing::info!(
+                        session = %session_id,
+                        mode = agent,
+                        "initial config option(agent) -> opencode agent"
+                    ),
+                    Err(error) => tracing::warn!(
+                        session = %session_id,
+                        mode = agent,
+                        %error,
+                        "ignoring initial config option"
+                    ),
+                }
+            }
+        }
+        for config_id in ["model", "reasoning_effort"] {
+            let Some(value) = value(config_id) else {
+                continue;
+            };
+            if let Err(error) = self
+                .apply_model_option(session_id, entry, config_id, value)
+                .await
+            {
+                tracing::warn!(
+                    session = %session_id,
+                    option = config_id,
+                    value,
+                    %error,
+                    "ignoring initial config option"
+                );
+            }
+        }
+    }
+
+    pub(super) async fn current_config_options(
         self: &Arc<Self>,
         entry: &SessionEntry,
     ) -> Vec<acp::SessionConfigOption> {
@@ -440,6 +490,21 @@ pub(super) fn default_mode_id(agents: &[dto::AgentInfo]) -> Option<String> {
         .find(|a| !a.hidden && a.mode.as_deref() == Some("primary"))
         .or_else(|| agents.iter().find(|a| visible_agent(a)))
         .map(|a| a.id.clone())
+}
+
+pub(super) fn initial_model_selection(
+    options: &[acp::InitialSessionConfigOption],
+) -> Option<dto::ModelRef> {
+    let option = options
+        .iter()
+        .find(|option| option.config_id.0.as_ref() == "model")?;
+    let value = option.value.as_value_id()?;
+    let (provider_id, id) = value.0.split_once('/')?;
+    Some(dto::ModelRef {
+        id: id.to_string(),
+        providerID: provider_id.to_string(),
+        variant: None,
+    })
 }
 
 pub(super) fn restored_selection(

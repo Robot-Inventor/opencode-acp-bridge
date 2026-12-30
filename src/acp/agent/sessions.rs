@@ -1,4 +1,4 @@
-use super::configuration::{restored_selection, to_session_modes};
+use super::configuration::{initial_model_selection, restored_selection, to_session_modes};
 use super::*;
 
 fn is_not_found(error: &anyhow::Error) -> bool {
@@ -260,6 +260,18 @@ impl AgentService {
             Ok(text) => text,
             Err(error) => return responder.respond_with_error(error),
         };
+        let config_options_supported = self.config_options_supported.load(Ordering::SeqCst);
+        let initial_model = config_options_supported
+            .then(|| initial_model_selection(&req.config_options))
+            .flatten();
+        if config_options_supported
+            && let Err(error) = self
+                .backend
+                .prepare_model_catalog(&cwd, initial_model.as_ref())
+                .await
+        {
+            tracing::warn!(%error, %cwd, "model catalog readiness wait failed");
+        }
         let session_id = match self.backend.create_session(&cwd).await {
             Ok(id) => id,
             Err(e) => {
@@ -278,7 +290,7 @@ impl AgentService {
         let agents = self.fetch_agents(&cwd).await;
         let modes = to_session_modes(&agents);
         let current = default_mode_id(&agents);
-        let (model_defaults, options) = self
+        let (model_defaults, _) = self
             .initial_config_options(&cwd, &agents, current.as_deref(), None)
             .await;
         let session_id = acp::SessionId::from(session_id);
@@ -296,18 +308,91 @@ impl AgentService {
             &cx,
         )
         .await;
+        let entry = self
+            .session_entry(&session_id)
+            .expect("new session is installed");
+        if config_options_supported && !req.config_options.is_empty() {
+            self.apply_initial_config_options(&session_id, &entry, &req.config_options)
+                .await;
+        }
+        let current_mode = entry.mode.lock().expect("mode lock").clone().or(current);
+        let options = if config_options_supported {
+            let options = self.current_config_options(&entry).await;
+            (!options.is_empty()).then_some(options)
+        } else {
+            None
+        };
         tracing::info!(
             %session_id,
             modes = %modes.len(),
-            current_mode = ?current,
+            current_mode = ?current_mode,
             "ACP newSession -> opencode session"
         );
         let response = acp::NewSessionResponse::new(session_id.clone())
-            .modes(current.map(|id| acp::SessionModeState::new(id, modes)))
+            .modes(restored_modes(current_mode.as_deref(), modes))
             .config_options(options);
         responder.respond(response)?;
         self.spawn_commands_push(&session_id, &cx, true);
         Ok(())
+    }
+
+    pub(super) async fn session_options(
+        self: &Arc<Self>,
+        req: acp::SessionOptionsRequest,
+        responder: Responder<acp::SessionOptionsResponse>,
+    ) -> Result<(), AcpError> {
+        if !req.cwd.is_absolute() {
+            return responder
+                .respond_with_error(invalid("session/options.cwd must be an absolute path"));
+        }
+        if !self.config_options_supported.load(Ordering::SeqCst) {
+            return responder.respond(acp::SessionOptionsResponse::new());
+        }
+        let cwd = req.cwd.to_string_lossy().to_string();
+        let agents = self.fetch_agents(&cwd).await;
+        let (modes, options) = if let Some(session_id) = &req.session_id {
+            let records = match self.backend.messages(&session_id.0).await {
+                Ok(records) => records,
+                Err(error) if is_not_found(&error) => {
+                    return responder.respond_with_error(session_not_found(session_id));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %session_id, "session/options: messages fetch failed");
+                    Vec::new()
+                }
+            };
+            let info = match self.backend.get_session(&session_id.0).await {
+                Ok(info) => Some(info),
+                Err(error) if is_not_found(&error) => {
+                    return responder.respond_with_error(session_not_found(session_id));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %session_id, "session/options: get_session failed");
+                    None
+                }
+            };
+            let (_, modes, options) = self
+                .restored_session(cwd, &agents, info.as_ref(), &records)
+                .await;
+            (modes, options)
+        } else {
+            let current = default_mode_id(&agents);
+            if let Err(error) = self.backend.prepare_model_catalog(&cwd, None).await {
+                tracing::warn!(%error, %cwd, "model catalog readiness wait failed");
+            }
+            let (_, options) = self
+                .initial_config_options(&cwd, &agents, current.as_deref(), None)
+                .await;
+            (
+                restored_modes(current.as_deref(), to_session_modes(&agents)),
+                options,
+            )
+        };
+        responder.respond(
+            acp::SessionOptionsResponse::new()
+                .modes(modes)
+                .config_options(options),
+        )
     }
 
     pub(super) async fn list_sessions(
@@ -403,12 +488,23 @@ impl AgentService {
         {
             return responder.respond_with_error(error);
         }
-        let (mut entry, modes, options) = self
+        let (mut entry, mut modes, mut options) = self
             .restored_session(cwd.clone(), &agents, session_info.as_ref(), &records)
             .await;
         entry.cursors = self.new_cursor_timeline();
         self.install_session(&req.session_id, entry, &cwd, &req.mcp_servers, &cx)
             .await;
+        if self.config_options_supported.load(Ordering::SeqCst)
+            && !req.config_options.is_empty()
+            && let Some(entry) = self.session_entry(&req.session_id)
+        {
+            self.apply_initial_config_options(&req.session_id, &entry, &req.config_options)
+                .await;
+            let current = entry.mode.lock().expect("mode lock").clone();
+            modes = restored_modes(current.as_deref(), to_session_modes(&agents));
+            let fresh = self.current_config_options(&entry).await;
+            options = (!fresh.is_empty()).then_some(fresh);
+        }
         let response = acp::ResumeSessionResponse::new()
             .modes(modes)
             .config_options(options);
@@ -690,6 +786,17 @@ impl AgentService {
             return responder.respond_with_error(error);
         }
         let cwd = req.cwd.to_string_lossy().to_string();
+        if self.config_options_supported.load(Ordering::SeqCst) {
+            let expected =
+                initial_model_selection(&req.config_options).or_else(|| info.model.clone());
+            if let Err(error) = self
+                .backend
+                .prepare_model_catalog(&cwd, expected.as_ref())
+                .await
+            {
+                tracing::warn!(%error, %cwd, "model catalog readiness wait failed");
+            }
+        }
         let agents = self.fetch_agents(&cwd).await;
         let current = current.or_else(|| default_mode_id(&agents));
         let current_model = info.model.clone();
@@ -708,20 +815,38 @@ impl AgentService {
             &cx,
         )
         .await;
+        if self.config_options_supported.load(Ordering::SeqCst)
+            && !req.config_options.is_empty()
+            && let Some(entry) = self.session_entry(&new_id)
+        {
+            self.apply_initial_config_options(&new_id, &entry, &req.config_options)
+                .await;
+        }
+        let current_mode = self
+            .session_entry(&new_id)
+            .and_then(|entry| entry.mode.lock().expect("mode lock").clone())
+            .or(current);
         let mut response = acp::ForkSessionResponse::new(new_id.clone())
-            .modes(restored_modes(current.as_deref(), modes));
+            .modes(restored_modes(current_mode.as_deref(), modes));
         if self.config_options_supported.load(Ordering::SeqCst) {
-            let options = build_config_options(
-                &agents,
-                self.backend
-                    .list_models(&cwd)
-                    .await
-                    .as_deref()
-                    .unwrap_or(&[]),
-                current.as_deref(),
-                current_model.as_ref(),
-                false,
-            );
+            let options = if req.config_options.is_empty() {
+                build_config_options(
+                    &agents,
+                    self.backend
+                        .list_models(&cwd)
+                        .await
+                        .as_deref()
+                        .unwrap_or(&[]),
+                    current_mode.as_deref(),
+                    current_model.as_ref(),
+                    false,
+                )
+            } else {
+                let entry = self
+                    .session_entry(&new_id)
+                    .expect("fork session is installed");
+                self.current_config_options(&entry).await
+            };
             response = response.config_options((!options.is_empty()).then_some(options));
         }
         tracing::info!(session = %req.session_id, fork = %new_id, "ACP session/fork -> opencode");
@@ -785,7 +910,7 @@ impl AgentService {
         };
         self.stream_stored_history(&req.session_id, updates, &children, Some(cwd.as_ref()), &cx)?;
         let agents = self.fetch_agents(&cwd).await;
-        let (mut entry, modes, options) = self
+        let (mut entry, mut modes, mut options) = self
             .restored_session(
                 cwd.as_ref().to_owned(),
                 &agents,
@@ -811,6 +936,17 @@ impl AgentService {
         entry.cursors = timeline.map(Mutex::new);
         self.install_session(&req.session_id, entry, cwd.as_ref(), &req.mcp_servers, &cx)
             .await;
+        if self.config_options_supported.load(Ordering::SeqCst)
+            && !req.config_options.is_empty()
+            && let Some(entry) = self.session_entry(&req.session_id)
+        {
+            self.apply_initial_config_options(&req.session_id, &entry, &req.config_options)
+                .await;
+            let current = entry.mode.lock().expect("mode lock").clone();
+            modes = restored_modes(current.as_deref(), to_session_modes(&agents));
+            let fresh = self.current_config_options(&entry).await;
+            options = (!fresh.is_empty()).then_some(fresh);
+        }
         let response = acp::LoadSessionResponse::new()
             .modes(modes)
             .config_options(options);
@@ -831,6 +967,14 @@ impl AgentService {
         Option<Vec<acp::SessionConfigOption>>,
     ) {
         let (current, model) = restored_selection(info, records, agents);
+        if self.config_options_supported.load(Ordering::SeqCst)
+            && let Err(error) = self
+                .backend
+                .prepare_model_catalog(&cwd, model.as_ref())
+                .await
+        {
+            tracing::warn!(%error, %cwd, "model catalog readiness wait failed");
+        }
         let (model_defaults, options) = self
             .initial_config_options(&cwd, agents, current.as_deref(), model.clone())
             .await;

@@ -240,6 +240,13 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
     fn cancel_job(&self, job_id: &str) -> BackendFuture<'_, ()>;
     fn list_models(&self, _directory: &str) -> BoxFuture<'_, Option<Vec<dto::ModelInfo>>>;
     fn default_model(&self, _directory: &str) -> BoxFuture<'_, Option<dto::ModelInfo>>;
+    fn prepare_model_catalog(
+        &self,
+        _directory: &str,
+        _expected: Option<&dto::ModelRef>,
+    ) -> BackendFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn list_commands(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
     fn argument_commands(&self, directory: &str) -> BoxFuture<'_, HashMap<String, bool>>;
     fn list_skills(&self, directory: &str) -> BoxFuture<'_, Option<Vec<serde_json::Value>>>;
@@ -953,6 +960,7 @@ impl AgentService {
         register_requests!(
             acp::InitializeRequest => |_cx| initialize(), acp::NewSessionRequest => |cx| new_session(cx),
             acp::ListSessionsRequest => |_cx| list_sessions(), acp::SetSessionTitleRequest => |_cx| set_session_title(),
+            acp::SessionOptionsRequest => |_cx| session_options(),
             acp::ResumeSessionRequest => |cx| resume_session(cx), acp::DeleteSessionRequest => |_cx| delete_session(),
             acp::CloseSessionRequest => |_cx| close_session(), acp::ForkSessionRequest => |cx| fork_session(cx),
             acp::SetSessionModeRequest => |cx| set_mode(cx), acp::SetSessionConfigOptionRequest => |cx| set_config_option(cx),
@@ -1040,7 +1048,8 @@ impl AgentService {
                     .resume(acp::SessionResumeCapabilities::new())
                     .close(acp::SessionCloseCapabilities::new())
                     .fork(acp::SessionForkCapabilities::new())
-                    .system_prompt(acp::SessionSystemPromptCapabilities::new()),
+                    .system_prompt(acp::SessionSystemPromptCapabilities::new())
+                    .options(acp::SessionOptionsCapabilities::new()),
             );
         let client = &req.client_capabilities;
         let session = client.session.as_ref();
@@ -9329,6 +9338,157 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].1.effort(), Some("high"));
         assert_eq!(calls[1].1.effort(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn new_session_applies_initial_config_options_and_advertises_support() {
+        let backend = MockBackend::with_catalog();
+        backend.state().default_model = catalog_models().into_iter().next();
+        run_client(&backend, |backend, _, cx| async move {
+            let init = request(&cx, init_with_config_options()).await?;
+            assert!(
+                init.agent_capabilities
+                    .session_capabilities
+                    .options
+                    .is_some(),
+                "the agent advertises initial session config option support"
+            );
+            let session = request(
+                &cx,
+                NewSessionRequest::new(test_cwd()).config_options(vec![
+                    acp::InitialSessionConfigOption::new(
+                        "reasoning_effort",
+                        acp::SessionConfigOptionValue::value_id("high"),
+                    ),
+                    acp::InitialSessionConfigOption::new(
+                        "model",
+                        acp::SessionConfigOptionValue::value_id("openai/gpt-6"),
+                    ),
+                ]),
+            )
+            .await?;
+            let options = session.config_options.unwrap();
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
+            let effort = as_select(option_by_id(&options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "high");
+
+            let calls = backend.state().set_model_calls.clone();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].1.providerID, "openai");
+            assert_eq!(calls[0].1.id, "gpt-6");
+            assert_eq!(calls[1].1.providerID, "openai");
+            assert_eq!(calls[1].1.id, "gpt-6");
+            assert_eq!(calls[1].1.effort(), Some("high"));
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn session_options_returns_new_session_defaults_without_creating_one() {
+        let backend = MockBackend::with_catalog();
+        backend.state().default_model = catalog_models().into_iter().next();
+        run_client(&backend, |backend, _, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let response = request(&cx, acp::SessionOptionsRequest::new(test_cwd())).await?;
+            let options = response.config_options.expect("config options");
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "astra/GLM-5.3-astra");
+            assert!(backend.state().created.is_empty());
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_applies_initial_config_options() {
+        let backend = MockBackend::with_catalog();
+        backend.state().default_model = catalog_models().into_iter().next();
+        run_client(&backend, |backend, _, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let response = request(
+                &cx,
+                acp::ResumeSessionRequest::new("ses_mock_1", test_cwd()).config_options(vec![
+                    acp::InitialSessionConfigOption::new(
+                        "model",
+                        acp::SessionConfigOptionValue::value_id("openai/gpt-6"),
+                    ),
+                    acp::InitialSessionConfigOption::new(
+                        "reasoning_effort",
+                        acp::SessionConfigOptionValue::value_id("high"),
+                    ),
+                ]),
+            )
+            .await?;
+            let options = response.config_options.unwrap();
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "openai/gpt-6");
+            let effort = as_select(option_by_id(&options, "reasoning_effort"));
+            assert_eq!(effort.current_value.0.as_ref(), "high");
+            assert_eq!(backend.state().set_model_calls.len(), 2);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn new_session_applies_initial_agent_to_config_and_modes() {
+        let backend = MockBackend::new();
+        backend.set_agents(vec![
+            wire_agent("build", "primary", false, None),
+            wire_agent("plan", "primary", false, None),
+        ]);
+        backend.set_models(catalog_models());
+        run_client(&backend, |backend, _, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let session = request(
+                &cx,
+                NewSessionRequest::new(test_cwd()).config_options(vec![
+                    acp::InitialSessionConfigOption::new(
+                        "agent",
+                        acp::SessionConfigOptionValue::value_id("plan"),
+                    ),
+                ]),
+            )
+            .await?;
+            let modes = session.modes.expect("modes state");
+            assert_eq!(modes.current_mode_id.0.as_ref(), "plan");
+            let options = session.config_options.unwrap();
+            let agent = as_select(option_by_id(&options, "agent"));
+            assert_eq!(agent.current_value.0.as_ref(), "plan");
+            assert_eq!(
+                backend.state().set_agent_calls,
+                vec![("ses_mock_1".to_string(), "plan".to_string())]
+            );
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn new_session_ignores_unknown_initial_model_and_uses_default() {
+        let backend = MockBackend::with_catalog();
+        backend.state().default_model = catalog_models().into_iter().next();
+        run_client(&backend, |backend, _, cx| async move {
+            request(&cx, init_with_config_options()).await?;
+            let session = request(
+                &cx,
+                NewSessionRequest::new(test_cwd()).config_options(vec![
+                    acp::InitialSessionConfigOption::new(
+                        "model",
+                        acp::SessionConfigOptionValue::value_id("openai/stale-model"),
+                    ),
+                ]),
+            )
+            .await?;
+            let options = session.config_options.unwrap();
+            let model = as_select(option_by_id(&options, "model"));
+            assert_eq!(model.current_value.0.as_ref(), "astra/GLM-5.3-astra");
+            assert!(backend.state().set_model_calls.is_empty());
+            Ok(())
+        })
+        .await;
     }
 
     #[tokio::test]

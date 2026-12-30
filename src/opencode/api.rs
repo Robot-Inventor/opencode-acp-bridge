@@ -13,6 +13,8 @@ use std::time::Duration;
 use thiserror::Error;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CATALOG_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const AUTH_USER: &str = "opencode";
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -630,6 +632,68 @@ impl OpencodeClient {
     pub async fn default_model(&self, directory: &str) -> Result<Option<ModelInfo>, ApiError> {
         self.directory_catalog("/model/default", directory).await
     }
+    pub async fn plugins(&self, directory: &str) -> Result<Vec<Value>, ApiError> {
+        self.directory_catalog("/plugin", directory).await
+    }
+    pub async fn wait_for_model_catalog(&self, directory: &str, expected: Option<&ModelRef>) {
+        let cold = match self.plugins(directory).await {
+            Ok(_) => false,
+            Err(error) if error.http_status() == Some(404) => true,
+            Err(error) => {
+                tracing::debug!(%error, %directory, "location readiness probe failed");
+                return;
+            }
+        };
+        if !cold {
+            return;
+        }
+        if let Err(error) = self.resolve_location(directory).await {
+            tracing::warn!(%error, %directory, "could not resolve location before waiting for the model catalog");
+        }
+        if let Some(expected) = expected {
+            let deadline = tokio::time::Instant::now() + CATALOG_WAIT_TIMEOUT;
+            loop {
+                match self.models(directory).await {
+                    Ok(models)
+                        if models.iter().any(|model| {
+                            model.providerID == expected.providerID && model.id == expected.id
+                        }) =>
+                    {
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, %directory, "model catalog probe failed");
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        %directory,
+                        provider = %expected.providerID,
+                        model = %expected.id,
+                        "model did not appear before the catalog timeout"
+                    );
+                    return;
+                }
+                tokio::time::sleep(CATALOG_POLL_INTERVAL).await;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + CATALOG_WAIT_TIMEOUT;
+        loop {
+            match self.plugins(directory).await {
+                Ok(plugins) if !plugins.is_empty() => return,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(%error, %directory, "plugin readiness probe failed");
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(%directory, "plugins did not activate before the model catalog timeout");
+                return;
+            }
+            tokio::time::sleep(CATALOG_POLL_INTERVAL).await;
+        }
+    }
     pub async fn info(&self) -> Result<(), ApiError> {
         self.send_unit(Method::GET, self.endpoint_url("/info"), None)
             .await
@@ -986,6 +1050,97 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_model_catalog_waits_for_location_plugins_and_expected_model() {
+        let plugin_url = "GET /api/plugin?location%5Bdirectory%5D=%2Fproject HTTP/1.1";
+        let models_url = "GET /api/model?location%5Bdirectory%5D=%2Fproject HTTP/1.1";
+        let (client, server) = mock_server_statuses(vec![
+            (
+                plugin_url.into(),
+                404,
+                Some(r#"{"_tag":"LocationNotFoundError"}"#.into()),
+            ),
+            (
+                "GET /api/location?location%5Bdirectory%5D=%2Fproject HTTP/1.1".into(),
+                200,
+                Some("{}".into()),
+            ),
+            (
+                models_url.into(),
+                200,
+                Some(r#"{"data":[{"id":"other","providerID":"openai"}]}"#.into()),
+            ),
+            (
+                models_url.into(),
+                200,
+                Some(r#"{"data":[{"id":"gpt-6","providerID":"openai"}]}"#.into()),
+            ),
+        ])
+        .await;
+
+        client
+            .wait_for_model_catalog(
+                "/project",
+                Some(&ModelRef {
+                    providerID: "openai".into(),
+                    id: "gpt-6".into(),
+                    variant: None,
+                }),
+            )
+            .await;
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_model_catalog_without_expected_waits_for_plugins_from_cold_location() {
+        let plugin_url = "GET /api/plugin?location%5Bdirectory%5D=%2Fproject HTTP/1.1";
+        let (client, server) = mock_server_statuses(vec![
+            (
+                plugin_url.into(),
+                404,
+                Some(r#"{"_tag":"LocationNotFoundError"}"#.into()),
+            ),
+            (
+                "GET /api/location?location%5Bdirectory%5D=%2Fproject HTTP/1.1".into(),
+                200,
+                Some("{}".into()),
+            ),
+            (plugin_url.into(), 200, Some(r#"{"data":[]}"#.into())),
+            (
+                plugin_url.into(),
+                200,
+                Some(r#"{"data":[{"state":{"status":"active"}}]}"#.into()),
+            ),
+        ])
+        .await;
+
+        client.wait_for_model_catalog("/project", None).await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_model_catalog_skips_warm_locations() {
+        let (client, server) = mock_server(vec![(
+            "GET /api/plugin?location%5Bdirectory%5D=%2Fproject HTTP/1.1".into(),
+            Some(r#"{"data":[]}"#.into()),
+        )])
+        .await;
+
+        client
+            .wait_for_model_catalog(
+                "/project",
+                Some(&ModelRef {
+                    providerID: "openai".into(),
+                    id: "stale-model".into(),
+                    variant: None,
+                }),
+            )
+            .await;
+
         server.await.unwrap();
     }
 

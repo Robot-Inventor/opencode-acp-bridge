@@ -300,8 +300,9 @@ server process. Its event pump consumes the same `GET /api/event` stream:
   from the model catalog `limit.context`, cost from `session.get`.
   `session.usage.updated` and `session.renamed` are ignored by the official
   adapter (our incremental mappings are a superset — keep).
-- `newSession`: `session.create({location:{directory}})` — **no model passed**
-  (model comes from catalog/config) · `listSessions`: `session.list({directory,
+- `newSession`: `session.create({location:{directory}})` — **no model passed at
+  create time** (the bridge applies client initial `configOptions` afterwards via
+  `session/{id}/model`, and otherwise uses the catalog/config default) · `listSessions`: `session.list({directory,
   order:desc, limit:100, cursor})` · config-option set failures reload the
   catalog and retry once (model/effort/mode switch race mitigation)
 - turn admission gate: the pump ignores session events until
@@ -625,17 +626,34 @@ pickers as session config options (`session/set_config_option`):
    `/` when resolving), display name = `name` falling back to `modelID` then
    `id` (`GET /api/model` → `{data: [{id, modelID, providerID, name}…]}`).
    Omitted when the model catalog is empty/failed.
-4. **UNKNOWN current model → `__default__`**: newSession cannot know the
-   model (session create sends none, the server assigns the config default;
-   the create response and fresh `GET /api/session/{id}` carry no model;
-   `/api/config` documents carry no default-model field; primary agents have
-   `model: null`). The current value is then the synthetic `"__default__"`,
-   and a synthetic `SessionConfigSelectOption{value:"__default__",
-   name:"Default"}` is PREPENDED to the first group — an unmatched current
-   value would render "Unknown" in Zed. There is no server API to unset a
-   model, so once the model is concrete the Default option is no longer
-   listed.
-5. **Reasoning-effort option**: id `"reasoning_effort"`, name
+4. **Initial values on session setup**: the bridge advertises
+   `sessionCapabilities.options` and implements `session/options`. Clients
+   (e.g. Zed's `default_config_options`) may send `configOptions` on
+   `session/new` / `load` / `resume` / `fork`; `agent`, `model`, and
+   `reasoning_effort` are applied in that fixed order, and the setup response
+   carries the resulting current options. Unknown or stale values are
+   ignored with a warning so session setup still succeeds and falls back to
+   the catalog default.
+5. **Location readiness before catalog reads**: a cold or evicted opencode
+   Location publishes its provider/model catalog asynchronously (plugins load
+   after `location services booted`; `/api/model` may return a partial
+   snapshot first). Before reading models/defaults, the bridge probes
+   `/api/plugin?location[directory]=<cwd>`: a 404 triggers
+   `GET /api/location` and waits for plugin activation (or, when a concrete
+   client-selected model is expected, polls `/api/model` until that model
+   appears, bounded at 5s). A warm Location (200 from `/api/plugin`) skips
+   the wait.
+6. **UNKNOWN current model → `__default__`**: when no initial model was
+   supplied and the create response has none (the fresh
+   `GET /api/session/{id}` carries no model; `/api/config` documents carry no
+   default-model field; primary agents have `model: null`), the tracked model
+   is the location default from `GET /api/model/default`. If that is also
+   unavailable and the value is unknown, the synthetic `"__default__"` is
+   used, and a synthetic `SessionConfigSelectOption{value:"__default__",
+   name:"Default"}` is PREPENDED to the first group. There is no server API
+   to unset a model, so once the model is concrete the Default option is no
+   longer listed.
+7. **Reasoning-effort option**: id `"reasoning_effort"`, name
    `"Reasoning effort"`, category `thought_level`, ungrouped select built
    STRICTLY from the CURRENT model's `variants[]` — objects
    `{id, settings}` in the 2.5.1 catalog (`low` / `medium` / `high` /
@@ -647,12 +665,12 @@ pickers as session config options (`session/set_config_option`):
    `ModelRef` deserialization normalizes both forms to `None`. A current
    variant missing from the catalog is still listed so the picker never shows
    an unknown value.
-6. **Current values for load/resume**: `GET /api/session/{id}` — its `agent`
+8. **Current values for load/resume**: `GET /api/session/{id}` — its `agent`
    and `model` fields are authoritative (includes post-switch state).
    Fallbacks when absent/failed: agent = last assistant message's agent, then
    the derived default; model = last assistant message's `model`, then
    `__default__` (with Default listed).
-7. **`session/set_config_option` dispatch**:
+9. **`session/set_config_option` dispatch**:
    - `config_id "model"` + `"<provider>/<model>"` → catalog lookup (the value
      is a verbatim echo of what was pushed) → `POST /api/session/{id}/model`
      body `{model: {id, providerID, variant?}}` → 204 → tracked model
@@ -672,7 +690,7 @@ pickers as session config options (`session/set_config_option`):
      tracked mode + remote-echo suppression), kept alongside `set_mode` for
      protocol compat.
    - unknown config id → invalid-params error.
-8. **Push triggers** — `config_option_update` with the FULL state (all
+10. **Push triggers** — `config_option_update` with the FULL state (all
    options, current values) fires on: catalog reload (`model.updated` /
    `provider.updated`, both `{}`, catalogs re-fetched), a remote
    `session.model.selected {sessionID, model}` / `session.agent.selected`
@@ -681,7 +699,7 @@ pickers as session config options (`session/set_config_option`):
    step; a tracked-value mismatch updates + pushes). Echo suppression: the
    bridge tracks the value BEFORE responding to set_config_option/set_mode, so
    the server's own-switch echo diffs to zero.
-9. **Degrade**: agents fetch failed → agent option omitted; models fetch
+11. **Degrade**: agents fetch failed → agent option omitted; models fetch
    failed → model + reasoning-effort options omitted; both failed or
    capability absent → no `config_options` field at all. A config option is
    NEVER emitted with an empty/blank current value that is not a listed
